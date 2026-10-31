@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pro_efp"
+version = "0.1.0"
+description = "Entropic Fictitious Play with Persistent Particles for Predictively Oriented Posteriors"
+requires-python = ">=3.11"
+dependencies = [
+    "jax",
+    "scipy",
+    "numpy",
+    "matplotlib",
+    "pandas",
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: slow opt-in statistical tests (MATH_BLUEPRINT.md §10)",
+]
+addopts = "-m 'not slow'"

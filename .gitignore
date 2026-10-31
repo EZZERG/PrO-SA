@@ -1,0 +1,21 @@
+# Python & Virtual Environments
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# JAX Compilation Cache
+.jax_cache/
+
+# Untracked Plans, Reports, Data, Results, Figures, Snapshots, Logs, and Archives
+markdowns/
+data/
+results/
+figures/
+snapshots/
+*.md
+*.tar.gz
+*.zip
+*.log
