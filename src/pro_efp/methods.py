@@ -176,6 +176,9 @@ def _get_compiled_recursion_core(
                 log_z,
                 da_state,
                 cum_evals,
+                cum_j_props,
+                cum_j_accs,
+                cum_j_cross,
                 failed,
                 diverged,
                 first_fail_t,
@@ -184,6 +187,9 @@ def _get_compiled_recursion_core(
             step_key = jax.random.fold_in(k_steps_root, t)
             is_warmup = t < warmup_iters
             alpha_t = alpha_schedule(t)
+            step_j_props = jnp.int64(0)
+            step_j_accs = jnp.int64(0)
+            step_j_cross = jnp.int64(0)
 
             if kernel_type in ("ula", "ula_loo"):
                 xi_bank = jax.random.normal(
@@ -213,6 +219,12 @@ def _get_compiled_recursion_core(
                 glp_cand = glp_bank
                 glphi_cand = glphi_bank
                 step_evals = jnp.sum(ev_vec)
+                is_jump_vec = ev_vec == jnp.int64(1)
+                j_acc_vec = is_jump_vec & jnp.any(th_cand != th_bank, axis=-1)
+                j_cross_vec = j_acc_vec & (model.in_mode_A(th_cand) != model.in_mode_A(th_bank))
+                step_j_props = jnp.sum(is_jump_vec.astype(jnp.int64))
+                step_j_accs = jnp.sum(j_acc_vec.astype(jnp.int64))
+                step_j_cross = jnp.sum(j_cross_vec.astype(jnp.int64))
             elif kernel_type == "ghmc_mix":
                 p_keys = jax.random.split(step_key, N)
                 th_cand, mom_cand, lp_cand, da_cand, ev_vec = jax.vmap(
@@ -233,6 +245,12 @@ def _get_compiled_recursion_core(
                 glp_cand = glp_bank
                 glphi_cand = glphi_bank
                 step_evals = jnp.sum(ev_vec)
+                is_jump_vec = ev_vec == jnp.int64(1)
+                j_acc_vec = is_jump_vec & jnp.any(th_cand != th_bank, axis=-1)
+                j_cross_vec = j_acc_vec & (model.in_mode_A(th_cand) != model.in_mode_A(th_bank))
+                step_j_props = jnp.sum(is_jump_vec.astype(jnp.int64))
+                step_j_accs = jnp.sum(j_acc_vec.astype(jnp.int64))
+                step_j_cross = jnp.sum(j_cross_vec.astype(jnp.int64))
             elif kernel_type == "poisson_gibbs":
                 p_keys = jax.random.split(step_key, N)
                 th_cand, lp_cand, ev_vec = jax.vmap(
@@ -280,6 +298,9 @@ def _get_compiled_recursion_core(
             log_z_next = jnp.where(failed_next, log_z, log_z_cand)
             log_mu_next = jnp.where(failed_next, bank_log_mu_hat(lp_bank), log_mu_cand)
             evals_next = cum_evals + step_evals
+            j_props_next = jnp.where(failed_next, cum_j_props, cum_j_props + step_j_props)
+            j_accs_next = jnp.where(failed_next, cum_j_accs, cum_j_accs + step_j_accs)
+            j_cross_next = jnp.where(failed_next, cum_j_cross, cum_j_cross + step_j_cross)
 
             new_carry = (
                 th_next,
@@ -290,11 +311,22 @@ def _get_compiled_recursion_core(
                 log_z_next,
                 da_cand,
                 evals_next,
+                j_props_next,
+                j_accs_next,
+                j_cross_next,
                 failed_next,
                 diverged_next,
                 first_fail_next,
             )
-            history_out = (th_next, log_z_next, log_mu_next, evals_next)
+            history_out = (
+                th_next,
+                log_z_next,
+                log_mu_next,
+                evals_next,
+                j_props_next,
+                j_accs_next,
+                j_cross_next,
+            )
             return new_carry, history_out
 
         init_carry = (
@@ -306,6 +338,9 @@ def _get_compiled_recursion_core(
             log_z_0,
             da_0,
             jnp.asarray(init_evals, dtype=jnp.int64),
+            jnp.int64(0),
+            jnp.int64(0),
+            jnp.int64(0),
             jnp.bool_(False),
             jnp.bool_(False),
             jnp.int64(0),
@@ -322,20 +357,37 @@ def _get_compiled_recursion_core(
             log_z_final,
             da_final,
             evals_final,
+            j_props_final,
+            j_accs_final,
+            j_cross_final,
             failed_final,
             diverged_final,
             first_fail_final,
         ) = final_carry
-        th_hist, log_z_hist, log_mu_hist, evals_hist = history
+        (
+            th_hist,
+            log_z_hist,
+            log_mu_hist,
+            evals_hist,
+            j_props_hist,
+            j_accs_hist,
+            j_cross_hist,
+        ) = history
         final_steps = current_step_size(da_final, False)
         return {
             "theta_hist": th_hist,       # (T, N, d)
             "log_z_hist": log_z_hist,    # (T, n)
             "log_mu_hist": log_mu_hist,  # (T, n)
             "evals_hist": evals_hist,    # (T,)
+            "jump_props_hist": j_props_hist,     # (T,)
+            "jump_accs_hist": j_accs_hist,       # (T,)
+            "jump_crosses_hist": j_cross_hist,   # (T,)
             "theta_final": th_final,
             "log_z_final": log_z_final,
             "evals_final": evals_final,
+            "jump_props_final": j_props_final,
+            "jump_accs_final": j_accs_final,
+            "jump_crosses_final": j_cross_final,
             "failed": failed_final,
             "diverged": diverged_final,
             "time_to_first_failure": first_fail_final,

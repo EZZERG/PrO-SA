@@ -1008,7 +1008,7 @@ def build_or_load_exp3_reference(
     rel_diff_z_wide = 0.0
     abs_diff_wA_wide = 0.0
 
-    if verify_refinement and seed == 0:
+    if verify_refinement:
         # Grid doubling in both s and nu
         pre_d = _exp3_grid_precompute(
             y, b_v, tau_nu=tau_nu, a_v=a_v, num_s=361, base_sp=0.05, ref_factor=24.0
@@ -1481,7 +1481,7 @@ def build_or_load_exp2_d2_reference(
     rel_diff_z_wide = 0.0
     abs_diff_wA_wide = 0.0
 
-    if verify_refinement and seed == 0:
+    if verify_refinement:
         # Grid doubling: [-21, 21]^2 with 4201^2 points (spacing 0.01)
         sol_d = _exp2_d2_solve_fixed_point(
             X_rot,

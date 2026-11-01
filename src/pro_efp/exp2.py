@@ -81,7 +81,7 @@ def make_exp2_model_and_ref(
             v_d=ds["v_d"],
         )
         ref = (
-            build_or_load_exp2_d2_reference(seed=dataset_seed, data_dir=data_dir, verify_refinement=False)
+            build_or_load_exp2_d2_reference(seed=dataset_seed, data_dir=data_dir, verify_refinement=True)
             if d == 2
             else None
         )
@@ -348,6 +348,9 @@ def run_exp2_cell(
     lz_hist_list = []
     lmu_hist_list = []
     ev_hist_list = []
+    jp_hist_list = []
+    ja_hist_list = []
+    jc_hist_list = []
     fail_list = []
     div_list = []
     ttff_list = []
@@ -398,6 +401,9 @@ def run_exp2_cell(
             lz_hist_list.append(np.asarray(out["log_z_hist"]))
             lmu_hist_list.append(np.asarray(out["log_mu_hist"]))
             ev_hist_list.append(np.asarray(out["evals_hist"]))
+            jp_hist_list.append(np.asarray(out["jump_props_hist"]))
+            ja_hist_list.append(np.asarray(out["jump_accs_hist"]))
+            jc_hist_list.append(np.asarray(out["jump_crosses_hist"]))
             fail_list.append(np.asarray(out["failed"]))
             div_list.append(np.asarray(out["diverged"]))
             ttff_list.append(np.asarray(out["time_to_first_failure"]))
@@ -409,11 +415,17 @@ def run_exp2_cell(
         log_z_hist = np.concatenate(lz_hist_list, axis=0)     # (S, T, n)
         log_mu_hist = np.concatenate(lmu_hist_list, axis=0)   # (S, T, n)
         evals_hist = np.concatenate(ev_hist_list, axis=0)     # (S, T)
+        j_props_hist = np.concatenate(jp_hist_list, axis=0)   # (S, T)
+        j_accs_hist = np.concatenate(ja_hist_list, axis=0)    # (S, T)
+        j_cross_hist = np.concatenate(jc_hist_list, axis=0)   # (S, T)
         failed_arr = np.concatenate(fail_list, axis=0)
         diverged_arr = np.concatenate(div_list, axis=0)
         first_fail_arr = np.concatenate(ttff_list, axis=0)
         adapted_steps = np.concatenate(ad_steps_list, axis=0)
     elif method in ("McLatchie2026", "McLatchie2026-MwG"):
+        j_props_hist = None
+        j_accs_hist = None
+        j_cross_hist = None
         alpha_float = N * model.lam / float(model.n)  # N * 8 / 64 = N / 8
         alpha_int = max(1, int(round(alpha_float)))
         if method == "McLatchie2026-MwG":
@@ -511,7 +523,7 @@ def run_exp2_cell(
                     p_J=p_J,
                     K_ev=8,
                     B_ev=1000,
-                    M_ev=2000,
+                    M_ev=8192,
                     init_step=init_step_mh,
                 )
                 for s_idx in range(S_seeds):
@@ -529,12 +541,23 @@ def run_exp2_cell(
                 ttff = int(first_fail_arr[s_idx]) if failed_now else 0
                 bank_proj = th_ckpts[s_idx, c_i] @ v_d_np
                 bank_frac_A = float(np.mean(bank_proj < 0.0)) if not failed_now else float("nan")
+                if method == "EFP" and p_J > 0.0 and j_props_hist is not None and not failed_now:
+                    jp = float(j_props_hist[s_idx, idx])
+                    ja = float(j_accs_hist[s_idx, idx])
+                    jc = float(j_cross_hist[s_idx, idx])
+                    j_acc_rate = (ja / jp) if jp > 0.0 else float("nan")
+                    j_cross_frac = (jc / ja) if ja > 0.0 else (0.0 if jp > 0.0 else float("nan"))
+                else:
+                    j_acc_rate = float("nan")
+                    j_cross_frac = float("nan")
 
                 if not failed_now and (ckpt, s_idx) in metrics_map:
                     m = dict(metrics_map[(ckpt, s_idx)])
                     m["bank_frac_A"] = bank_frac_A
                 else:
                     m = {}
+                m["jump_accept_rate"] = j_acc_rate
+                m["jump_basin_cross_frac"] = j_cross_frac
 
                 tunables_dict = {
                     "model_type": model_type,
@@ -573,18 +596,20 @@ def run_exp2_cell(
                     )
                 )
 
-            if save_snapshots and ckpt == T and variant == "main" and dataset_seed == 0:
+            if save_snapshots:
                 SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                 snap_path = (
                     SNAPSHOTS_DIR
-                    / f"exp2_{target_label}_{method}_N{N}_seed{run_seeds[0]}_t{ckpt}.npz"
+                    / f"exp2_{target_label}_{method}_{variant}_N{N}_dseed{dataset_seed}_t{ckpt}.npz"
                 )
                 np.savez_compressed(
                     snap_path,
-                    theta_bank=th_ckpts[0, c_i],
-                    log_z=log_z_hist[0, idx],
-                    log_mu=log_mu_hist[0, idx],
-                    evals=evals_hist[0, idx],
+                    run_seeds=np.asarray(run_seeds),
+                    theta_bank=th_ckpts[:, c_i],
+                    log_z=log_z_hist[:, idx],
+                    z=np.exp(log_z_hist[:, idx]),
+                    log_mu=log_mu_hist[:, idx],
+                    evals=evals_hist[:, idx],
                 )
     else:
         # Cloud-exporting methods (WGF, McLatchie2026, McLatchie2026-MwG)
@@ -637,7 +662,7 @@ def run_exp2_cell(
                         p_J=p_J,
                         K_ev=8,
                         B_ev=1000,
-                        M_ev=2000,
+                        M_ev=8192,
                         init_step=init_step_mh,
                     )
                 else:
@@ -665,6 +690,8 @@ def run_exp2_cell(
                 div_now = bool(diverged_arr[s_idx] and first_fail_arr[s_idx] <= ckpt)
                 ttff = int(first_fail_arr[s_idx]) if failed_now else 0
                 m = dict(batch_metrics[s_idx]) if not failed_now else {}
+                m["jump_accept_rate"] = float("nan")
+                m["jump_basin_cross_frac"] = float("nan")
 
                 tunables_dict = {
                     "model_type": model_type,
@@ -701,18 +728,20 @@ def run_exp2_cell(
                     )
                 )
 
-            if save_snapshots and ckpt == T and variant == "main" and dataset_seed == 0:
+            if save_snapshots:
                 SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
                 snap_path = (
                     SNAPSHOTS_DIR
-                    / f"exp2_{target_label}_{method}_N{N}_seed{run_seeds[0]}_t{ckpt}.npz"
+                    / f"exp2_{target_label}_{method}_{variant}_N{N}_dseed{dataset_seed}_t{ckpt}.npz"
                 )
                 np.savez_compressed(
                     snap_path,
-                    theta_bank=th_ckpts[0, c_i],
-                    pooled_cloud=clouds_arr[0],
-                    log_z=log_z_clouds[0],
-                    evals=evals_hist[0, idx],
+                    run_seeds=np.asarray(run_seeds),
+                    theta_bank=th_ckpts[:, c_i],
+                    cloud_thinned=clouds_arr,
+                    log_z=log_z_clouds,
+                    z=np.exp(log_z_clouds),
+                    evals=evals_hist[:, idx],
                 )
 
     return rows
@@ -750,8 +779,12 @@ def _format_exp2_row(
         "dataset_seed": int(dataset_seed),
         "seed": int(seed),
         "checkpoint": int(checkpoint),
+        "iters": int(checkpoint),
+        "evals": int(full_data_evals),
         "full_data_evals": int(full_data_evals),
         "eval_cost": int(m.get("eval_cost", 0)),
+        "wall_s_run": float(wall_clock_s),
+        "wall_s_eval": float(eval_wall_s),
         "wall_clock_s": float(wall_clock_s),
         "eval_wall_s": float(eval_wall_s),
         "V": float(m.get("V", float("nan"))),
@@ -767,6 +800,8 @@ def _format_exp2_row(
         "mode_weight_err": float(m.get("mode_weight_err", float("nan"))),
         "tilt_mass_A": float(m.get("tilt_mass_A", float("nan"))),
         "bank_frac_A": float(m.get("bank_frac_A", float("nan"))),
+        "jump_accept_rate": float(m.get("jump_accept_rate", float("nan"))),
+        "jump_basin_cross_frac": float(m.get("jump_basin_cross_frac", float("nan"))),
         "kl_fwd": float(m.get("kl_fwd", float("nan"))),
         "kl_rev": float(m.get("kl_rev", float("nan"))),
         "J_gap": float(m.get("J_gap", float("nan"))),
@@ -795,8 +830,12 @@ EXP2_CSV_COLUMNS = [
     "dataset_seed",
     "seed",
     "checkpoint",
+    "iters",
+    "evals",
     "full_data_evals",
     "eval_cost",
+    "wall_s_run",
+    "wall_s_eval",
     "wall_clock_s",
     "eval_wall_s",
     "V",
@@ -812,6 +851,8 @@ EXP2_CSV_COLUMNS = [
     "mode_weight_err",
     "tilt_mass_A",
     "bank_frac_A",
+    "jump_accept_rate",
+    "jump_basin_cross_frac",
     "kl_fwd",
     "kl_rev",
     "J_gap",

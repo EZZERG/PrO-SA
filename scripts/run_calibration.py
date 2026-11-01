@@ -501,6 +501,11 @@ def write_calibration_markdown(summary_data: dict) -> None:
 
     # 3. Appendix H.3 NIG calibration
     lines.append("\n## 3. Closed-Form Theory Check: Appendix H.3 (NIG Prior, $N = 1$, Hold/Refresh, 2,500 Replicates)\n")
+    lines.append(
+        "- **Hold/Refresh Rejection Sampler Parameters**: $a_0 = 7.0, \\kappa_0 = 14.0, \\beta_0 = 1.0, \\nu_0 = 0.0$, "
+        "and Gamma proposal rate $\\rho = 5.0$ ($r \\sim \\mathrm{Gamma}(2a_0, \\rho)$, $x \\sim \\mathcal{N}(0, \\kappa_0^{-1})$, "
+        "envelope $\\log u < -\\beta_0 r^2 + \\rho r + \\eta c_0 r e^{-x^2/2} - (\\rho + c_0\\eta)^2/(4\\beta_0)$ with $\\eta = \\lambda/z$ and $c_0 = (2\\pi)^{-1/2}$).\n"
+    )
     lines.append("| $\\lambda$ | $z^\\star$ (Quad) | $\\bar z_T$ (Emp) | $E_{Q^\\star}[\\sigma^{-2}]$ Closed Form $(a_0+\\lambda/2)/\\beta_0$ | $E_{Q^\\star}[\\sigma^{-2}]$ (Quad) | $E_{Q_{z_T}}[\\sigma^{-2}]$ (Emp $\\pm$ s.e.) | Bayes / $N=1$ WGF & 2026 $(a_0+1/2)/\\beta_0$ | CLT $\\Sigma_a$ (Exact) | CLT $\\Sigma_a$ (Emp) |")
     lines.append("|---:|---|---|---|---|---|---|---|---|")
     for r in summary_data["nig_h3"]:

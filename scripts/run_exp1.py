@@ -165,9 +165,15 @@ def main():
     all_rows = []
 
     # 4a. Main grid (dataset_seed = 0): {smooth, separated} x N in {1, 4, 8, 64} x 4 methods
+    # Per FOLLOWUP_2.md §4 item 1: N in {1, 4} are run to T = 200,000 with checkpoints appended at
+    # t in {50,000; 100,000; 200,000} (same tuned constants, same seeds). Since the recursion and
+    # PRNG fold_in(k, t) are causal in t, checkpoints <= 20,000 are identical to a 20,000-step run.
+    LONG_CHECKPOINTS = tuple(list(DEFAULT_CHECKPOINTS) + [50000, 100000, 200000])
     for target in ("smooth", "separated"):
         for N in (1, 4, 8, 64):
             h_val = float(h_tuning[f"{target}_dseed0_N{N}_prior"]["selected_h"])
+            T_cell = 200000 if N in (1, 4) else 20000
+            ckpts_cell = LONG_CHECKPOINTS if N in (1, 4) else DEFAULT_CHECKPOINTS
             for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
                 t_c0 = time.perf_counter()
                 rows = run_exp1_cell(
@@ -177,8 +183,8 @@ def main():
                     variant="main",
                     dataset_seed=0,
                     run_seeds=EVAL_SEEDS,
-                    T=20000,
-                    checkpoints=DEFAULT_CHECKPOINTS,
+                    T=T_cell,
+                    checkpoints=ckpts_cell,
                     gain_b=selected_b,
                     ula_h=h_val,
                     p_J=0.2,
@@ -189,9 +195,13 @@ def main():
                 mean_V = np.mean([r["V"] for r in final_rows])
                 mean_werr = np.mean([r["mode_weight_err"] for r in final_rows])
                 n_fail = sum(1 for r in final_rows if r["failed"])
+                extra_msg = ""
+                if T_cell == 200000:
+                    rows_200k = [r for r in rows if r["checkpoint"] == 200000]
+                    extra_msg = f", V@200k={np.mean([r['V'] for r in rows_200k]):.3e}"
                 print(
                     f"  [main] {target:9s} N={N:2d} {method:13s}: "
-                    f"V={mean_V:.3e}, w_err={mean_werr:.4f}, fails={n_fail}/10 "
+                    f"V@20k={mean_V:.3e}{extra_msg}, w_err={mean_werr:.4f}, fails={n_fail}/10 "
                     f"({time.perf_counter() - t_c0:.2f}s)"
                 )
         # Exact m=2 marginal row
@@ -416,11 +426,154 @@ def main():
     print(f"  -> Saved {len(df_hsweep)} rows to results/exp1_h_sweep.csv")
 
     # -----------------------------------------------------------------------
-    # 6. Generate Figure 1, G-vs-S panel, and h-sweep figure
+    # 6. Generate Figure 1, G-vs-S panel, h-sweep figure, and summary markdown
     # -----------------------------------------------------------------------
-    print("[6/6] Generating Experiment 1 figures...")
+    print("[6/6] Generating Experiment 1 figures and results/exp1_summary.md...")
     generate_exp1_figures(df_all, df_hsweep)
+    write_exp1_summary(df_all, b_tuning, h_tuning, hmc_timing)
     print(f"Done in {time.perf_counter() - t_start_all:.1f}s.")
+
+
+def _fmt_msd(vals: pd.Series | np.ndarray, sci: bool = True, digits: int = 3) -> str:
+    arr = np.asarray(vals, dtype=np.float64)
+    arr = arr[np.isfinite(arr)]
+    if arr.size == 0:
+        return "—"
+    m = float(np.mean(arr))
+    s = float(np.std(arr, ddof=1)) if arr.size > 1 else 0.0
+    if sci:
+        return f"`{m:.{digits}e} ± {s:.2e}`"
+    return f"`{m:.{digits}f} ± {s:.{digits}f}`"
+
+
+def write_exp1_summary(
+    df: pd.DataFrame,
+    b_tuning: Dict[str, Any],
+    h_tuning: Dict[str, Any],
+    hmc_timing: Dict[str, Any],
+) -> None:
+    """Write comprehensive results/exp1_summary.md with mean ± sd across the 10 evaluation seeds."""
+    lines = ["# Experiment 1 — Summary Tables (`mean ± sd` across 10 evaluation seeds)\n"]
+
+    # Reference table across seeds 0, 1, 2
+    lines.append("## 1. Reference Fixed-Point Solutions ($\\varepsilon = 0$, $\\lambda = \\sqrt{n} = 8$)\n")
+    lines.append("| Target | Dataset Seed | Residual $\\|z^\\star - \\mu(z^\\star)\\|_\\infty / \\|z^\\star\\|_\\infty$ | $w^\\star(A)$ | $\\mathrm{NLL}(Q^\\star)$ | $\\lambda \\rho^\\star$ | Grid-Doubling $\\Delta z^\\star_{\\mathrm{rel}}$ | Grid-Doubling $\\Delta w^\\star(A)$ | Domain-Widening $\\Delta z^\\star_{\\mathrm{rel}}$ | Domain-Widening $\\Delta w^\\star(A)$ |")
+    lines.append("|---|---:|---|---|---|---|---|---|---|---|")
+    for target in ("smooth", "separated"):
+        for dseed in (0, 1, 2):
+            _, _, ref, _ = make_exp1_model_and_ref(target=target, dataset_seed=dseed)
+            lines.append(
+                f"| `{target}` | {dseed} | `{float(ref['rel_residual']):.2e}` | `{float(ref['w_star_A']):.6f}` | "
+                f"`{float(ref['nll_star']):.6f}` | `{float(ref['lam_rho_star']):.4f}` | "
+                f"`{float(ref['rel_diff_z_double']):.2e}` | `{float(ref['abs_diff_wA_double']):.2e}` | "
+                f"`{float(ref['rel_diff_z_wide']):.2e}` | `{float(ref['abs_diff_wA_wide']):.2e}` |"
+            )
+
+    # Main 20,000-iteration tables
+    for target in ("smooth", "separated"):
+        lines.append(f"\n## 2. Main Results — `{target}` Target at $t = 20,000$ (`dataset_seed = 0`, `mean ± sd` over 10 seeds)\n")
+        lines.append("| $N$ | Method | $V(z_T)$ | $W_1(Q, Q^\\star)$ | $\\mathrm{KS}(Q, Q^\\star)$ | Held-out NLL | $|\\hat{w}(A) - w^\\star(A)|$ | $\\bar{G}(z_T)$ | $G(z_T)$ | $S(z_T)$ | Jump Acc. Rate | Jump Basin-Cross Frac. | Evals | Fails |")
+        lines.append("|---:|---|---|---|---|---|---|---|---|---|---|---|---:|---:|")
+        sub_t = df[(df["target"] == target) & (df["dataset_seed"] == 0) & (df["variant"] == "main") & (df["checkpoint"] == 20000)]
+        for N in (1, 4, 8, 64):
+            for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+                m_df = sub_t[(sub_t["N"] == N) & (sub_t["method"] == method)]
+                if m_df.empty:
+                    continue
+                ok = m_df[~m_df["failed"]]
+                evals_m = int(round(float(m_df["evals"].mean())))
+                fails_str = f"{int(m_df['failed'].sum())}/{len(m_df)}"
+                lines.append(
+                    f"| {N} | `{method}` | {_fmt_msd(ok['V'])} | {_fmt_msd(ok['w1'])} | {_fmt_msd(ok['ks'])} | "
+                    f"{_fmt_msd(ok['nll'], sci=False, digits=4)} | {_fmt_msd(ok['mode_weight_err'], sci=False, digits=4)} | "
+                    f"{_fmt_msd(ok['G_bar'])} | {_fmt_msd(ok['G'])} | {_fmt_msd(ok['S'])} | "
+                    f"{_fmt_msd(ok['jump_accept_rate'], sci=False, digits=4)} | {_fmt_msd(ok['jump_basin_cross_frac'], sci=False, digits=4)} | "
+                    f"`{evals_m}` | {fails_str} |"
+                )
+
+    # Addition 1: Long-Horizon Table (t in {20000, 50000, 100000, 200000} for N in {1, 4})
+    lines.append("\n## 3. Long-Horizon Extension ($T = 200,000$, $N \\in \\{1, 4\\}$, `dataset_seed = 0`, `mean ± sd` over 10 seeds)\n")
+    lines.append("| Target | $N$ | Method | $V(z_{20\\mathrm{k}})$ | $V(z_{50\\mathrm{k}})$ | $V(z_{100\\mathrm{k}})$ | $V(z_{200\\mathrm{k}})$ | $W_1$ @ $200\\mathrm{k}$ | $|\\hat{w}(A)-w^\\star(A)|$ @ $200\\mathrm{k}$ | $\\bar{G}(z_{200\\mathrm{k}})$ | Jump Acc. @ $200\\mathrm{k}$ | Basin-Cross @ $200\\mathrm{k}$ |")
+    lines.append("|---|---:|---|---|---|---|---|---|---|---|---|---|")
+    for target in ("smooth", "separated"):
+        for N in (1, 4):
+            for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+                sub_m = df[(df["target"] == target) & (df["dataset_seed"] == 0) & (df["variant"] == "main") & (df["N"] == N) & (df["method"] == method) & (~df["failed"])]
+                v20 = _fmt_msd(sub_m[sub_m["checkpoint"] == 20000]["V"])
+                v50 = _fmt_msd(sub_m[sub_m["checkpoint"] == 50000]["V"])
+                v100 = _fmt_msd(sub_m[sub_m["checkpoint"] == 100000]["V"])
+                c200 = sub_m[sub_m["checkpoint"] == 200000]
+                v200 = _fmt_msd(c200["V"])
+                w1_200 = _fmt_msd(c200["w1"])
+                we_200 = _fmt_msd(c200["mode_weight_err"], sci=False, digits=4)
+                gb_200 = _fmt_msd(c200["G_bar"])
+                ja_200 = _fmt_msd(c200["jump_accept_rate"], sci=False, digits=4)
+                jc_200 = _fmt_msd(c200["jump_basin_cross_frac"], sci=False, digits=4)
+                lines.append(f"| `{target}` | {N} | `{method}` | {v20} | {v50} | {v100} | {v200} | {w1_200} | {we_200} | {gb_200} | {ja_200} | {jc_200} |")
+
+    # Addition 2: Jump Diagnostics at Every Checkpoint for Every EFP Row
+    lines.append("\n## 4. EFP Jump Diagnostics at Every Checkpoint (`dataset_seed = 0`, `mean ± sd` over 10 seeds)\n")
+    lines.append("| Target | Variant | $N$ | Checkpoint $t$ | `tilt_mass_A` $Q_{z_t}(A)$ | `bank_frac_A` $\\hat{w}_t(A)$ | Gap $\\bar{G}(z_t)$ | Jump Acc. Rate | Jump Basin-Cross Frac. ($A \\leftrightarrow A^c$) |")
+    lines.append("|---|---|---:|---:|---|---|---|---|---|")
+    efp_all = df[(df["dataset_seed"] == 0) & (df["method"] == "EFP") & (df["variant"].isin(["main", "adverse"])) & (~df["failed"])]
+    for (target, variant, N), grp in efp_all.groupby(["target", "variant", "N"]):
+        for ckpt, c_df in grp.groupby("checkpoint"):
+            lines.append(
+                f"| `{target}` | `{variant}` | {N} | {int(ckpt)} | "
+                f"{_fmt_msd(c_df['tilt_mass_A'], sci=False, digits=4)} | "
+                f"{_fmt_msd(c_df['bank_frac_A'], sci=False, digits=4)} | "
+                f"{_fmt_msd(c_df['G_bar'])} | "
+                f"{_fmt_msd(c_df['jump_accept_rate'], sci=False, digits=4)} | "
+                f"{_fmt_msd(c_df['jump_basin_cross_frac'], sci=False, digits=4)} |"
+            )
+
+    # Addition 3: Local-only N = 64 row in Exp. 1 separated at every checkpoint
+    lines.append("\n## 5. Local-Only ($p_J = 0$) $N = 64$ Trajectory on `separated` Across All Checkpoints (`dataset_seed = 0`, `mean ± sd` over 10 seeds)\n")
+    lines.append("| Variant | $N$ | Checkpoint $t$ | `bank_frac_A` $\\hat{w}_t(A)$ | `tilt_mass_A` $Q_{z_t}(A)$ | $|Q_{z_t}(A) - w^\\star(A)|$ | $V(z_t)$ | $\\bar{G}(z_t)$ | $G(z_t)$ | $S(z_t)$ |")
+    lines.append("|---|---:|---:|---|---|---|---|---|---|---|")
+    loc64 = df[(df["target"] == "separated") & (df["dataset_seed"] == 0) & (df["method"] == "EFP") & (df["variant"] == "local_only") & (df["N"] == 64)]
+    for ckpt, c_df in loc64.groupby("checkpoint"):
+        lines.append(
+            f"| `local_only` | 64 | {int(ckpt)} | "
+            f"{_fmt_msd(c_df['bank_frac_A'], sci=False, digits=4)} | "
+            f"{_fmt_msd(c_df['tilt_mass_A'], sci=False, digits=4)} | "
+            f"{_fmt_msd(c_df['mode_weight_err'], sci=False, digits=4)} | "
+            f"{_fmt_msd(c_df['V'])} | {_fmt_msd(c_df['G_bar'])} | {_fmt_msd(c_df['G'])} | {_fmt_msd(c_df['S'])} |"
+        )
+
+    # Adverse & Ablations at t = 20,000
+    lines.append("\n## 6. Adverse Start ($N = 4$) and Separated Ablations at $t = 20,000$ (`dataset_seed = 0`, `mean ± sd` over 10 seeds)\n")
+    lines.append("| Target | Variant | $N$ | Method | $V(z_T)$ | $W_1$ | Held-out NLL | `tilt_mass_A` | `bank_frac_A` | $|\\hat{w}(A) - w^\\star(A)|$ | $\\bar{G}(z_T)$ | $G(z_T)$ | $S(z_T)$ | Jump Acc. | Basin-Cross |")
+    lines.append("|---|---|---:|---|---|---|---|---|---|---|---|---|---|---|---|")
+    sub_abl = df[(df["dataset_seed"] == 0) & (df["checkpoint"] == 20000) & (df["variant"] != "main") & (~df["variant"].str.startswith("hsweep"))]
+    for _, grp in sub_abl.groupby(["target", "variant", "N", "method"], sort=False):
+        r0 = grp.iloc[0]
+        ok = grp[~grp["failed"]]
+        lines.append(
+            f"| `{r0['target']}` | `{r0['variant']}` | {int(r0['N'])} | `{r0['method']}` | "
+            f"{_fmt_msd(ok['V'])} | {_fmt_msd(ok['w1'])} | {_fmt_msd(ok['nll'], sci=False, digits=4)} | "
+            f"{_fmt_msd(ok['tilt_mass_A'], sci=False, digits=4)} | {_fmt_msd(ok['bank_frac_A'], sci=False, digits=4)} | "
+            f"{_fmt_msd(ok['mode_weight_err'], sci=False, digits=4)} | "
+            f"{_fmt_msd(ok['G_bar'])} | {_fmt_msd(ok['G'])} | {_fmt_msd(ok['S'])} | "
+            f"{_fmt_msd(ok['jump_accept_rate'], sci=False, digits=4)} | {_fmt_msd(ok['jump_basin_cross_frac'], sci=False, digits=4)} |"
+        )
+
+    # Robustness across dataset seeds 0, 1, 2
+    lines.append("\n## 7. Multi-Dataset Robustness (`separated`, `dataset_seed` $\\in \\{0, 1, 2\\}$, $t = 20,000$, `mean ± sd` over 10 seeds)\n")
+    lines.append("| Dataset Seed | Variant | $N$ | Method | $V(z_T)$ | $|\\hat{w}(A) - w^\\star(A)|$ | $\\bar{G}(z_T)$ | Jump Acc. Rate | Jump Basin-Cross Frac. |")
+    lines.append("|---:|---|---:|---|---|---|---|---|---|")
+    sub_rob = df[(df["target"] == "separated") & (df["checkpoint"] == 20000) & (df["N"].isin([1, 2, 4])) & (~df["variant"].str.startswith("hsweep"))]
+    for (dseed, variant, N, method), grp in sub_rob.groupby(["dataset_seed", "variant", "N", "method"]):
+        ok = grp[~grp["failed"]]
+        lines.append(
+            f"| {int(dseed)} | `{variant}` | {int(N)} | `{method}` | "
+            f"{_fmt_msd(ok['V'])} | {_fmt_msd(ok['mode_weight_err'], sci=False, digits=4)} | "
+            f"{_fmt_msd(ok['G_bar'])} | "
+            f"{_fmt_msd(ok['jump_accept_rate'], sci=False, digits=4)} | {_fmt_msd(ok['jump_basin_cross_frac'], sci=False, digits=4)} |"
+        )
+
+    with open(RESULTS_DIR / "exp1_summary.md", "w") as f:
+        f.write("\n".join(lines) + "\n")
 
 
 def generate_exp1_figures(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
@@ -451,7 +604,8 @@ def generate_exp1_figures(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
     for row_idx, target in enumerate(["smooth", "separated"]):
         for col_idx, N in enumerate(Ns):
             ax = fig.add_subplot(gs[row_idx, col_idx])
-            sub = df_main[(df_main["target"] == target) & (df_main["N"] == N)]
+            max_ckpt_panel = 200000 if N == 1 else 20000
+            sub = df_main[(df_main["target"] == target) & (df_main["N"] == N) & (df_main["checkpoint"] <= max_ckpt_panel)]
             for method, st in method_styles.items():
                 m_sub = sub[(sub["method"] == method) & (~sub["failed"])]
                 if m_sub.empty:
@@ -463,14 +617,18 @@ def generate_exp1_figures(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
                 ax.fill_between(ckpts, grp["q25"], grp["q75"], color=st["color"], alpha=0.15)
 
             # Reference 1/t slope guide
-            t_ref = np.array([1250.0, 20000.0])
+            t_ref = np.array([1250.0, float(max_ckpt_panel)])
             ax.plot(t_ref, (1.5 / float(N)) * (1250.0 / t_ref) * 1e-3, color="gray", ls=":", lw=1.0, alpha=0.6)
             ax.set_xscale("log")
             ax.set_yscale("log")
-            ax.set_xticks([1250, 2500, 5000, 10000, 20000])
-            ax.get_xaxis().set_major_formatter(matplotlib.ticker.FixedFormatter(["1.25k", "2.5k", "5k", "10k", "20k"]))
+            if N == 1:
+                ax.set_xticks([1250, 5000, 20000, 50000, 200000])
+                ax.get_xaxis().set_major_formatter(matplotlib.ticker.FixedFormatter(["1.25k", "5k", "20k", "50k", "200k"]))
+            else:
+                ax.set_xticks([1250, 2500, 5000, 10000, 20000])
+                ax.get_xaxis().set_major_formatter(matplotlib.ticker.FixedFormatter(["1.25k", "2.5k", "5k", "10k", "20k"]))
             ax.get_xaxis().set_minor_formatter(matplotlib.ticker.NullFormatter())
-            ax.set_title(f"{target.capitalize()}, $N = {N}$")
+            ax.set_title(f"{target.capitalize()}, $N = {N}$" + (" (to 200k)" if N == 1 else ""))
             if row_idx == 1:
                 ax.set_xlabel("Outer iterations $t$")
             if col_idx == 0:
@@ -527,6 +685,42 @@ def generate_exp1_figures(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
     fig.savefig(FIGURES_DIR / "fig1_exp1.pdf", bbox_inches="tight")
     fig.savefig(FIGURES_DIR / "fig1_exp1.png", bbox_inches="tight")
     plt.close(fig)
+
+    # --- Standalone Long-Horizon Figure (N in {1, 4} to T = 200,000) ---
+    fig_lh, axes_lh = plt.subplots(2, 2, figsize=(11, 7.5))
+    for r_i, target in enumerate(["smooth", "separated"]):
+        for c_i, N in enumerate([1, 4]):
+            ax = axes_lh[r_i, c_i]
+            sub = df_main[(df_main["target"] == target) & (df_main["N"] == N)]
+            for method, st in method_styles.items():
+                m_sub = sub[(sub["method"] == method) & (~sub["failed"])]
+                if m_sub.empty:
+                    continue
+                grp = m_sub.groupby("checkpoint")["V"].agg(["median", lambda x: np.percentile(x, 25), lambda x: np.percentile(x, 75)])
+                grp.columns = ["med", "q25", "q75"]
+                ckpts = grp.index.values
+                ax.plot(ckpts, grp["med"], color=st["color"], marker=st["marker"], ls=st["ls"], lw=1.7, ms=4.5, label=st["label"])
+                ax.fill_between(ckpts, grp["q25"], grp["q75"], color=st["color"], alpha=0.15)
+            t_ref = np.array([1250.0, 200000.0])
+            ax.plot(t_ref, (1.5 / float(N)) * (1250.0 / t_ref) * 1e-3, color="gray", ls=":", lw=1.0, alpha=0.6, label="$O(1/t)$ guide")
+            ax.axvline(20000.0, color="k", ls="--", lw=0.8, alpha=0.4)
+            ax.set_xscale("log")
+            ax.set_yscale("log")
+            ax.set_xticks([1250, 2500, 5000, 10000, 20000, 50000, 100000, 200000])
+            ax.get_xaxis().set_major_formatter(matplotlib.ticker.FixedFormatter(["1.25k", "2.5k", "5k", "10k", "20k", "50k", "100k", "200k"]))
+            ax.get_xaxis().set_minor_formatter(matplotlib.ticker.NullFormatter())
+            ax.set_title(f"{target.capitalize()}, $N = {N}$ ($T = 200,000$)")
+            if r_i == 1:
+                ax.set_xlabel("Outer iterations $t$")
+            if c_i == 0:
+                ax.set_ylabel("$V(z_t) = D_L(z_t, z^\\star)$")
+            ax.grid(True, which="both", ls=":", alpha=0.4)
+            if r_i == 0 and c_i == 0:
+                ax.legend(loc="lower left", fontsize=8, framealpha=0.9)
+    fig_lh.tight_layout()
+    fig_lh.savefig(FIGURES_DIR / "fig1_long_horizon.pdf", bbox_inches="tight")
+    fig_lh.savefig(FIGURES_DIR / "fig1_long_horizon.png", bbox_inches="tight")
+    plt.close(fig_lh)
 
     # --- Standalone G-vs-S Certificate Panel ---
     fig_gs, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4.5))

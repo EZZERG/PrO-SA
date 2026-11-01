@@ -196,7 +196,7 @@ def main() -> None:
             for N in (4, 8):
                 h_val = float(h_tuning[f"gaussian_d{d}_dseed{dseed}_N{N}"]["selected_h"])
                 for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
-                    _run_or_skip("gaussian", d, method, N, "main", dseed, h_val, save_snap=False)
+                    _run_or_skip("gaussian", d, method, N, "main", dseed, h_val, save_snap=True)
 
     df_all = pd.DataFrame(all_rows)
     df_all.to_csv(csv_path, index=False)
@@ -368,14 +368,14 @@ def generate_exp2_figure(df: pd.DataFrame) -> None:
 
 
 def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
-    """Write comprehensive Experiment 2 markdown tables to results/exp2_summary.md."""
+    """Write comprehensive Experiment 2 markdown tables to results/exp2_summary.md (mean ± sd across 10 evaluation seeds)."""
     lines = [
-        "# Experiment 2 Summary: Dimension and Cost in Coupled Regression",
+        "# Experiment 2 Summary: Dimension and Cost in Coupled Regression (`mean ± sd` across 10 evaluation seeds)",
         "",
-        "## 1. $d=2$ Exact Quadrature References (`data/ref_exp2_d2_seed{0,1,2}.npz`)",
+        "## 1. $d=2$ Exact Quadrature References (`data/ref_exp2_d2_seed{0,1,2}.npz`, $\\varepsilon = 0$, $\\lambda = \\sqrt{n} = 8$)",
         "",
-        "| Dataset Seed | $\\|F(z^\\star)\\|_\\infty / \\|z^\\star\\|_\\infty$ | $w^\\star(A)$ | $\\mathrm{NLL}(Q^\\star)$ | $J(Q^\\star)$ | $\\lambda \\rho^\\star$ | Grid-Doubling $\\Delta z^\\star$ | Domain-Widening $\\Delta z^\\star$ |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Dataset Seed | $\\|F(z^\\star)\\|_\\infty / \\|z^\\star\\|_\\infty$ | $w^\\star(A)$ | $\\mathrm{NLL}(Q^\\star)$ | $J(Q^\\star)$ | $\\lambda \\rho^\\star$ | Grid-Doubling $\\Delta z^\\star_{\\mathrm{rel}}$ | Grid-Doubling $\\Delta w^\\star(A)$ | Domain-Widening $\\Delta z^\\star_{\\mathrm{rel}}$ | Domain-Widening $\\Delta w^\\star(A)$ |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for dseed in (0, 1, 2):
         _, _, ref = make_exp2_model_and_ref("gaussian", d=2, dataset_seed=dseed)
@@ -383,17 +383,17 @@ def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
         lines.append(
             f"| {dseed} | `{float(ref['rel_residual']):.3e}` | `{float(ref['w_star_A']):.6f}` | "
             f"`{float(ref['nll_star']):.6f}` | `{float(ref['J_star']):.6f}` | "
-            f"`{float(ref['lam_rho_star']):.4f}` | `{float(ref['rel_diff_z_double']):.3e}` | "
-            f"`{float(ref['rel_diff_z_wide']):.3e}` |"
+            f"`{float(ref['lam_rho_star']):.4f}` | `{float(ref['rel_diff_z_double']):.3e}` | `{float(ref['abs_diff_wA_double']):.3e}` | "
+            f"`{float(ref['rel_diff_z_wide']):.3e}` | `{float(ref['abs_diff_wA_wide']):.3e}` |"
         )
 
     lines.extend(
         [
             "",
-            "## 2. Table 2A — Conjugate Gaussian Regression at $d = 2$ (Final Stage $t = 20{,}000$, Dataset Seed 0)",
+            "## 2. Table 2A — Conjugate Gaussian Regression at $d = 2$ (Final Stage $t = 20{,}000$, Dataset Seed 0, `mean ± sd` across 10 seeds)",
             "",
-            "| $N$ ($\\alpha$) | Method | Sampler | $V(z)$ (mean $\\pm$ s.e.) | $W_1$ max ($u_1, u_2$) | Mode Weight $\\hat w(A)$ ($|\\hat w - w^\\star|$) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ | $\\bar G(z)$ | Full-Data Evals | Wall (s) |",
-            "|---|---|---|---|---|---|---|---|---|---|",
+            "| $N$ ($\\alpha$) | Method | Sampler | $V(z)$ (`mean ± sd`) | $W_1$ max ($u_1, u_2$) (`mean ± sd`) | Mode Weight $\\hat w(A)$ (`|\\hat w - w^\\star|`) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ (`mean ± sd`) | $\\bar G(z)$ (`mean ± sd`) | Jump Acc. Rate | Jump Basin-Cross Frac. | Full-Data Evals | Wall (s) |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
@@ -410,31 +410,37 @@ def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
             if sub.empty:
                 continue
             sampler = str(sub["sampler"].iloc[0])
-            v_m, v_se = float(sub["V"].mean()), float(sub["V"].std(ddof=1) / math.sqrt(len(sub)))
-            w1_m = float(sub["w1"].mean())
+            v_m, v_sd = float(sub["V"].mean()), float(sub["V"].std(ddof=1))
+            w1_m, w1_sd = float(sub["w1"].mean()), float(sub["w1"].std(ddof=1))
             w1_u1 = float(sub["w1_u1"].mean())
             w1_u2 = float(sub["w1_u2"].mean())
             wA_col = "tilt_mass_A" if method in ("EFP", "EFP-ULA") else "bank_frac_A"
-            wA_m = float(sub[wA_col].mean())
-            wA_err = float(sub["mode_weight_err"].mean())
+            wA_m, wA_sd = float(sub[wA_col].mean()), float(sub[wA_col].std(ddof=1))
+            wA_err, wA_err_sd = float(sub["mode_weight_err"].mean()), float(sub["mode_weight_err"].std(ddof=1))
             dnll_m = float(sub["nll_diff"].mean())
-            dnll_se = float(sub["nll_diff"].std(ddof=1) / math.sqrt(len(sub)))
-            gbar_m = float(sub["G_bar"].mean())
+            dnll_sd = float(sub["nll_diff"].std(ddof=1))
+            gbar_m, gbar_sd = float(sub["G_bar"].mean()), float(sub["G_bar"].std(ddof=1))
+            if method == "EFP":
+                ja_str = f"`{float(sub['jump_accept_rate'].mean()):.4f} ± {float(sub['jump_accept_rate'].std(ddof=1)):.4f}`"
+                jc_str = f"`{float(sub['jump_basin_cross_frac'].mean()):.4f} ± {float(sub['jump_basin_cross_frac'].std(ddof=1)):.4f}`"
+            else:
+                ja_str = "—"
+                jc_str = "—"
             evals_m = int(round(sub["full_data_evals"].mean()))
             wall_m = float(sub["wall_clock_s"].mean())
             lines.append(
-                f"| {N} ({N/8:g}) | {method} | `{sampler}` | `{v_m:.3e} ± {v_se:.2e}` | "
-                f"`{w1_m:.4f}` (`{w1_u1:.4f}`, `{w1_u2:.4f}`) | `{wA_m:.4f}` (`{wA_err:.4f}`) | "
-                f"`{dnll_m:+.4f} ± {dnll_se:.4f}` | `{gbar_m:.3e}` | `{evals_m:,}` | `{wall_m:.2f}` |"
+                f"| {N} ({N/8:g}) | {method} | `{sampler}` | `{v_m:.3e} ± {v_sd:.2e}` | "
+                f"`{w1_m:.4f} ± {w1_sd:.4f}` (`{w1_u1:.4f}`, `{w1_u2:.4f}`) | `{wA_m:.4f} ± {wA_sd:.4f}` (`{wA_err:.4f} ± {wA_err_sd:.4f}`) | "
+                f"`{dnll_m:+.4f} ± {dnll_sd:.4f}` | `{gbar_m:.3e} ± {gbar_sd:.2e}` | {ja_str} | {jc_str} | `{evals_m:,}` | `{wall_m:.2f}` |"
             )
 
     lines.extend(
         [
             "",
-            "## 3. Table 2B — Conjugate Gaussian and Non-Conjugate Logistic Regression at $d = 64$ ($t = 20{,}000$, Dataset Seed 0)",
+            "## 3. Table 2B — Conjugate Gaussian and Non-Conjugate Logistic Regression at $d = 64$ ($t = 20{,}000$, Dataset Seed 0, `mean ± sd` across 10 seeds, $M = 2^{16}$ eval draws)",
             "",
-            "| Model | $N$ ($\\alpha$) | Method | Sampler | Test NLL (mean $\\pm$ s.e.) | Paired $\\Delta\\mathrm{NLL}$ vs. EFP | Plug-in Gap $\\hat{\\bar G}(z) \\pm \\mathrm{s.e.}$ | Product Gap $\\hat{\\bar G}_{\\mathrm{prod}}(z)$ | Mode $\\hat w(A)$ | Method Evals | Wall (s) |",
-            "|---|---|---|---|---|---|---|---|---|---|---|",
+            "| Model | $N$ ($\\alpha$) | Method | Sampler | Test NLL (`mean ± sd`) | Paired $\\Delta\\mathrm{NLL}$ vs. EFP (`mean ± sd`) | Plug-in Gap $\\hat{\\bar G}(z)$ (`mean ± sd`) [mean chain s.e.] | Product Gap $\\hat{\\bar G}_{\\mathrm{prod}}(z)$ (`mean ± sd`) | Mode $\\hat w(A)$ (`mean ± sd`) | Jump Acc. Rate | Jump Basin-Cross Frac. | Method Evals | Wall (s) |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
 
@@ -465,35 +471,66 @@ def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
                     continue
                 sampler = str(sub["sampler"].iloc[0])
                 nll_m = float(sub["nll"].mean())
-                nll_se = float(sub["nll"].std(ddof=1) / math.sqrt(len(sub)))
+                nll_sd = float(sub["nll"].std(ddof=1))
                 # Paired difference by seed relative to EFP
                 sub_idx = sub.set_index("seed")
                 common_seeds = sub_idx.index.intersection(efp_sub.index)
                 diffs = sub_idx.loc[common_seeds, "nll"] - efp_sub.loc[common_seeds, "nll"]
                 p_diff_m = float(diffs.mean())
-                p_diff_se = float(diffs.std(ddof=1) / math.sqrt(len(diffs))) if len(diffs) > 1 else 0.0
+                p_diff_sd = float(diffs.std(ddof=1)) if len(diffs) > 1 else 0.0
 
                 gp_m = float(sub["gap_plugin"].mean())
-                gp_se = float(sub["gap_se"].mean())
+                gp_sd = float(sub["gap_plugin"].std(ddof=1))
+                gp_chain_se = float(sub["gap_se"].mean())
                 gprod_m = float(sub["gap_prod"].mean())
+                gprod_sd = float(sub["gap_prod"].std(ddof=1))
                 wA_col = "tilt_mass_A" if method in ("EFP", "EFP-ULA") else "bank_frac_A"
                 wA_m = float(sub[wA_col].mean())
+                wA_sd = float(sub[wA_col].std(ddof=1))
+                if method == "EFP" and mtype == "gaussian":
+                    ja_str = f"`{float(sub['jump_accept_rate'].mean()):.4f} ± {float(sub['jump_accept_rate'].std(ddof=1)):.4f}`"
+                    jc_str = f"`{float(sub['jump_basin_cross_frac'].mean()):.4f} ± {float(sub['jump_basin_cross_frac'].std(ddof=1)):.4f}`"
+                else:
+                    ja_str = "—"
+                    jc_str = "—"
                 evals_m = int(round(sub["full_data_evals"].mean()))
                 wall_m = float(sub["wall_clock_s"].mean())
                 lines.append(
                     f"| {mtype} | {N} ({N/8:g}) | {method} | `{sampler}` | "
-                    f"`{nll_m:.4f} ± {nll_se:.4f}` | `{p_diff_m:+.4f} ± {p_diff_se:.4f}` | "
-                    f"`{gp_m:.4e} ± {gp_se:.2e}` | `{gprod_m:+.4e}` | `{wA_m:.4f}` | "
-                    f"`{evals_m:,}` | `{wall_m:.2f}` |"
+                    f"`{nll_m:.4f} ± {nll_sd:.4f}` | `{p_diff_m:+.4f} ± {p_diff_sd:.4f}` | "
+                    f"`{gp_m:.4e} ± {gp_sd:.2e}` [`{gp_chain_se:.2e}`] | `{gprod_m:+.4e} ± {gprod_sd:.2e}` | `{wA_m:.4f} ± {wA_sd:.4f}` | "
+                    f"{ja_str} | {jc_str} | `{evals_m:,}` | `{wall_m:.2f}` |"
                 )
 
     lines.extend(
         [
             "",
-            "## 4. Robustness Across Dataset Seeds 1 and 2 ($t = 20{,}000$, Gaussian Regression)",
+            "## 4. EFP Jump Diagnostics Across All Checkpoints (`dataset_seed = 0`, Gaussian $d \\in \\{2, 64\\}$, `mean ± sd` across 10 seeds)",
             "",
-            "| Dataset Seed | $d$ | $N$ | Method | $V(z)$ ($d=2$) | Test NLL | Paired $\\Delta\\mathrm{NLL}$ vs. EFP |",
-            "|---|---|---|---|---|---|---|",
+            "| $d$ | $N$ | Checkpoint $t$ | `tilt_mass_A` $Q_{z_t}(A)$ | `bank_frac_A` $\\hat{w}_t(A)$ | Gap $\\bar{G}(z_t)$ / $\\hat{\\bar G}(z_t)$ | Jump Acc. Rate | Jump Basin-Cross Frac. ($A \\leftrightarrow A^c$) |",
+            "|---:|---:|---:|---|---|---|---|---|",
+        ]
+    )
+    efp_gauss = df[(df["dataset_seed"] == 0) & (df["variant"] == "main") & (df["model_type"] == "gaussian") & (df["method"] == "EFP") & (~df["failed"])]
+    for (d_v, N_v), grp in efp_gauss.groupby(["d", "N"]):
+        for ckpt, c_df in grp.groupby("checkpoint"):
+            tm_m, tm_sd = float(c_df["tilt_mass_A"].mean()), float(c_df["tilt_mass_A"].std(ddof=1))
+            bf_m, bf_sd = float(c_df["bank_frac_A"].mean()), float(c_df["bank_frac_A"].std(ddof=1))
+            gp_m, gp_sd = float(c_df["gap_plugin"].mean()), float(c_df["gap_plugin"].std(ddof=1))
+            ja_m, ja_sd = float(c_df["jump_accept_rate"].mean()), float(c_df["jump_accept_rate"].std(ddof=1))
+            jc_m, jc_sd = float(c_df["jump_basin_cross_frac"].mean()), float(c_df["jump_basin_cross_frac"].std(ddof=1))
+            lines.append(
+                f"| {int(d_v)} | {int(N_v)} | {int(ckpt)} | `{tm_m:.4f} ± {tm_sd:.4f}` | `{bf_m:.4f} ± {bf_sd:.4f}` | "
+                f"`{gp_m:.3e} ± {gp_sd:.2e}` | `{ja_m:.4f} ± {ja_sd:.4f}` | `{jc_m:.4f} ± {jc_sd:.4f}` |"
+            )
+
+    lines.extend(
+        [
+            "",
+            "## 5. Robustness Across Dataset Seeds 1 and 2 ($t = 20{,}000$, Gaussian Regression, `mean ± sd` across 10 seeds)",
+            "",
+            "| Dataset Seed | $d$ | $N$ | Method | $V(z)$ ($d=2$, `mean ± sd`) | Test NLL (`mean ± sd`) | Paired $\\Delta\\mathrm{NLL}$ vs. EFP (`mean ± sd`) | Jump Acc. Rate | Jump Basin-Cross Frac. |",
+            "|---|---|---|---|---|---|---|---|---|",
         ]
     )
     for dseed in (1, 2):
@@ -511,22 +548,28 @@ def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
                     sub = sub_cell[(sub_cell["method"] == method) & (~sub_cell["failed"])]
                     if sub.empty:
                         continue
-                    v_str = f"`{float(sub['V'].mean()):.3e}`" if d == 2 else "—"
-                    nll_m = float(sub["nll"].mean())
+                    v_str = f"`{float(sub['V'].mean()):.3e} ± {float(sub['V'].std(ddof=1)):.2e}`" if d == 2 else "—"
+                    nll_m, nll_sd = float(sub["nll"].mean()), float(sub["nll"].std(ddof=1))
                     sub_i = sub.set_index("seed")
                     common = sub_i.index.intersection(efp_c.index)
                     d_nll = sub_i.loc[common, "nll"] - efp_c.loc[common, "nll"]
+                    if method == "EFP":
+                        ja_str = f"`{float(sub['jump_accept_rate'].mean()):.4f} ± {float(sub['jump_accept_rate'].std(ddof=1)):.4f}`"
+                        jc_str = f"`{float(sub['jump_basin_cross_frac'].mean()):.4f} ± {float(sub['jump_basin_cross_frac'].std(ddof=1)):.4f}`"
+                    else:
+                        ja_str = "—"
+                        jc_str = "—"
                     lines.append(
-                        f"| {dseed} | {d} | {N} | {method} | {v_str} | `{nll_m:.4f}` | "
-                        f"`{float(d_nll.mean()):+.4f} ± {float(d_nll.std(ddof=1)/math.sqrt(len(d_nll))):.4f}` |"
+                        f"| {dseed} | {d} | {N} | {method} | {v_str} | `{nll_m:.4f} ± {nll_sd:.4f}` | "
+                        f"`{float(d_nll.mean()):+.4f} ± {float(d_nll.std(ddof=1)):.4f}` | {ja_str} | {jc_str} |"
                     )
 
     lines.extend(
         [
             "",
-            "## 5. Table 2' (Appendix) — $d = 2$ Tilt Certificate Panel ($S$, $\\mathrm{KL}$ Terms, $J$-Gap, $G$, KS at $t = 20{,}000$)",
+            "## 6. Table 2' (Appendix) — $d = 2$ Tilt Certificate Panel ($S$, $\\mathrm{KL}$ Terms, $J$-Gap, $G$, KS at $t = 20{,}000$, `mean ± sd` across 10 seeds)",
             "",
-            "| $N$ | Method | $V(z_T)$ | $\\mathrm{KS}$ max ($u_1, u_2$) | $\\mathrm{KL}(Q_z \\| Q^\\star)$ | $\\mathrm{KL}(Q^\\star \\| Q_z)$ | $J(Q_z) - J(Q^\\star)$ | $S(z_T)$ | $G(z_T)$ | Ratio $G / S$ |",
+            "| $N$ | Method | $V(z_T)$ (`mean ± sd`) | $\\mathrm{KS}$ max ($u_1, u_2$) | $\\mathrm{KL}(Q_z \\| Q^\\star)$ | $\\mathrm{KL}(Q^\\star \\| Q_z)$ | $J(Q_z) - J(Q^\\star)$ | $S(z_T)$ (`mean ± sd`) | $G(z_T)$ (`mean ± sd`) | Ratio $G / S$ |",
             "|---|---|---|---|---|---|---|---|---|---|",
         ]
     )
@@ -535,19 +578,19 @@ def write_exp2_summary(df: pd.DataFrame, h_tuning: Dict[str, Any]) -> None:
             sub = df_d2[(df_d2["N"] == N) & (df_d2["method"] == method) & (~df_d2["failed"])]
             if sub.empty:
                 continue
-            v_m = float(sub["V"].mean())
-            ks_m = float(sub["ks"].mean())
+            v_m, v_sd = float(sub["V"].mean()), float(sub["V"].std(ddof=1))
+            ks_m, ks_sd = float(sub["ks"].mean()), float(sub["ks"].std(ddof=1))
             ks_u1 = float(sub["ks_u1"].mean())
             ks_u2 = float(sub["ks_u2"].mean())
             klf = float(sub["kl_fwd"].mean())
             klr = float(sub["kl_rev"].mean())
             jg = float(sub["J_gap"].mean())
-            s_m = float(sub["S"].mean())
-            g_m = float(sub["G"].mean())
+            s_m, s_sd = float(sub["S"].mean()), float(sub["S"].std(ddof=1))
+            g_m, g_sd = float(sub["G"].mean()), float(sub["G"].std(ddof=1))
             ratio = g_m / max(s_m, 1e-30)
             lines.append(
-                f"| {N} | {method} | `{v_m:.3e}` | `{ks_m:.4f}` (`{ks_u1:.4f}`, `{ks_u2:.4f}`) | "
-                f"`{klf:.3e}` | `{klr:.3e}` | `{jg:.3e}` | `{s_m:.3e}` | `{g_m:.3e}` | `{ratio:.2f}` |"
+                f"| {N} | {method} | `{v_m:.3e} ± {v_sd:.2e}` | `{ks_m:.4f} ± {ks_sd:.4f}` (`{ks_u1:.4f}`, `{ks_u2:.4f}`) | "
+                f"`{klf:.3e}` | `{klr:.3e}` | `{jg:.3e}` | `{s_m:.3e} ± {s_sd:.2e}` | `{g_m:.3e} ± {g_sd:.2e}` | `{ratio:.2f}` |"
             )
 
     (RESULTS_DIR / "exp2_summary.md").write_text("\n".join(lines) + "\n")

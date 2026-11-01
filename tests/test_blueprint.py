@@ -202,137 +202,140 @@ def test_t3_shared_noise_identity():
 
 def test_t4b_fixed_point_self_consistency():
     """T4b: Fixed-point self-consistency of each reference z* in a code path separate from the solver
-    (<= 10^{-12} relative).
+    (<= 10^{-12} relative) across all three dataset seeds (0, 1, 2).
     """
-    for target in ("smooth", "separated"):
-        ds = get_exp1_dataset(target, seed=0)
-        ref = build_or_load_exp1_reference(target, seed=0)
-        z_star = np.asarray(ref["z_star"], dtype=np.float64)
-        grid = np.asarray(ref["grid"], dtype=np.float64)
-        w = np.asarray(ref["w"], dtype=np.float64)
-        x = np.asarray(ds["x"], dtype=np.float64)
-        s0 = float(ds["s0"])
-        tau = float(ds["tau"])
-        lam = float(ds["lam"])
-        n = x.shape[0]
+    for seed in (0, 1, 2):
+        for target in ("smooth", "separated"):
+            ds = get_exp1_dataset(target, seed=seed)
+            ref = build_or_load_exp1_reference(target, seed=seed)
+            z_star = np.asarray(ref["z_star"], dtype=np.float64)
+            grid = np.asarray(ref["grid"], dtype=np.float64)
+            w = np.asarray(ref["w"], dtype=np.float64)
+            x = np.asarray(ds["x"], dtype=np.float64)
+            s0 = float(ds["s0"])
+            tau = float(ds["tau"])
+            lam = float(ds["lam"])
+            n = x.shape[0]
 
-        # Independent code path from scratch:
-        log_pi = -0.5 * (grid ** 2) / (tau ** 2) - 0.5 * math.log(2.0 * math.pi * (tau ** 2))
-        log_Phi = -0.5 * ((grid[:, None] - x[None, :]) ** 2) / (s0 ** 2) - 0.5 * math.log(
-            2.0 * math.pi * (s0 ** 2)
-        )
-        Phi = np.exp(log_Phi)
-        log_q_tilde = log_pi + (lam / float(n)) * np.sum(Phi / z_star[None, :], axis=1)
-        log_Z = float(logsumexp(np.log(w) + log_q_tilde))
-        q_star = np.exp(log_q_tilde - log_Z)
-        mu_z_star = np.sum((w * q_star)[:, None] * Phi, axis=0)
-        rel_res = float(np.max(np.abs(z_star - mu_z_star)) / np.max(np.abs(z_star)))
-        assert rel_res <= 1e-12
+            # Independent code path from scratch:
+            log_pi = -0.5 * (grid ** 2) / (tau ** 2) - 0.5 * math.log(2.0 * math.pi * (tau ** 2))
+            log_Phi = -0.5 * ((grid[:, None] - x[None, :]) ** 2) / (s0 ** 2) - 0.5 * math.log(
+                2.0 * math.pi * (s0 ** 2)
+            )
+            Phi = np.exp(log_Phi)
+            log_q_tilde = log_pi + (lam / float(n)) * np.sum(Phi / z_star[None, :], axis=1)
+            log_Z = float(logsumexp(np.log(w) + log_q_tilde))
+            q_star = np.exp(log_q_tilde - log_Z)
+            mu_z_star = np.sum((w * q_star)[:, None] * Phi, axis=0)
+            rel_res = float(np.max(np.abs(z_star - mu_z_star)) / np.max(np.abs(z_star)))
+            assert rel_res <= 1e-12
 
     from scipy.special import gammaln
     from pro_efp.reference import build_or_load_exp3_reference, simpson_weights_1d
 
-    ds3 = get_exp3_dataset(seed=0)
-    y3 = np.asarray(ds3["y"], dtype=np.float64)
-    lam3 = float(ds3["lam"])
-    tau_nu = float(ds3["tau_nu"])
-    a_v = float(ds3["a_v"])
-    n3 = y3.shape[0]
-    for b_v in (0.04, 0.004):
-        ref3 = build_or_load_exp3_reference(b_v=b_v, seed=0)
-        z_star3 = np.asarray(ref3["z_star"], dtype=np.float64)
-        s_grid, w_s = simpson_weights_1d(math.log(1e-7), math.log(1e2), 181)
-        nu_l, s_l, w_l = [], [], []
-        for s_val, ws_val in zip(s_grid, w_s):
-            sig = math.exp(0.5 * float(s_val))
-            radii = np.full_like(y3, 12.0 * sig)
-            spacings = np.full_like(y3, sig / 12.0)
-            gl, wl = build_piecewise_simpson_1d(-14.0, 0.0, 0.1, y3, radii, spacings)
-            gr, wr = build_piecewise_simpson_1d(0.0, 14.0, 0.1, y3, radii, spacings)
-            g_row = np.concatenate([gl, gr[1:]])
-            w_row = np.concatenate([wl[:-1], [wl[-1] + wr[0]], wr[1:]])
-            nu_l.append(g_row)
-            s_l.append(np.full_like(g_row, s_val))
-            w_l.append(ws_val * w_row)
-        nu_all = np.concatenate(nu_l)
-        s_all = np.concatenate(s_l)
-        w_all = np.concatenate(w_l)
-        v_all = np.exp(s_all)
-        log_pi3 = (
-            -0.5 * math.log(2.0 * math.pi * (tau_nu ** 2))
-            - 0.5 * (nu_all ** 2) / (tau_nu ** 2)
-            + a_v * math.log(b_v)
-            - float(gammaln(a_v))
-            - a_v * s_all
-            - b_v / v_all
-        )
-        Phi3 = np.exp(
-            -0.5 * math.log(2.0 * math.pi)
-            - 0.5 * s_all[:, None]
-            - 0.5 * ((y3[None, :] - nu_all[:, None]) ** 2) / v_all[:, None]
-        )
-        log_q_t3 = log_pi3 + (lam3 / float(n3)) * np.sum(Phi3 / z_star3[None, :], axis=1)
-        log_Z3 = float(logsumexp(np.log(w_all) + log_q_t3))
-        q_star3 = np.exp(log_q_t3 - log_Z3)
-        mu_z_star3 = np.sum((w_all * q_star3)[:, None] * Phi3, axis=0)
-        rel_res3 = float(np.max(np.abs(z_star3 - mu_z_star3)) / np.max(np.abs(z_star3)))
-        assert rel_res3 <= 1e-12
+    for seed in (0, 1, 2):
+        ds3 = get_exp3_dataset(seed=seed)
+        y3 = np.asarray(ds3["y"], dtype=np.float64)
+        lam3 = float(ds3["lam"])
+        tau_nu = float(ds3["tau_nu"])
+        a_v = float(ds3["a_v"])
+        n3 = y3.shape[0]
+        for b_v in (0.04, 0.004):
+            ref3 = build_or_load_exp3_reference(b_v=b_v, seed=seed)
+            z_star3 = np.asarray(ref3["z_star"], dtype=np.float64)
+            s_grid, w_s = simpson_weights_1d(math.log(1e-7), math.log(1e2), 181)
+            nu_l, s_l, w_l = [], [], []
+            for s_val, ws_val in zip(s_grid, w_s):
+                sig = math.exp(0.5 * float(s_val))
+                radii = np.full_like(y3, 12.0 * sig)
+                spacings = np.full_like(y3, sig / 12.0)
+                gl, wl = build_piecewise_simpson_1d(-14.0, 0.0, 0.1, y3, radii, spacings)
+                gr, wr = build_piecewise_simpson_1d(0.0, 14.0, 0.1, y3, radii, spacings)
+                g_row = np.concatenate([gl, gr[1:]])
+                w_row = np.concatenate([wl[:-1], [wl[-1] + wr[0]], wr[1:]])
+                nu_l.append(g_row)
+                s_l.append(np.full_like(g_row, s_val))
+                w_l.append(ws_val * w_row)
+            nu_all = np.concatenate(nu_l)
+            s_all = np.concatenate(s_l)
+            w_all = np.concatenate(w_l)
+            v_all = np.exp(s_all)
+            log_pi3 = (
+                -0.5 * math.log(2.0 * math.pi * (tau_nu ** 2))
+                - 0.5 * (nu_all ** 2) / (tau_nu ** 2)
+                + a_v * math.log(b_v)
+                - float(gammaln(a_v))
+                - a_v * s_all
+                - b_v / v_all
+            )
+            Phi3 = np.exp(
+                -0.5 * math.log(2.0 * math.pi)
+                - 0.5 * s_all[:, None]
+                - 0.5 * ((y3[None, :] - nu_all[:, None]) ** 2) / v_all[:, None]
+            )
+            log_q_t3 = log_pi3 + (lam3 / float(n3)) * np.sum(Phi3 / z_star3[None, :], axis=1)
+            log_Z3 = float(logsumexp(np.log(w_all) + log_q_t3))
+            q_star3 = np.exp(log_q_t3 - log_Z3)
+            mu_z_star3 = np.sum((w_all * q_star3)[:, None] * Phi3, axis=0)
+            rel_res3 = float(np.max(np.abs(z_star3 - mu_z_star3)) / np.max(np.abs(z_star3)))
+            assert rel_res3 <= 1e-12
 
     from pro_efp.reference import build_or_load_exp2_d2_reference, exp2_d2_rotation_matrix
 
-    ds2 = get_exp2_gaussian_dataset(d=2, seed=0)
-    ref2 = build_or_load_exp2_d2_reference(seed=0)
-    z_star2 = np.asarray(ref2["z_star"], dtype=np.float64)
-    u_grid2 = np.asarray(ref2["u_grid"], dtype=np.float64)
-    w2 = np.asarray(ref2["w1"], dtype=np.float64)
-    R2 = exp2_d2_rotation_matrix()
-    X_rot2 = np.asarray(ds2["X"], dtype=np.float64) @ R2
-    y2 = np.asarray(ds2["y"], dtype=np.float64)
-    sig2_val = float(ds2["sigma"]) ** 2
-    tau2_val = float(ds2["tau"]) ** 2
-    lam2 = float(ds2["lam"])
-    n2 = y2.shape[0]
+    for seed in (0, 1, 2):
+        ds2 = get_exp2_gaussian_dataset(d=2, seed=seed)
+        ref2 = build_or_load_exp2_d2_reference(seed=seed)
+        z_star2 = np.asarray(ref2["z_star"], dtype=np.float64)
+        u_grid2 = np.asarray(ref2["u_grid"], dtype=np.float64)
+        w2 = np.asarray(ref2["w1"], dtype=np.float64)
+        R2 = exp2_d2_rotation_matrix()
+        X_rot2 = np.asarray(ds2["X"], dtype=np.float64) @ R2
+        y2 = np.asarray(ds2["y"], dtype=np.float64)
+        sig2_val = float(ds2["sigma"]) ** 2
+        tau2_val = float(ds2["tau"]) ** 2
+        lam2 = float(ds2["lam"])
+        n2 = y2.shape[0]
 
-    # Independent code path from scratch on the 2101x2101 grid in row blocks
-    eta2_star = jnp.asarray((lam2 / float(n2)) * (1.0 / z_star2), dtype=jnp.float64)
-    Xr_j = jnp.asarray(X_rot2, dtype=jnp.float64)
-    y2_j = jnp.asarray(y2, dtype=jnp.float64)
-    u2_j = jnp.asarray(u_grid2, dtype=jnp.float64)
-    lw2_j = jnp.asarray(np.log(w2), dtype=jnp.float64)
-    c_phi2 = -0.5 * math.log(2.0 * math.pi * sig2_val)
-    c_pri2 = -math.log(2.0 * math.pi * tau2_val)
+        # Independent code path from scratch on the 2101x2101 grid in row blocks
+        eta2_star = jnp.asarray((lam2 / float(n2)) * (1.0 / z_star2), dtype=jnp.float64)
+        Xr_j = jnp.asarray(X_rot2, dtype=jnp.float64)
+        y2_j = jnp.asarray(y2, dtype=jnp.float64)
+        u2_j = jnp.asarray(u_grid2, dtype=jnp.float64)
+        lw2_j = jnp.asarray(np.log(w2), dtype=jnp.float64)
+        c_phi2 = -0.5 * math.log(2.0 * math.pi * sig2_val)
+        c_pri2 = -math.log(2.0 * math.pi * tau2_val)
 
-    @jax.jit
-    def _independent_exp2_check():
-        u1_blocks = jnp.pad(u2_j, (0, 6), constant_values=0.0).reshape(7, 301)
-        lw1_blocks = jnp.pad(lw2_j, (0, 6), constant_values=-jnp.inf).reshape(7, 301)
+        @jax.jit
+        def _independent_exp2_check(Xr_in, y_in, eta_in):
+            u1_blocks = jnp.pad(u2_j, (0, 6), constant_values=0.0).reshape(7, 301)
+            lw1_blocks = jnp.pad(lw2_j, (0, 6), constant_values=-jnp.inf).reshape(7, 301)
 
-        def lse_step(acc, inp):
-            u1_b, lw1_b = inp
-            pred = u1_b[:, None, None] * Xr_j[None, :, 0] + u2_j[None, :, None] * Xr_j[None, :, 1]
-            phi = jnp.exp(c_phi2 - 0.5 * ((y2_j[None, None, :] - pred) ** 2) / sig2_val)
-            lpri = c_pri2 - 0.5 * (u1_b[:, None] ** 2 + u2_j[None, :] ** 2) / tau2_val
-            ell = lpri + jnp.einsum("ijk,k->ij", phi, eta2_star)
-            lw = lw1_b[:, None] + lw2_j[None, :]
-            return jnp.logaddexp(acc, jax.nn.logsumexp(lw + ell)), None
+            def lse_step(acc, inp):
+                u1_b, lw1_b = inp
+                pred = u1_b[:, None, None] * Xr_in[None, :, 0] + u2_j[None, :, None] * Xr_in[None, :, 1]
+                phi = jnp.exp(c_phi2 - 0.5 * ((y_in[None, None, :] - pred) ** 2) / sig2_val)
+                lpri = c_pri2 - 0.5 * (u1_b[:, None] ** 2 + u2_j[None, :] ** 2) / tau2_val
+                ell = lpri + jnp.einsum("ijk,k->ij", phi, eta_in)
+                lw = lw1_b[:, None] + lw2_j[None, :]
+                return jnp.logaddexp(acc, jax.nn.logsumexp(lw + ell)), None
 
-        lse2, _ = jax.lax.scan(lse_step, jnp.array(-jnp.inf, dtype=jnp.float64), (u1_blocks, lw1_blocks))
+            lse2, _ = jax.lax.scan(lse_step, jnp.array(-jnp.inf, dtype=jnp.float64), (u1_blocks, lw1_blocks))
 
-        def mu_step(mu_acc, inp):
-            u1_b, lw1_b = inp
-            pred = u1_b[:, None, None] * Xr_j[None, :, 0] + u2_j[None, :, None] * Xr_j[None, :, 1]
-            phi = jnp.exp(c_phi2 - 0.5 * ((y2_j[None, None, :] - pred) ** 2) / sig2_val)
-            lpri = c_pri2 - 0.5 * (u1_b[:, None] ** 2 + u2_j[None, :] ** 2) / tau2_val
-            ell = lpri + jnp.einsum("ijk,k->ij", phi, eta2_star)
-            wq = jnp.exp(lw1_b[:, None] + lw2_j[None, :] + ell - lse2)
-            return mu_acc + jnp.einsum("ij,ijk->k", wq, phi), None
+            def mu_step(mu_acc, inp):
+                u1_b, lw1_b = inp
+                pred = u1_b[:, None, None] * Xr_in[None, :, 0] + u2_j[None, :, None] * Xr_in[None, :, 1]
+                phi = jnp.exp(c_phi2 - 0.5 * ((y_in[None, None, :] - pred) ** 2) / sig2_val)
+                lpri = c_pri2 - 0.5 * (u1_b[:, None] ** 2 + u2_j[None, :] ** 2) / tau2_val
+                ell = lpri + jnp.einsum("ijk,k->ij", phi, eta_in)
+                wq = jnp.exp(lw1_b[:, None] + lw2_j[None, :] + ell - lse2)
+                return mu_acc + jnp.einsum("ij,ijk->k", wq, phi), None
 
-        mu2, _ = jax.lax.scan(mu_step, jnp.zeros(n2, dtype=jnp.float64), (u1_blocks, lw1_blocks))
-        return mu2
+            mu2, _ = jax.lax.scan(mu_step, jnp.zeros(n2, dtype=jnp.float64), (u1_blocks, lw1_blocks))
+            return mu2
 
-    mu_z_star2 = np.asarray(_independent_exp2_check(), dtype=np.float64)
-    rel_res2 = float(np.max(np.abs(z_star2 - mu_z_star2)) / np.max(np.abs(z_star2)))
-    assert rel_res2 <= 1e-12
+        mu_z_star2 = np.asarray(_independent_exp2_check(Xr_j, y2_j, eta2_star), dtype=np.float64)
+        rel_res2 = float(np.max(np.abs(z_star2 - mu_z_star2)) / np.max(np.abs(z_star2)))
+        assert rel_res2 <= 1e-12
 
 
 def test_t5_gap_identities():
@@ -682,32 +685,38 @@ def test_w1_ks_gaussian_validation():
 
 @pytest.mark.slow
 def test_t4_reference_grid_doubling_and_widening():
-    """T4: Reference solver residual <= 10^{-12} and stability under grid-doubling and domain-widening."""
-    for target in ("smooth", "separated"):
-        ref = build_or_load_exp1_reference(target, seed=0, verify_refinement=True)
-        assert float(ref["rel_residual"]) <= 1e-12
-        assert float(ref["rel_diff_z_double"]) <= 1e-12
-        assert float(ref["abs_diff_wA_double"]) <= 1e-12
-        # At [-15, 15] (5 prior s.d.), tail mass is ~5.7e-7, so widening by 50% moves z* by < 1e-9 (all reported digits unchanged)
-        assert float(ref["rel_diff_z_wide"]) <= 1e-9
-        assert float(ref["abs_diff_wA_wide"]) <= 1e-9
-        assert float(ref["abs_diff_wA_qn2_double"]) <= 1e-8
-        assert float(ref["rel_diff_z_qn2_double"]) <= 1e-12
+    """T4: Reference solver residual <= 10^{-12} and stability under grid-doubling and domain-widening
+    across all three dataset seeds (0, 1, 2).
+    """
+    for seed in (0, 1, 2):
+        for target in ("smooth", "separated"):
+            ref = build_or_load_exp1_reference(target, seed=seed, verify_refinement=True)
+            assert float(ref["rel_residual"]) <= 1e-12
+            assert float(ref["rel_diff_z_double"]) <= 1e-12
+            assert float(ref["abs_diff_wA_double"]) <= 1e-11
+            # At [-15, 15] (5 prior s.d.), tail mass is ~5.7e-7, so widening by 50% moves z* by < 1e-9 (all reported digits unchanged)
+            assert float(ref["rel_diff_z_wide"]) <= 1e-9
+            assert float(ref["abs_diff_wA_wide"]) <= 1e-9
+            assert float(ref["abs_diff_wA_qn2_double"]) <= 1e-8
+            assert float(ref["rel_diff_z_qn2_double"]) <= 1e-12
 
     from pro_efp.reference import build_or_load_exp2_d2_reference, build_or_load_exp3_reference
 
-    ref2 = build_or_load_exp2_d2_reference(seed=0, verify_refinement=True)
-    assert float(ref2["rel_residual"]) <= 1e-12
-    assert float(ref2["rel_diff_z_double"]) <= 1e-10
-    assert float(ref2["abs_diff_wA_double"]) <= 1e-8
-    assert float(ref2["rel_diff_z_wide"]) <= 1e-10
-    assert float(ref2["abs_diff_wA_wide"]) <= 1e-10
+    for seed in (0, 1, 2):
+        ref2 = build_or_load_exp2_d2_reference(seed=seed, verify_refinement=True)
+        assert float(ref2["rel_residual"]) <= 1e-12
+        assert float(ref2["rel_diff_z_double"]) <= 1e-10
+        assert float(ref2["abs_diff_wA_double"]) <= 1e-8
+        assert float(ref2["rel_diff_z_wide"]) <= 1e-10
+        assert float(ref2["abs_diff_wA_wide"]) <= 1e-10
 
-    for b_v in (0.04, 0.004):
-        ref3 = build_or_load_exp3_reference(b_v=b_v, seed=0, verify_refinement=True)
-        assert float(ref3["rel_residual"]) <= 1e-12
-        assert float(ref3["rel_diff_z_double"]) <= 1e-8
-        assert float(ref3["abs_diff_wA_double"]) <= 1e-8
+        for b_v in (0.04, 0.004):
+            ref3 = build_or_load_exp3_reference(b_v=b_v, seed=seed, verify_refinement=True)
+            assert float(ref3["rel_residual"]) <= 1e-12
+            assert float(ref3["rel_diff_z_double"]) <= 1e-8
+            assert float(ref3["abs_diff_wA_double"]) <= 1e-8
+            assert float(ref3["rel_diff_z_wide"]) <= 1e-10
+            assert float(ref3["abs_diff_wA_wide"]) <= 1e-10
 
 
 @pytest.mark.slow

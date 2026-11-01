@@ -696,10 +696,10 @@ def exp2_d64_evaluate_frozen_z_batched(
     p_J: float = 0.2,
     K_ev: int = 8,
     B_ev: int = 1000,
-    M_ev: int = 2000,
+    M_ev: int = 8192,
     init_step: float = 0.1,
 ) -> list[Dict[str, Any]]:
-    """Run the Section 2.9 evaluation sampler (K_ev=8, B_ev=1000, M_ev=2000) across a batch of S
+    """Run the Section 2.9 evaluation sampler (K_ev=8, B_ev=1000, M_ev=8192 -> M=2^16 draws) across a batch of S
     frozen coordinates log_z_batch (shape (S, n)) at d = 64, and compute:
       - held-out test NLL on the 5,000 test pairs
       - mode weight Q_z(A) on A = {v_d^T theta < 0}

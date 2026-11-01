@@ -364,6 +364,8 @@ def evaluate_exp1_qn2_row(
                 "time_to_first_failure": 0,
                 "tilt_mass_A": float("nan"),
                 "bank_frac_A": w_A_qn2,
+                "jump_accept_rate": float("nan"),
+                "jump_basin_cross_frac": float("nan"),
                 "tunables": "exact_2d_quadrature_m2",
             }
         )
@@ -444,6 +446,8 @@ def run_exp1_cell(
                         "time_to_first_failure": 0,
                         "tilt_mass_A": float("nan"),
                         "bank_frac_A": w_A_qn1,
+                        "jump_accept_rate": float("nan"),
+                        "jump_basin_cross_frac": float("nan"),
                         "tunables": "analytic_tempered_posterior",
                     }
                 )
@@ -517,6 +521,9 @@ def run_exp1_cell(
     diverged_arr = np.asarray(out["diverged"])    # (S,)
     first_fail_arr = np.asarray(out["time_to_first_failure"])  # (S,)
     log_z_hist = np.asarray(out["log_z_hist"]) if "log_z_hist" in out else log_mu_hist
+    j_props_hist = np.asarray(out["jump_props_hist"]) if "jump_props_hist" in out else None
+    j_accs_hist = np.asarray(out["jump_accs_hist"]) if "jump_accs_hist" in out else None
+    j_cross_hist = np.asarray(out["jump_crosses_hist"]) if "jump_crosses_hist" in out else None
 
     rows: List[Dict[str, Any]] = []
     snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -552,6 +559,15 @@ def run_exp1_cell(
                 failed_at_ckpt = bool(failed_arr[s_idx]) and (0 < fail_t <= ckpt)
                 div_at_ckpt = bool(diverged_arr[s_idx]) and (0 < fail_t <= ckpt)
                 bank_frac_A = float(np.mean(theta_ckpt[s_idx] < 0.0))
+                if method == "EFP" and p_J > 0.0 and j_props_hist is not None:
+                    jp = float(j_props_hist[s_idx, idx])
+                    ja = float(j_accs_hist[s_idx, idx])
+                    jc = float(j_cross_hist[s_idx, idx])
+                    j_acc_rate = (ja / jp) if jp > 0.0 else float("nan")
+                    j_cross_frac = (jc / ja) if ja > 0.0 else (0.0 if jp > 0.0 else float("nan"))
+                else:
+                    j_acc_rate = float("nan")
+                    j_cross_frac = float("nan")
                 rows.append(
                     {
                         "experiment": "exp1",
@@ -586,6 +602,8 @@ def run_exp1_cell(
                         "time_to_first_failure": fail_t if failed_at_ckpt else 0,
                         "tilt_mass_A": m["tilt_mass_A"],
                         "bank_frac_A": bank_frac_A,
+                        "jump_accept_rate": j_acc_rate,
+                        "jump_basin_cross_frac": j_cross_frac,
                         "tunables": tunables_str,
                     }
                 )
@@ -661,6 +679,8 @@ def run_exp1_cell(
                         "time_to_first_failure": fail_t if failed_at_ckpt else 0,
                         "tilt_mass_A": float("nan"),
                         "bank_frac_A": m["bank_frac_A"],
+                        "jump_accept_rate": float("nan"),
+                        "jump_basin_cross_frac": float("nan"),
                         "tunables": tunables_str,
                     }
                 )

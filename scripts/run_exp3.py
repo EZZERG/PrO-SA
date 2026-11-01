@@ -122,7 +122,7 @@ def main() -> None:
         bv_str = bv_tag(b_v)
         for N in (4, 64):
             h_val = float(h_tuning[f"bv_{bv_str}_dseed0_N{N}_prior"]["selected_h"])
-            methods_here = ["EFP", "EFP-ULA", "WGF", "McLatchie2026"]
+            methods_here = ["EFP", "EFP-local", "EFP-ULA", "WGF", "McLatchie2026"]
             if N == 64 or (N == 4 and abs(b_v - 0.004) < 1e-6):
                 methods_here.append("EFP-PoisGibbs")
             for method in methods_here:
@@ -426,17 +426,32 @@ def generate_exp3_figures(part_a: Dict[str, Any], df: pd.DataFrame, df_hsweep: p
 
 
 def write_exp3_summary(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
-    """Write results/exp3_summary.md with Table 3, near-needle start, robustness seeds, and Table 3'."""
-    lines = ["# Experiment 3 — Summary Tables and Diagnostics\n"]
-    lines.append("## Table 3 (Main Text): Final Stage (t = 20,000, Dataset Seed 0, Prior Start)\n")
-    lines.append("| $b_v$ | $N$ | Method | Evals | Wall (s) | Fails | $V(z)$ (mean ± sd) | $W_1(\\nu)$ | $W_1(s)$ | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ | Needle Mass $Q(\\nu>0)$ | Floor Mass | Max Rej Streak |")
-    lines.append("|---:|---:|---|---:|---:|---:|---|---|---|---|---|---|---:|")
+    """Write results/exp3_summary.md with Reference Table, Table 3, near-needle start, jump & stall diagnostics, robustness seeds, and Table 3' (mean ± sd across 10 evaluation seeds)."""
+    lines = ["# Experiment 3 — Summary Tables and Diagnostics (`mean ± sd` across 10 evaluation seeds)\n"]
+
+    lines.append("## 1. 2-D Reference Fixed-Point Solutions (`data/ref_exp3_bv{0.04,0.004}_seed{0,1,2}.npz`, $\\varepsilon = 0$, $\\lambda = \\sqrt{n} = 4$)\n")
+    lines.append("| $b_v$ | Dataset Seed | $\\|F(z^\\star)\\|_\\infty / \\|z^\\star\\|_\\infty$ | $w^\\star(\\nu < 0)$ | Needle Mass $Q^\\star(\\nu > 0)$ | Floor Mass | $\\mathrm{NLL}(Q^\\star)$ | $\\lambda \\rho^\\star$ | Grid-Doubling $\\Delta z^\\star_{\\mathrm{rel}}$ | Grid-Doubling $\\Delta w^\\star(A)$ | Domain-Widening $\\Delta z^\\star_{\\mathrm{rel}}$ | Domain-Widening $\\Delta w^\\star(A)$ |")
+    lines.append("|---:|---:|---|---|---|---|---|---|---|---|---|---|")
+    for b_v in (0.04, 0.004):
+        for dseed in (0, 1, 2):
+            _, _, ref, _ = make_exp3_model_and_ref(b_v=b_v, dataset_seed=dseed)
+            lines.append(
+                f"| {b_v} | {dseed} | `{float(ref['rel_residual']):.2e}` | `{float(ref['w_star_A']):.6f}` | "
+                f"`{float(ref['needle_mass_star']):.6f}` | `{float(ref['floor_mass_star']):.2e}` | "
+                f"`{float(ref['nll_star']):.6f}` | `{float(ref['lam_rho_star']):.4f}` | "
+                f"`{float(ref['rel_diff_z_double']):.2e}` | `{float(ref['abs_diff_wA_double']):.2e}` | "
+                f"`{float(ref['rel_diff_z_wide']):.2e}` | `{float(ref['abs_diff_wA_wide']):.2e}` |"
+            )
+
+    lines.append("\n## 2. Table 3 (Main Text): Final Stage ($t = 20,000$, Dataset Seed 0, Prior Start, `mean ± sd` across 10 seeds)\n")
+    lines.append("| $b_v$ | $N$ | Method | Evals | Wall (s) | Fails | $V(z)$ (`mean ± sd`) | $W_1(\\nu)$ (`mean ± sd`) | $W_1(s)$ (`mean ± sd`) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ (`mean ± sd`) | Needle Mass $Q(\\nu>0)$ (`mean ± sd`) | Floor Mass | Max Rej Streak | Stall Frac. ($>100$) (`mean ± sd`) | Jump Acc. Rate | Jump Basin-Cross Frac. |")
+    lines.append("|---:|---:|---|---:|---:|---:|---|---|---|---|---|---|---:|---|---|---|")
 
     df_m20 = df[(df["dataset_seed"] == 0) & (df["variant"] == "main") & (df["checkpoint"] == 20000)]
     for b_v in (0.04, 0.004):
         for N in (4, 64):
             sub_cell = df_m20[(np.isclose(df_m20["b_v"], b_v)) & (df_m20["N"] == N)]
-            for method in ["EFP", "EFP-PoisGibbs", "EFP-ULA", "WGF", "McLatchie2026"]:
+            for method in ["EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA", "WGF", "McLatchie2026"]:
                 sub = sub_cell[sub_cell["method"] == method]
                 if sub.empty:
                     continue
@@ -445,26 +460,33 @@ def write_exp3_summary(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
                 if not ok.empty:
                     evals = int(ok["evals"].mean())
                     wall = float(ok["wall_s_run"].mean())
-                    v_str = f"{ok['V'].mean():.3e} ± {ok['V'].std():.2e}"
-                    w1_nu = f"{ok['w1_nu'].mean():.4f}"
-                    w1_s = f"{ok['w1_s'].mean():.4f}"
-                    nll_str = f"{ok['nll_diff'].mean():+.4f} ± {ok['nll_diff'].std():.4f}"
-                    nm_str = f"{ok['needle_mass'].mean():.4f} ± {ok['needle_mass'].std():.4f}"
-                    fm_str = f"{ok['var_floor_mass'].mean():.2e}"
+                    v_str = f"`{ok['V'].mean():.3e} ± {ok['V'].std(ddof=1):.2e}`"
+                    w1_nu = f"`{ok['w1_nu'].mean():.4f} ± {ok['w1_nu'].std(ddof=1):.4f}`"
+                    w1_s = f"`{ok['w1_s'].mean():.4f} ± {ok['w1_s'].std(ddof=1):.4f}`"
+                    nll_str = f"`{ok['nll_diff'].mean():+.4f} ± {ok['nll_diff'].std(ddof=1):.4f}`"
+                    nm_str = f"`{ok['needle_mass'].mean():.4f} ± {ok['needle_mass'].std(ddof=1):.4f}`"
+                    fm_str = f"`{ok['var_floor_mass'].mean():.2e}`"
                     strk = int(sub["max_rej_streak"].max())
+                    sf_str = f"`{ok['stall_frac_gt100'].mean():.4f} ± {ok['stall_frac_gt100'].std(ddof=1):.4f}`"
+                    if method == "EFP":
+                        ja_str = f"`{ok['jump_accept_rate'].mean():.4f} ± {ok['jump_accept_rate'].std(ddof=1):.4f}`"
+                        jc_str = f"`{ok['jump_basin_cross_frac'].mean():.4f} ± {ok['jump_basin_cross_frac'].std(ddof=1):.4f}`"
+                    else:
+                        ja_str = "—"
+                        jc_str = "—"
                 else:
                     evals = int(sub["evals"].mean())
                     wall = float(sub["wall_s_run"].mean())
-                    v_str = w1_nu = w1_s = nll_str = nm_str = fm_str = "FAILED"
+                    v_str = w1_nu = w1_s = nll_str = nm_str = fm_str = sf_str = ja_str = jc_str = "FAILED"
                     strk = int(sub["max_rej_streak"].max())
                 lines.append(
-                    f"| {b_v} | {N} | {method} | {evals} | {wall:.3f} | {n_fail}/10 | "
-                    f"{v_str} | {w1_nu} | {w1_s} | {nll_str} | {nm_str} | {fm_str} | {strk} |"
+                    f"| {b_v} | {N} | {method} | `{evals}` | `{wall:.3f}` | {n_fail}/10 | "
+                    f"{v_str} | {w1_nu} | {w1_s} | {nll_str} | {nm_str} | {fm_str} | `{strk}` | {sf_str} | {ja_str} | {jc_str} |"
                 )
 
-    lines.append("\n## Near-Needle Initialization ($b_v = 0.004, N = 4$, Dataset Seed 0, $t = 20,000$)\n")
-    lines.append("| Method | Fails | $V(z)$ (mean ± sd) | $W_1(\\nu)$ | $W_1(s)$ | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ | Needle Mass | Min Visited $v$ | Max Rej Streak |")
-    lines.append("|---|---:|---|---|---|---|---|---|---:|")
+    lines.append("\n## 3. Near-Needle Initialization ($b_v = 0.004, N = 4$, Dataset Seed 0, $t = 20,000$, `mean ± sd` across 10 seeds)\n")
+    lines.append("| Method | Fails | $V(z)$ (`mean ± sd`) | $W_1(\\nu)$ (`mean ± sd`) | $W_1(s)$ (`mean ± sd`) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ (`mean ± sd`) | Needle Mass (`mean ± sd`) | Min Visited $v$ | Max Rej Streak | Stall Frac. ($>100$) (`mean ± sd`) | Jump Acc. Rate | Jump Basin-Cross Frac. |")
+    lines.append("|---|---:|---|---|---|---|---|---|---:|---|---|---|")
     df_nn = df[(df["dataset_seed"] == 0) & (df["variant"] == "near_needle") & (df["checkpoint"] == 20000)]
     for method in ["EFP", "EFP-ULA", "WGF", "McLatchie2026"]:
         sub = df_nn[df_nn["method"] == method]
@@ -473,37 +495,71 @@ def write_exp3_summary(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
         n_fail = int(sub["failed"].sum())
         ok = sub[~sub["failed"]]
         if not ok.empty:
+            if method == "EFP":
+                ja_str = f"`{ok['jump_accept_rate'].mean():.4f} ± {ok['jump_accept_rate'].std(ddof=1):.4f}`"
+                jc_str = f"`{ok['jump_basin_cross_frac'].mean():.4f} ± {ok['jump_basin_cross_frac'].std(ddof=1):.4f}`"
+            else:
+                ja_str = "—"
+                jc_str = "—"
             lines.append(
-                f"| {method} | {n_fail}/10 | {ok['V'].mean():.3e} ± {ok['V'].std():.2e} | "
-                f"{ok['w1_nu'].mean():.4f} | {ok['w1_s'].mean():.4f} | "
-                f"{ok['nll_diff'].mean():+.4f} | {ok['needle_mass'].mean():.4f} | "
-                f"{ok['min_acc_v'].min():.2e} | {int(sub['max_rej_streak'].max())} |"
+                f"| {method} | {n_fail}/10 | `{ok['V'].mean():.3e} ± {ok['V'].std(ddof=1):.2e}` | "
+                f"`{ok['w1_nu'].mean():.4f} ± {ok['w1_nu'].std(ddof=1):.4f}` | `{ok['w1_s'].mean():.4f} ± {ok['w1_s'].std(ddof=1):.4f}` | "
+                f"`{ok['nll_diff'].mean():+.4f} ± {ok['nll_diff'].std(ddof=1):.4f}` | `{ok['needle_mass'].mean():.4f} ± {ok['needle_mass'].std(ddof=1):.4f}` | "
+                f"`{ok['min_acc_v'].min():.2e}` | `{int(sub['max_rej_streak'].max())}` | "
+                f"`{ok['stall_frac_gt100'].mean():.4f} ± {ok['stall_frac_gt100'].std(ddof=1):.4f}` | {ja_str} | {jc_str} |"
             )
         else:
-            lines.append(f"| {method} | {n_fail}/10 | FAILED | — | — | — | — | {sub['min_acc_v'].min():.2e} | {int(sub['max_rej_streak'].max())} |")
+            lines.append(f"| {method} | {n_fail}/10 | FAILED | — | — | — | — | `{sub['min_acc_v'].min():.2e}` | `{int(sub['max_rej_streak'].max())}` | — | — | — |")
 
-    lines.append("\n## Robustness Across Dataset Seeds 0, 1, 2 (All 16 Main Cells, $t = 20,000$)\n")
-    lines.append("| Dataset Seed | $b_v$ | $N$ | Method | Fails | $V(z)$ (mean) | $W_1$ (max) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ | Needle Mass |")
-    lines.append("|---:|---:|---:|---|---:|---|---|---|---|")
+    lines.append("\n## 4. EFP Jump & Stall Diagnostics Across All Checkpoints (`dataset_seed = 0`, `mean ± sd` across 10 seeds)\n")
+    lines.append("| $b_v$ | Variant | $N$ | Checkpoint $t$ | `tilt_mass_A` $Q_{z_t}(\\nu<0)$ | `bank_frac_A` $\\hat{w}_t(\\nu<0)$ | Gap $\\bar{G}(z_t)$ | Stall Frac. ($>100$) | Max Rej Streak | Jump Acc. Rate | Jump Basin-Cross Frac. ($\\nu<0 \\leftrightarrow \\nu>0$) |")
+    lines.append("|---:|---|---:|---:|---|---|---|---|---:|---|---|")
+    efp_all = df[(df["dataset_seed"] == 0) & (df["method"].isin(["EFP", "EFP-local"])) & (~df["failed"])]
+    for (b_v, method, variant, N), grp in efp_all.groupby(["b_v", "method", "variant", "N"]):
+        for ckpt, c_df in grp.groupby("checkpoint"):
+            ja_str = f"`{c_df['jump_accept_rate'].mean():.4f} ± {c_df['jump_accept_rate'].std(ddof=1):.4f}`" if method == "EFP" else "—"
+            jc_str = f"`{c_df['jump_basin_cross_frac'].mean():.4f} ± {c_df['jump_basin_cross_frac'].std(ddof=1):.4f}`" if method == "EFP" else "—"
+            lines.append(
+                f"| {b_v} | `{method}` (`{variant}`) | {int(N)} | {int(ckpt)} | "
+                f"`{c_df['tilt_mass_A'].mean():.4f} ± {c_df['tilt_mass_A'].std(ddof=1):.4f}` | "
+                f"`{c_df['bank_frac_A'].mean():.4f} ± {c_df['bank_frac_A'].std(ddof=1):.4f}` | "
+                f"`{c_df['G_bar'].mean():.3e} ± {c_df['G_bar'].std(ddof=1):.2e}` | "
+                f"`{c_df['stall_frac_gt100'].mean():.4f} ± {c_df['stall_frac_gt100'].std(ddof=1):.4f}` | "
+                f"`{int(c_df['max_rej_streak'].max())}` | "
+                f"{ja_str} | "
+                f"{jc_str} |"
+            )
+
+    lines.append("\n## 5. Robustness Across Dataset Seeds 0, 1, 2 (All 16 Main Cells, $t = 20,000$, `mean ± sd` across 10 seeds)\n")
+    lines.append("| Dataset Seed | $b_v$ | $N$ | Method | Fails | $V(z)$ (`mean ± sd`) | $W_1$ max (`mean ± sd`) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ (`mean ± sd`) | Needle Mass (`mean ± sd`) | Stall Frac. ($>100$) | Jump Acc. Rate | Jump Basin-Cross Frac. |")
+    lines.append("|---:|---:|---:|---|---:|---|---|---|---|---|---|---|")
     df_rob = df[(df["variant"] == "main") & (df["checkpoint"] == 20000) & (df["method"].isin(["EFP", "EFP-ULA", "WGF", "McLatchie2026"]))]
     for (dseed, b_v, N, method), grp in df_rob.groupby(["dataset_seed", "b_v", "N", "method"]):
         n_fail = int(grp["failed"].sum())
         ok = grp[~grp["failed"]]
         if not ok.empty:
+            if method == "EFP":
+                ja_str = f"`{ok['jump_accept_rate'].mean():.4f} ± {ok['jump_accept_rate'].std(ddof=1):.4f}`"
+                jc_str = f"`{ok['jump_basin_cross_frac'].mean():.4f} ± {ok['jump_basin_cross_frac'].std(ddof=1):.4f}`"
+            else:
+                ja_str = "—"
+                jc_str = "—"
             lines.append(
                 f"| {dseed} | {b_v} | {N} | {method} | {n_fail}/10 | "
-                f"{ok['V'].mean():.3e} | {ok['w1'].mean():.4f} | {ok['nll_diff'].mean():+.4f} | {ok['needle_mass'].mean():.4f} |"
+                f"`{ok['V'].mean():.3e} ± {ok['V'].std(ddof=1):.2e}` | `{ok['w1'].mean():.4f} ± {ok['w1'].std(ddof=1):.4f}` | "
+                f"`{ok['nll_diff'].mean():+.4f} ± {ok['nll_diff'].std(ddof=1):.4f}` | `{ok['needle_mass'].mean():.4f} ± {ok['needle_mass'].std(ddof=1):.4f}` | "
+                f"`{ok['stall_frac_gt100'].mean():.4f} ± {ok['stall_frac_gt100'].std(ddof=1):.4f}` | {ja_str} | {jc_str} |"
             )
         else:
-            lines.append(f"| {dseed} | {b_v} | {N} | {method} | {n_fail}/10 | FAILED | — | — | — |")
+            lines.append(f"| {dseed} | {b_v} | {N} | {method} | {n_fail}/10 | FAILED | — | — | — | — | — | — |")
 
-    lines.append("\n## Table 3' (Appendix): All Checkpoints t in {1250, 2500, 5000, 10000, 20000} (Dataset Seed 0, Main)\n")
-    lines.append("| $b_v$ | $N$ | Method | Checkpoint $t$ | Evals | Fails | $V(z)$ (mean) | $W_1$ (max) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ | Needle Mass | Floor Mass |")
-    lines.append("|---:|---:|---|---:|---:|---:|---|---|---|---|---|")
+    lines.append("\n## 6. Table 3' (Appendix): All Checkpoints $t \\in \\{1250, 2500, 5000, 10000, 20000\\}$ (Dataset Seed 0, Main, `mean ± sd` across 10 seeds)\n")
+    lines.append("| $b_v$ | $N$ | Method | Checkpoint $t$ | Evals | Fails | $V(z)$ (`mean ± sd`) | $W_1$ max (`mean ± sd`) | $\\mathrm{NLL} - \\mathrm{NLL}(Q^\\star)$ (`mean ± sd`) | Needle Mass (`mean ± sd`) | Floor Mass | Stall Frac. ($>100$) |")
+    lines.append("|---:|---:|---|---:|---:|---:|---|---|---|---|---|---|")
     df_main_all = df[(df["dataset_seed"] == 0) & (df["variant"] == "main")]
     for b_v in (0.04, 0.004):
         for N in (4, 64):
-            for method in ["EFP", "EFP-PoisGibbs", "EFP-ULA", "WGF", "McLatchie2026"]:
+            for method in ["EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA", "WGF", "McLatchie2026"]:
                 for ckpt in [1250, 2500, 5000, 10000, 20000]:
                     sub = df_main_all[(np.isclose(df_main_all["b_v"], b_v)) & (df_main_all["N"] == N) & (df_main_all["method"] == method) & (df_main_all["checkpoint"] == ckpt)]
                     if sub.empty:
@@ -513,12 +569,14 @@ def write_exp3_summary(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
                     ev = int(sub["evals"].mean())
                     if not ok.empty:
                         lines.append(
-                            f"| {b_v} | {N} | {method} | {ckpt} | {ev} | {n_fail}/10 | "
-                            f"{ok['V'].mean():.3e} | {ok['w1'].mean():.4f} | {ok['nll_diff'].mean():+.4f} | "
-                            f"{ok['needle_mass'].mean():.4f} | {ok['var_floor_mass'].mean():.2e} |"
+                            f"| {b_v} | {N} | {method} | {ckpt} | `{ev}` | {n_fail}/10 | "
+                            f"`{ok['V'].mean():.3e} ± {ok['V'].std(ddof=1):.2e}` | `{ok['w1'].mean():.4f} ± {ok['w1'].std(ddof=1):.4f}` | "
+                            f"`{ok['nll_diff'].mean():+.4f} ± {ok['nll_diff'].std(ddof=1):.4f}` | "
+                            f"`{ok['needle_mass'].mean():.4f} ± {ok['needle_mass'].std(ddof=1):.4f}` | `{ok['var_floor_mass'].mean():.2e}` | "
+                            f"`{ok['stall_frac_gt100'].mean():.4f} ± {ok['stall_frac_gt100'].std(ddof=1):.4f}` |"
                         )
                     else:
-                        lines.append(f"| {b_v} | {N} | {method} | {ckpt} | {ev} | {n_fail}/10 | FAILED | — | — | — | — |")
+                        lines.append(f"| {b_v} | {N} | {method} | {ckpt} | `{ev}` | {n_fail}/10 | FAILED | — | — | — | — | — |")
 
     with open(RESULTS_DIR / "exp3_summary.md", "w") as f:
         f.write("\n".join(lines) + "\n")

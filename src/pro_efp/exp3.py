@@ -345,25 +345,29 @@ def tune_exp3_ula_step(
     }
 
 
-def _max_rejection_streak(unchanged_1d: np.ndarray) -> int:
-    """Compute maximum contiguous True streak in a 1-D boolean array."""
+def _rejection_streak_stats(unchanged_1d: np.ndarray) -> Tuple[int, int]:
+    """Return (max_streak, steps_in_streaks_gt_100) for a 1-D boolean array."""
     if not np.any(unchanged_1d):
-        return 0
+        return 0, 0
     padded = np.concatenate([[False], unchanged_1d, [False]])
     diffs = np.diff(padded.astype(np.int32))
     starts = np.where(diffs == 1)[0]
     ends = np.where(diffs == -1)[0]
-    return int(np.max(ends - starts))
+    lengths = ends - starts
+    max_s = int(np.max(lengths))
+    gt100_steps = int(np.sum(lengths[lengths > 100]))
+    return max_s, gt100_steps
 
 
 def compute_bank_diagnostics_exp3(
     theta_hist_prefix: np.ndarray,
     theta_0: np.ndarray,
 ) -> Dict[str, float]:
-    """Compute Exp. 3 trajectory diagnostics up to a checkpoint (PLAN_v2.md §6):
+    """Compute Exp. 3 trajectory diagnostics up to a checkpoint (PLAN_v2.md §6, FOLLOWUP_2.md §4):
     - min_acc_v: minimum accepted/visited variance v = exp(s) across all steps and particles
     - mean_move_per_iter: mean Euclidean movement ||theta_t^(j) - theta_{t-1}^(j)||_2 per particle/iter
-    - max_rej_streak: longest contiguous streak of zero movement across particles.
+    - max_rej_streak: longest contiguous streak of zero movement across particles
+    - stall_frac_gt100: fraction of particle-iterations spent inside a rejection streak longer than 100.
     """
     # theta_hist_prefix: (t_end, N, 2), theta_0: (N, 2)
     full_path = np.concatenate([theta_0[None, :, :], theta_hist_prefix], axis=0)  # (t_end+1, N, 2)
@@ -377,12 +381,20 @@ def compute_bank_diagnostics_exp3(
     mean_move = float(np.mean(finite_norms)) if finite_norms.size > 0 else float("nan")
 
     unchanged = step_norms == 0.0  # (t_end, N)
-    N = full_path.shape[1]
-    max_streak = max(_max_rejection_streak(unchanged[:, j]) for j in range(N))
+    t_end, N = unchanged.shape
+    max_streak = 0
+    total_gt100 = 0
+    for j in range(N):
+        ms, gt100 = _rejection_streak_stats(unchanged[:, j])
+        if ms > max_streak:
+            max_streak = ms
+        total_gt100 += gt100
+    stall_frac = float(total_gt100) / float(max(t_end * N, 1))
     return {
         "min_acc_v": min_acc_v,
         "mean_move_per_iter": mean_move,
         "max_rej_streak": int(max_streak),
+        "stall_frac_gt100": stall_frac,
     }
 
 
@@ -419,11 +431,13 @@ def run_exp3_cell(
     th_0_np = np.asarray(th_b)
 
     t0_run = time.perf_counter()
-    if method in ("EFP", "EFP-PoisGibbs", "EFP-ULA", "WGF"):
-        if method == "EFP":
+    if method in ("EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA", "WGF"):
+        if method in ("EFP", "EFP-local"):
             kernel_type = "ghmc_mix"
             gain_type = "efp"
             semi_conj = False
+            if method == "EFP-local":
+                p_J = 0.0
         elif method == "EFP-PoisGibbs":
             kernel_type = "poisson_gibbs"
             gain_type = "efp"
@@ -460,6 +474,9 @@ def run_exp3_cell(
         log_z_hist = np.asarray(out["log_z_hist"])    # (S, T, n)
         log_mu_hist = np.asarray(out["log_mu_hist"])  # (S, T, n)
         evals_hist = np.asarray(out["evals_hist"])    # (S, T)
+        j_props_hist = np.asarray(out["jump_props_hist"])  # (S, T)
+        j_accs_hist = np.asarray(out["jump_accs_hist"])    # (S, T)
+        j_cross_hist = np.asarray(out["jump_crosses_hist"])  # (S, T)
         failed_arr = np.asarray(out["failed"])
         diverged_arr = np.asarray(out["diverged"])
         first_fail_arr = np.asarray(out["time_to_first_failure"])
@@ -475,6 +492,9 @@ def run_exp3_cell(
         log_mu_hist = np.asarray(out["log_mu_hist"])
         log_z_hist = log_mu_hist
         evals_hist = np.asarray(out["evals_hist"])
+        j_props_hist = None
+        j_accs_hist = None
+        j_cross_hist = None
         failed_arr = np.asarray(out["failed"])
         diverged_arr = np.asarray(out["diverged"])
         first_fail_arr = np.asarray(out["time_to_first_failure"])
@@ -483,7 +503,7 @@ def run_exp3_cell(
         raise ValueError(f"Unknown method: {method}")
 
     rows: List[Dict[str, Any]] = []
-    if method in ("EFP", "EFP-PoisGibbs", "EFP-ULA"):
+    if method in ("EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA"):
         # Batch-evaluate all valid (checkpoint, seed) tilts together on GPU
         t0_eval = time.perf_counter()
         valid_pairs = []
@@ -506,12 +526,34 @@ def run_exp3_cell(
 
         for ckpt in checkpoints:
             idx = ckpt - 1
+            if save_snapshots:
+                SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                snap_path = (
+                    SNAPSHOTS_DIR
+                    / f"exp3_{target_label}_{method}_{variant}_N{N}_dseed{dataset_seed}_t{ckpt}.npz"
+                )
+                np.savez_compressed(
+                    snap_path,
+                    run_seeds=np.asarray(run_seeds, dtype=np.int64),
+                    log_z=log_z_hist[:, idx, :],
+                    z=np.exp(log_z_hist[:, idx, :]),
+                    theta_bank=th_hist[:, idx, :, :],
+                )
             for s_idx, r_seed in enumerate(run_seeds):
                 failed_now = bool(failed_arr[s_idx] and first_fail_arr[s_idx] <= ckpt)
                 div_now = bool(diverged_arr[s_idx] and first_fail_arr[s_idx] <= ckpt)
                 ttff = int(first_fail_arr[s_idx]) if failed_now else 0
                 bank_frac_A = float(np.mean(th_hist[s_idx, idx, :, 0] < 0.0)) if not failed_now else float("nan")
                 diag = compute_bank_diagnostics_exp3(th_hist[s_idx, :ckpt], th_0_np[s_idx])
+                if method == "EFP" and p_J > 0.0 and j_props_hist is not None and not failed_now:
+                    jp = float(j_props_hist[s_idx, idx])
+                    ja = float(j_accs_hist[s_idx, idx])
+                    jc = float(j_cross_hist[s_idx, idx])
+                    j_acc_rate = (ja / jp) if jp > 0.0 else float("nan")
+                    j_cross_frac = (jc / ja) if ja > 0.0 else (0.0 if jp > 0.0 else float("nan"))
+                else:
+                    j_acc_rate = float("nan")
+                    j_cross_frac = float("nan")
 
                 if not failed_now:
                     m = dict(metrics_map[(ckpt, s_idx)])
@@ -548,9 +590,9 @@ def run_exp3_cell(
                     "b_v": float(b_v),
                     "gain_a": gain_a,
                     "gain_b": gain_b,
-                    "p_J": p_J if method == "EFP" else 0.0,
+                    "p_J": p_J if method in ("EFP", "EFP-local") else 0.0,
                     "ula_h": ula_h if method == "EFP-ULA" else None,
-                    "adapted_step_mean": float(np.mean(adapted_steps[s_idx])) if method == "EFP" else None,
+                    "adapted_step_mean": float(np.mean(adapted_steps[s_idx])) if method in ("EFP", "EFP-local") else None,
                     "init_mode": init_mode,
                 }
                 rows.append(
@@ -571,6 +613,8 @@ def run_exp3_cell(
                         "wall_s_eval": wall_eval_per,
                         **m,
                         **diag,
+                        "jump_accept_rate": j_acc_rate,
+                        "jump_basin_cross_frac": j_cross_frac,
                         "failed": failed_now,
                         "diverged": div_now,
                         "time_to_first_failure": ttff,
@@ -592,6 +636,20 @@ def run_exp3_cell(
                 pooled_eval = pooled
 
             log_z_ckpt = logsumexp(log_mu_hist[:, half:ckpt, :], axis=1) - math.log(float(n_pool))
+            if save_snapshots:
+                SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
+                snap_path = (
+                    SNAPSHOTS_DIR
+                    / f"exp3_{target_label}_{method}_{variant}_N{N}_dseed{dataset_seed}_t{ckpt}.npz"
+                )
+                np.savez_compressed(
+                    snap_path,
+                    run_seeds=np.asarray(run_seeds, dtype=np.int64),
+                    log_z=log_z_ckpt,
+                    z=np.exp(log_z_ckpt),
+                    cloud_thinned=pooled_eval,
+                    theta_bank=th_hist[:, idx, :, :],
+                )
             t0_eval = time.perf_counter()
             valid_mask = [not (bool(failed_arr[s]) and first_fail_arr[s] <= ckpt) for s in range(S_seeds)]
             if any(valid_mask):
@@ -664,29 +722,13 @@ def run_exp3_cell(
                         "wall_s_eval": wall_eval_per,
                         **m,
                         **diag,
+                        "jump_accept_rate": float("nan"),
+                        "jump_basin_cross_frac": float("nan"),
                         "failed": failed_now,
                         "diverged": div_now,
                         "time_to_first_failure": ttff,
                         "tunables": json.dumps(tunables_dict),
                     }
                 )
-
-    if save_snapshots:
-        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-        snap_path = (
-            SNAPSHOTS_DIR
-            / f"exp3_{target_label}_dseed{dataset_seed}_{method}_{variant}_N{N}.npz"
-        )
-        ckpt_indices = np.array([c - 1 for c in checkpoints], dtype=np.int64)
-        np.savez_compressed(
-            snap_path,
-            checkpoints=np.array(checkpoints, dtype=np.int64),
-            run_seeds=np.array(run_seeds, dtype=np.int64),
-            log_z_ckpts=log_z_hist[:, ckpt_indices, :],
-            theta_final=th_hist[:, -1, :, :],
-            failed=failed_arr,
-            diverged=diverged_arr,
-            time_to_first_failure=first_fail_arr,
-        )
 
     return rows
