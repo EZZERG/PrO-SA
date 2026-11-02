@@ -112,21 +112,33 @@ def main() -> None:
             json.dump(h_tuning, f, indent=2)
 
     # -----------------------------------------------------------------------
-    # 4. Run Part B cells (main grid, Poisson-Gibbs, near-needle, seeds 1 & 2)
+    # 4. Run Part B cells (main grid, Poisson-Gibbs, near-needle, p_J sensitivity, seeds 1 & 2)
     # -----------------------------------------------------------------------
     print("[5/6] Running Experiment 3 Part B cells...")
     all_rows = []
+    EQEVAL_CHECKPOINTS = tuple(list(DEFAULT_CHECKPOINTS) + [50000, 100000])
+    LONG_EFP_CHECKPOINTS = tuple(list(DEFAULT_CHECKPOINTS) + [50000, 100000, 200000, 400000])
+    EFP_VARIANTS = ("EFP", "EFP-MEADS", "EFP-GHMC-P", "EFP-local", "EFP-PoisGibbs", "EFP-ULA")
 
-    # 4a. Main grid (dataset_seed = 0, prior start) + extra EFP-PoisGibbs rows
+    # 4a. Main grid (dataset_seed = 0, prior start) + EFP-MEADS, EFP-GHMC-P, EFP-PoisGibbs, 400k EFP variants at N=64, and 100k McLatchie2026 at N=64
     for b_v in (0.04, 0.004):
         bv_str = bv_tag(b_v)
         for N in (4, 64):
             h_val = float(h_tuning[f"bv_{bv_str}_dseed0_N{N}_prior"]["selected_h"])
-            methods_here = ["EFP", "EFP-local", "EFP-ULA", "WGF", "McLatchie2026"]
+            methods_here = ["EFP", "EFP-MEADS", "EFP-GHMC-P", "EFP-local", "EFP-ULA", "WGF", "McLatchie2026"]
             if N == 64 or (N == 4 and abs(b_v - 0.004) < 1e-6):
                 methods_here.append("EFP-PoisGibbs")
             for method in methods_here:
                 t_c = time.perf_counter()
+                if N == 64 and method in EFP_VARIANTS:
+                    T_cell = 400000
+                    ckpts_cell = LONG_EFP_CHECKPOINTS
+                elif N == 64 and method == "McLatchie2026":
+                    T_cell = 100000
+                    ckpts_cell = EQEVAL_CHECKPOINTS
+                else:
+                    T_cell = 20000
+                    ckpts_cell = DEFAULT_CHECKPOINTS
                 rows = run_exp3_cell(
                     b_v=b_v,
                     method=method,
@@ -134,8 +146,8 @@ def main() -> None:
                     variant="main",
                     dataset_seed=0,
                     run_seeds=EVAL_SEEDS,
-                    T=20000,
-                    checkpoints=DEFAULT_CHECKPOINTS,
+                    T=T_cell,
+                    checkpoints=ckpts_cell,
                     gain_b=selected_b,
                     ula_h=h_val,
                     p_J=0.2,
@@ -148,15 +160,24 @@ def main() -> None:
                 mean_V = float(np.mean([r["V"] for r in ok_rows])) if ok_rows else float("nan")
                 mean_nll = float(np.mean([r["nll_diff"] for r in ok_rows])) if ok_rows else float("nan")
                 max_strk = int(np.max([r["max_rej_streak"] for r in f_rows]))
+                extra_msg = ""
+                if T_cell == 400000:
+                    f400 = [r for r in rows if r["checkpoint"] == 400000 and not r["failed"]]
+                    v400 = float(np.mean([r["V"] for r in f400])) if f400 else float("nan")
+                    extra_msg = f", V@400k={v400:.3e}"
+                elif T_cell == 100000:
+                    f100 = [r for r in rows if r["checkpoint"] == 100000 and not r["failed"]]
+                    v100 = float(np.mean([r["V"] for r in f100])) if f100 else float("nan")
+                    extra_msg = f", V@100k={v100:.3e}"
                 print(
                     f"  [main] b_v={b_v:5.3f} N={N:2d} {method:14s}: "
-                    f"V={mean_V:.3e}, dNLL={mean_nll:+.4f}, fails={n_fail}/10, "
+                    f"V={mean_V:.3e}{extra_msg}, dNLL={mean_nll:+.4f}, fails={n_fail}/10, "
                     f"max_streak={max_strk} ({time.perf_counter() - t_c:.2f}s)"
                 )
 
     # 4b. Near-needle initialization at N = 4, b_v = 0.004 (dataset_seed = 0)
     h_nn = float(h_tuning["bv_0.004_dseed0_N4_near_needle"]["selected_h"])
-    for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+    for method in ("EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"):
         t_c = time.perf_counter()
         rows = run_exp3_cell(
             b_v=0.004,
@@ -182,14 +203,40 @@ def main() -> None:
             f"V={mean_V:.3e}, fails={n_fail}/10 ({time.perf_counter() - t_c:.2f}s)"
         )
 
-    # 4c. Dataset seeds 1 and 2 for all 16 main cells
+    # 4b-bis. p_J sensitivity (p_J in {0.05, 0.5}) at b_v = 0.004, N = 4 (dataset_seed = 0)
+    for p_J_val, var_name in [(0.05, "pJ_0.05"), (0.5, "pJ_0.5")]:
+        for method in ("EFP", "EFP-MEADS"):
+            t_c = time.perf_counter()
+            rows = run_exp3_cell(
+                b_v=0.004,
+                method=method,
+                N=4,
+                variant=var_name,
+                dataset_seed=0,
+                run_seeds=EVAL_SEEDS,
+                T=20000,
+                checkpoints=DEFAULT_CHECKPOINTS,
+                gain_b=selected_b,
+                ula_h=0.01,
+                p_J=p_J_val,
+                init_mode="prior",
+            )
+            all_rows.extend(rows)
+            f_rows = [r for r in rows if r["checkpoint"] == 20000 and not r["failed"]]
+            mean_V = float(np.mean([r["V"] for r in f_rows])) if f_rows else float("nan")
+            print(
+                f"  [{var_name}] b_v=0.004 N= 4 {method:14s}: "
+                f"V={mean_V:.3e} ({time.perf_counter() - t_c:.2f}s)"
+            )
+
+    # 4c. Dataset seeds 1 and 2 for all 20 main cells (including EFP-MEADS)
     for dseed in (1, 2):
-        print(f"  Running robustness dataset seed {dseed} (all 16 main cells)...")
+        print(f"  Running robustness dataset seed {dseed} (all 20 main cells)...")
         for b_v in (0.04, 0.004):
             bv_str = bv_tag(b_v)
             for N in (4, 64):
                 h_val = float(h_tuning[f"bv_{bv_str}_dseed{dseed}_N{N}_prior"]["selected_h"])
-                for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+                for method in ("EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"):
                     rows = run_exp3_cell(
                         b_v=b_v,
                         method=method,
@@ -262,6 +309,8 @@ def generate_exp3_figures(part_a: Dict[str, Any], df: pd.DataFrame, df_hsweep: p
     )
     method_styles = {
         "EFP": {"color": "#1f77b4", "marker": "o", "ls": "-", "label": "EFP (GHMC + jump)"},
+        "EFP-MEADS": {"color": "#8c564b", "marker": "X", "ls": "-", "label": "EFP-MEADS (GHMC + jump)"},
+        "EFP-GHMC-P": {"color": "#17becf", "marker": "v", "ls": "--", "label": "EFP-GHMC-P (P only + jump)"},
         "EFP-PoisGibbs": {"color": "#9467bd", "marker": "P", "ls": "-", "label": "EFP (Poisson-Gibbs)"},
         "EFP-ULA": {"color": "#2ca02c", "marker": "s", "ls": "--", "label": "EFP-ULA"},
         "WGF": {"color": "#ff7f0e", "marker": "^", "ls": "-.", "label": "WGF"},
@@ -342,7 +391,7 @@ def generate_exp3_figures(part_a: Dict[str, Any], df: pd.DataFrame, df_hsweep: p
     cell_labels = ["0.04\nN=4", "0.04\nN=64", "0.004\nN=4", "0.004\nN=64"]
     cell_pairs = [(0.04, 4), (0.04, 64), (0.004, 4), (0.004, 64)]
     x_pos = np.arange(len(cell_pairs))
-    width = 0.15
+    width = 0.11
     for m_i, (method, st) in enumerate(method_styles.items()):
         means, sds, xs = [], [], []
         for idx_c, (bv_c, n_c) in enumerate(cell_pairs):
@@ -350,7 +399,7 @@ def generate_exp3_figures(part_a: Dict[str, Any], df: pd.DataFrame, df_hsweep: p
             if not ms.empty:
                 means.append(float(ms["needle_mass"].mean()))
                 sds.append(float(ms["needle_mass"].std()))
-                xs.append(x_pos[idx_c] + (m_i - 2) * width)
+                xs.append(x_pos[idx_c] + (m_i - 3.0) * width)
         if xs:
             ax_nm.bar(xs, means, width=width, yerr=sds, color=st["color"], alpha=0.8, label=st["label"], capsize=2)
     ax_nm.axhline(0.24, color="k", ls="--", lw=1.1, label="True $Q^\\star(\\nu > 0) \\approx 0.24$")

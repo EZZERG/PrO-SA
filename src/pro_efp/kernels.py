@@ -327,6 +327,183 @@ def efp_ghmc_mixture_step_single(
 
 
 # ---------------------------------------------------------------------------
+# Section 2.5b: Preconditioned GHMC + Standard MEADS Adaptation (FOLLOWUP_3.md §1–2)
+# ---------------------------------------------------------------------------
+
+def maximum_eigenvalue(matrix: jnp.ndarray) -> jnp.ndarray:
+    """Estimate the largest eigenvalue of (1/K) X^T X via tr(C^2) / tr(C)
+    where C = (1/K) X X^T (Hoffman & Sountsov 2022 / BlackJAX meads_adaptation).
+    """
+    K = matrix.shape[0]
+    C = (matrix @ matrix.T) / float(K)
+    tr_C = jnp.trace(C)
+    tr_C2 = jnp.sum(C * C)
+    ratio = jnp.where(tr_C > 1e-30, tr_C2 / jnp.maximum(tr_C, 1e-30), 1.0)
+    return jnp.where(jnp.isfinite(ratio) & (ratio > 1e-30), ratio, 1.0)
+
+
+def meads_determine_parameters(
+    positions: jnp.ndarray,
+    grads: jnp.ndarray,
+    t_step: jnp.ndarray,
+    step_size_multiplier: float = 0.5,
+    damping_slowdown: float = 1.0,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Standard MEADS parameter determination (Hoffman & Sountsov 2022, Alg. 3; BlackJAX meads_adaptation).
+    Given ensemble positions (K, d) and gradients (K, d) at 1-based warm-up step t_step:
+      - pos_sigma = std(positions, axis=0) -> diagonal preconditioner P = diag(pos_sigma^2)
+      - eps = min(step_size_multiplier / sqrt(max_eig(grads * pos_sigma)), 1.0)
+      - gamma = max(1 / sqrt(max_eig((positions - mean) / pos_sigma)), damping_slowdown / (t_step * eps))
+      - alpha = min(1.0, gamma * eps)  (damping parameter)
+      - rho = exp(-gamma * eps)        (momentum persistence)
+    Returns (eps, gamma, alpha, rho, pos_sigma).
+    """
+    pos_mean = jnp.mean(positions, axis=0)
+    pos_sigma = jnp.std(positions, axis=0)
+    pos_sigma = jnp.where(jnp.isfinite(pos_sigma) & (pos_sigma > 1e-6), pos_sigma, 1.0)
+
+    scaled_grads = grads * pos_sigma[None, :]
+    scaled_grads = jnp.where(jnp.isfinite(scaled_grads), scaled_grads, 0.0)
+    lam_g = maximum_eigenvalue(scaled_grads)
+    eps = jnp.clip(step_size_multiplier / jnp.sqrt(lam_g), 1e-6, 1.0)
+
+    scaled_pos = (positions - pos_mean[None, :]) / pos_sigma[None, :]
+    scaled_pos = jnp.where(jnp.isfinite(scaled_pos), scaled_pos, 0.0)
+    lam_p = maximum_eigenvalue(scaled_pos)
+    t_f = jnp.maximum(t_step.astype(jnp.float64), 1.0)
+    gamma = jnp.maximum(1.0 / jnp.sqrt(lam_p), damping_slowdown / (t_f * eps))
+    alpha = jnp.minimum(1.0, gamma * eps)
+    rho = jnp.exp(-gamma * eps)
+    return eps, gamma, alpha, rho, pos_sigma
+
+
+def ghmc_step_precond_single(
+    key: jax.Array,
+    theta: jnp.ndarray,
+    u: jnp.ndarray,
+    log_z: jnp.ndarray,
+    eps: jnp.ndarray,
+    rho: jnp.ndarray,
+    pos_sigma: jnp.ndarray,
+    model,
+    L_f: int = 5,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """One persistent-momentum GHMC transition with diagonal preconditioner P = diag(pos_sigma^2)
+    and unit-scale momentum u ~ N(0, I_d), L_f leapfrog steps, and momentum flip on rejection.
+    Costs L_f + 1 full-data evaluations.
+    """
+    k_ref, k_acc = jax.random.split(key)
+    log_q_curr, grad_curr, log_phi_curr = log_q_tilde_and_grad(theta, log_z, model)
+
+    xi = jax.random.normal(k_ref, shape=u.shape, dtype=jnp.float64)
+    u_ref = rho * u + jnp.sqrt(jnp.maximum(1.0 - rho * rho, 0.0)) * xi
+
+    def body_fn(carry, _):
+        th, mom, g_curr, _, _ = carry
+        mom_half = mom + 0.5 * eps * (pos_sigma * g_curr)
+        th_n = th + eps * (pos_sigma * mom_half)
+        lq_n, g_n, lp_n = log_q_tilde_and_grad(th_n, log_z, model)
+        mom_n = mom_half + 0.5 * eps * (pos_sigma * g_n)
+        return (th_n, mom_n, g_n, lq_n, lp_n), None
+
+    init_carry = (
+        theta,
+        u_ref,
+        grad_curr,
+        jnp.zeros((), dtype=jnp.float64),
+        jnp.zeros((model.n,), dtype=jnp.float64),
+    )
+    (theta_prop, u_prop, _, log_q_prop, log_phi_prop), _ = jax.lax.scan(
+        body_fn, init_carry, None, length=L_f
+    )
+
+    kin_curr = 0.5 * jnp.sum(u_ref * u_ref)
+    kin_prop = 0.5 * jnp.sum(u_prop * u_prop)
+    H_curr = -log_q_curr + kin_curr
+    H_prop = -log_q_prop + kin_prop
+
+    log_alpha = H_curr - H_prop
+    accept_prob = jnp.where(
+        jnp.isnan(log_alpha),
+        0.0,
+        jnp.minimum(1.0, jnp.exp(jnp.minimum(log_alpha, 0.0))),
+    )
+    accepted = jax.random.uniform(k_acc, shape=(), dtype=jnp.float64) < accept_prob
+
+    theta_next = jnp.where(accepted, theta_prop, theta)
+    u_next = jnp.where(accepted, u_prop, -u_ref)
+    log_phi_next = jnp.where(accepted, log_phi_prop, log_phi_curr)
+    return theta_next, u_next, log_phi_next, accept_prob, jnp.int64(L_f + 1)
+
+
+def efp_ghmc_meads_mixture_step_single(
+    key: jax.Array,
+    theta: jnp.ndarray,
+    u: jnp.ndarray,
+    log_phi_curr: jnp.ndarray,
+    log_z: jnp.ndarray,
+    eps: jnp.ndarray,
+    rho: jnp.ndarray,
+    pos_sigma: jnp.ndarray,
+    p_J: float | jnp.ndarray,
+    model,
+    L_f: int = 5,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """EFP-MEADS mixture transition: preconditioned GHMC with prob 1 - p_J, jump with prob p_J."""
+    k_choice, k_move = jax.random.split(key)
+    do_jump = jax.random.uniform(k_choice, shape=(), dtype=jnp.float64) < p_J
+
+    def run_jump(k):
+        th_n, lp_n, acc_p, ev = jump_step_single(k, theta, log_phi_curr, log_z, model)
+        return th_n, u, lp_n, acc_p, ev
+
+    def run_ghmc(k):
+        return ghmc_step_precond_single(
+            k, theta, u, log_z, eps, rho, pos_sigma, model, L_f=L_f
+        )
+
+    return jax.lax.cond(do_jump, run_jump, run_ghmc, k_move)
+
+
+def efp_ghmc_p_mixture_step_single(
+    key: jax.Array,
+    theta: jnp.ndarray,
+    u: jnp.ndarray,
+    log_phi_curr: jnp.ndarray,
+    log_z: jnp.ndarray,
+    da_state: DualAveragingState,
+    is_warmup: bool | jnp.ndarray,
+    pos_sigma: jnp.ndarray,
+    p_J: float | jnp.ndarray,
+    model,
+    L_f: int = 5,
+    rho: float = 0.9,
+    target_accept: float = 0.65,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, DualAveragingState, jnp.ndarray]:
+    """EFP-GHMC-P mixture transition: GHMC + jump with MEADS diagonal P = diag(pos_sigma^2) only,
+    step size eps adapted via dual averaging, fixed rho = 0.9, L_f = 5 (FOLLOWUP_3.md §2).
+    """
+    k_choice, k_move = jax.random.split(key)
+    do_jump = jax.random.uniform(k_choice, shape=(), dtype=jnp.float64) < p_J
+    eps = current_step_size(da_state, is_warmup)
+
+    def run_jump(k):
+        th_n, lp_n, acc_p, ev = jump_step_single(k, theta, log_phi_curr, log_z, model)
+        return th_n, u, lp_n, da_state, ev
+
+    def run_ghmc(k):
+        th_n, u_n, lp_n, acc_p, ev = ghmc_step_precond_single(
+            k, theta, u, log_z, eps, jnp.float64(rho), pos_sigma, model, L_f=L_f
+        )
+        da_next = update_dual_averaging(
+            da_state, acc_p, target_accept=target_accept, active=is_warmup
+        )
+        return th_n, u_n, lp_n, da_next, ev
+
+    return jax.lax.cond(do_jump, run_jump, run_ghmc, k_move)
+
+
+# ---------------------------------------------------------------------------
 # Section 2.7: Poisson-augmented Gibbs
 # ---------------------------------------------------------------------------
 
@@ -617,6 +794,76 @@ def hmc_theta_N_step(
     lp_next = jnp.where(accepted, lp_prop, log_phi_curr)
     lmu_next = jnp.where(accepted, lmu_prop, log_mu_curr)
     return th_next, U_next, gU_next, lp_next, lmu_next, accept_prob, jnp.int64(N * L_f)
+
+
+def hmc_theta_N_meads_step(
+    key: jax.Array,
+    theta_bank: jnp.ndarray,
+    u_bank: jnp.ndarray,
+    U_curr: jnp.ndarray,
+    grad_U_curr: jnp.ndarray,
+    log_phi_curr: jnp.ndarray,
+    log_mu_curr: jnp.ndarray,
+    eps: jnp.ndarray,
+    rho: jnp.ndarray,
+    pos_sigma: jnp.ndarray,
+    model,
+    L_f: int = 10,
+) -> Tuple[
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+    jnp.ndarray,
+]:
+    """One joint GHMC/HMC trajectory on Theta^N tuned by MEADS (FOLLOWUP_3.md §2).
+    Uses diagonal preconditioner P = diag(pos_sigma^2), step size eps, and persistence rho,
+    with momentum flip on rejection. Costs N * L_f full-data evaluations.
+    """
+    N = theta_bank.shape[0]
+    k_mom, k_acc = jax.random.split(key)
+
+    xi = jax.random.normal(k_mom, shape=theta_bank.shape, dtype=jnp.float64)
+    u_ref = rho * u_bank + jnp.sqrt(jnp.maximum(1.0 - rho * rho, 0.0)) * xi
+    sig_b = pos_sigma[None, :] if pos_sigma.ndim == 1 else pos_sigma
+
+    def leapfrog_body(carry, _):
+        th, mom, gU, _, _, _ = carry
+        # Force is -grad_U
+        mom_half = mom - 0.5 * eps * (sig_b * gU)
+        th_next = th + eps * (sig_b * mom_half)
+        U_next, gU_next, lp_next, lmu_next = energy_and_grad_U_N(th_next, model)
+        mom_next = mom_half - 0.5 * eps * (sig_b * gU_next)
+        return (th_next, mom_next, gU_next, U_next, lp_next, lmu_next), None
+
+    init_carry = (theta_bank, u_ref, grad_U_curr, U_curr, log_phi_curr, log_mu_curr)
+    (th_prop, u_prop, gU_prop, U_prop, lp_prop, lmu_prop), _ = jax.lax.scan(
+        leapfrog_body, init_carry, None, length=L_f
+    )
+
+    kin_curr = 0.5 * jnp.sum(u_ref * u_ref)
+    kin_prop = 0.5 * jnp.sum(u_prop * u_prop)
+    H_curr = U_curr + kin_curr
+    H_prop = U_prop + kin_prop
+
+    log_alpha = H_curr - H_prop
+    accept_prob = jnp.where(
+        jnp.isnan(log_alpha),
+        0.0,
+        jnp.minimum(1.0, jnp.exp(jnp.minimum(log_alpha, 0.0))),
+    )
+    accepted = jax.random.uniform(k_acc, shape=(), dtype=jnp.float64) < accept_prob
+
+    th_next = jnp.where(accepted, th_prop, theta_bank)
+    u_next = jnp.where(accepted, u_prop, -u_ref)
+    U_next = jnp.where(accepted, U_prop, U_curr)
+    gU_next = jnp.where(accepted, gU_prop, grad_U_curr)
+    lp_next = jnp.where(accepted, lp_prop, log_phi_curr)
+    lmu_next = jnp.where(accepted, lmu_prop, log_mu_curr)
+    return th_next, u_next, U_next, gU_next, lp_next, lmu_next, accept_prob, jnp.int64(N * L_f)
 
 
 def theta_N_single_particle_jump(

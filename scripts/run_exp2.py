@@ -16,13 +16,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import jax
+import jax.numpy as jnp
 import pro_efp.config  # noqa: F401
 from pro_efp.exp2 import (
     DEFAULT_CHECKPOINTS,
     EVAL_SEEDS,
     RESULTS_DIR,
     SNAPSHOTS_DIR,
+    evaluate_exp2_closed_form_rows,
+    get_batched_mc2026_runner_exp2,
+    get_batched_recursion_runner_exp2,
     make_exp2_model_and_ref,
+    prepare_seed_batch_inputs_exp2,
     run_exp2_cell,
     tune_exp2_ula_step,
 )
@@ -115,6 +121,85 @@ def main() -> None:
     csv_path = RESULTS_DIR / "exp2_results.csv"
     if csv_path.exists():
         df_existing = pd.read_csv(csv_path)
+        if "kernel" not in df_existing.columns or "max_rej_streak" not in df_existing.columns:
+            print("  Backfilling kernel, max_rej_streak, and stall_frac_gt100 on cached Exp 2 rows...")
+            streak_lookup = {}
+            grouped = df_existing.groupby(["model_type", "d", "N", "method", "variant", "dataset_seed"])
+            for (mtype, d_v, N_v, meth, var_v, dseed_v), grp in grouped:
+                d_v, N_v, dseed_v = int(d_v), int(N_v), int(dseed_v)
+                chunk_sz = 2 if (d_v == 64 and N_v >= 64) else len(EVAL_SEEDS)
+                if meth == "EFP":
+                    model, _, _ = make_exp2_model_and_ref(mtype, d=d_v, dataset_seed=dseed_v)
+                    m_id = 0 if mtype == "gaussian" else 1
+                    c_seed = 2000 + 200 * m_id + 100 * (1 if d_v == 64 else 0) + 10 * dseed_v + N_v
+                    p_J_v = 0.2 if mtype == "gaussian" else 0.0
+                    bfn = get_batched_recursion_runner_exp2(model, N_v, 20000, kernel_type="ghmc_mix", gain_type="efp")
+                    for c_start in range(0, len(EVAL_SEEDS), chunk_sz):
+                        sub_seeds = EVAL_SEEDS[c_start : c_start + chunk_sz]
+                        th_b, lp_b, lz_b, kl_b, init_ev = prepare_seed_batch_inputs_exp2(
+                            c_seed, sub_seeds, N_v, model, init_mode="prior", z0_mode="prior_mc", M0=1024
+                        )
+                        out = bfn(
+                            th_b, lp_b, lz_b, kl_b, jnp.int64(init_ev),
+                            jnp.float64(2.0), jnp.float64(selected_b), jnp.float64(1.0),
+                            jnp.float64(p_J_v), jnp.float64(0.01), jnp.float64(0.1)
+                        )
+                        ms_h = np.asarray(out["max_streak_hist"])
+                        gt_h = np.asarray(out["gt100_steps_hist"])
+                        del out
+                        for s_i, r_s in enumerate(sub_seeds):
+                            for ck in DEFAULT_CHECKPOINTS:
+                                streak_lookup[(mtype, d_v, N_v, meth, var_v, dseed_v, int(r_s), int(ck))] = (
+                                    int(ms_h[s_i, ck - 1]),
+                                    float(gt_h[s_i, ck - 1]) / float(ck * N_v),
+                                )
+                elif meth in ("McLatchie2026", "McLatchie2026-MwG") and (mtype == "logistic" or N_v == 4):
+                    model, _, _ = make_exp2_model_and_ref(mtype, d=d_v, dataset_seed=dseed_v)
+                    m_id = 0 if mtype == "gaussian" else 1
+                    c_seed = 2000 + 200 * m_id + 100 * (1 if d_v == 64 else 0) + 10 * dseed_v + N_v
+                    st = "mwg" if meth == "McLatchie2026-MwG" else "hmc"
+                    al = int(round(N_v * model.lam / float(model.n)))
+                    bmc = get_batched_mc2026_runner_exp2(model, N_v, 20000, sampler_type=st, alpha=al)
+                    for c_start in range(0, len(EVAL_SEEDS), chunk_sz):
+                        sub_seeds = EVAL_SEEDS[c_start : c_start + chunk_sz]
+                        th_b, _, _, kl_b, _ = prepare_seed_batch_inputs_exp2(
+                            c_seed, sub_seeds, N_v, model, init_mode="prior", z0_mode="bank", M0=1024
+                        )
+                        out = bmc(th_b, kl_b)
+                        ms_h = np.asarray(out["max_streak_hist"])
+                        gt_h = np.asarray(out["gt100_steps_hist"])
+                        del out
+                        for s_i, r_s in enumerate(sub_seeds):
+                            for ck in DEFAULT_CHECKPOINTS:
+                                streak_lookup[(mtype, d_v, N_v, meth, var_v, dseed_v, int(r_s), int(ck))] = (
+                                    int(ms_h[s_i, ck - 1]),
+                                    float(gt_h[s_i, ck - 1]) / float(ck * N_v),
+                                )
+            new_records = []
+            for rec in df_existing.to_dict("records"):
+                mtype = str(rec["model_type"])
+                meth = str(rec["method"])
+                N_v = int(rec["N"])
+                if meth == "EFP":
+                    rec["kernel"] = "ghmc_jump" if mtype == "gaussian" else "ghmc"
+                elif meth in ("EFP-ULA", "WGF"):
+                    rec["kernel"] = "ula"
+                elif meth == "McLatchie2026":
+                    rec["kernel"] = "hmc" if (mtype == "logistic" or N_v == 4) else "blocked_gibbs"
+                elif meth == "McLatchie2026-MwG":
+                    rec["kernel"] = "mwg_counts"
+                else:
+                    rec["kernel"] = str(rec.get("sampler", ""))
+                k_lk = (mtype, int(rec["d"]), N_v, meth, str(rec["variant"]), int(rec["dataset_seed"]), int(rec["seed"]), int(rec["checkpoint"]))
+                if k_lk in streak_lookup:
+                    rec["max_rej_streak"], rec["stall_frac_gt100"] = streak_lookup[k_lk]
+                else:
+                    rec["max_rej_streak"] = 0
+                    rec["stall_frac_gt100"] = 0.0
+                new_records.append(rec)
+            df_existing = pd.DataFrame(new_records)
+            df_existing.to_csv(csv_path, index=False)
+
         all_rows = df_existing.to_dict("records")
         done_keys = set(
             zip(
@@ -134,7 +219,7 @@ def main() -> None:
     def _run_or_skip(mtype: str, d_val: int, method_val: str, N_val: int, var_val: str, dseed_val: int, h_v: float, save_snap: bool = True):
         cell_k = (mtype, int(d_val), int(N_val), method_val, var_val, int(dseed_val))
         if cell_k in done_keys:
-            print(f"  [cached] {mtype:8s} d={d_val:2d} N={N_val:2d} {method_val:17s} (seed={dseed_val})")
+            print(f"  [cached] {mtype:8s} d={d_val:2d} N={N_val:2d} {method_val:23s} (seed={dseed_val})")
             return
         t_c = time.perf_counter()
         rows = run_exp2_cell(
@@ -161,14 +246,14 @@ def main() -> None:
             mean_V = float(np.mean([r["V"] for r in f_rows])) if f_rows else float("nan")
             mean_dnll = float(np.mean([r["nll_diff"] for r in f_rows])) if f_rows else float("nan")
             print(
-                f"  [{var_val} {mtype} s={dseed_val}] d={d_val:2d} N={N_val:2d} {method_val:17s}: "
+                f"  [{var_val} {mtype} s={dseed_val}] d={d_val:2d} N={N_val:2d} {method_val:23s}: "
                 f"V={mean_V:.3e}, NLL={mean_nll:.4f} (dNLL={mean_dnll:+.4f}), "
                 f"fails={n_fail}/10 ({time.perf_counter() - t_c:.2f}s)"
             )
         else:
             mean_gap = float(np.mean([r["gap_plugin"] for r in f_rows])) if f_rows else float("nan")
             print(
-                f"  [{var_val} {mtype} s={dseed_val}] d={d_val:2d} N={N_val:2d} {method_val:17s}: "
+                f"  [{var_val} {mtype} s={dseed_val}] d={d_val:2d} N={N_val:2d} {method_val:23s}: "
                 f"NLL={mean_nll:.4f}, gap={mean_gap:.4e}, "
                 f"fails={n_fail}/10 ({time.perf_counter() - t_c:.2f}s)"
             )
@@ -177,13 +262,22 @@ def main() -> None:
     for d in (2, 64):
         for N in (4, 8, 64):
             h_val = float(h_tuning[f"gaussian_d{d}_dseed0_N{N}"]["selected_h"])
-            for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+            methods_here = ["EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"]
+            if N == 4:
+                methods_here.append("McLatchie2026-HMC-MEADS")
+            for method in methods_here:
                 _run_or_skip("gaussian", d, method, N, "main", 0, h_val, save_snap=True)
+        # Closed-form predictive rows at d in {2, 64}
+        for cf_row in evaluate_exp2_closed_form_rows(d=d, dataset_seed=0):
+            cf_k = ("gaussian", int(d), 0, cf_row["method"], "closed_form", 0)
+            if cf_k not in done_keys:
+                all_rows.append(cf_row)
+                done_keys.add(cf_k)
 
-    # 3b. Non-Conjugate Logistic Regression (dataset_seed = 0, d = 64, N in {4, 8} + MwG at N=8)
+    # 3b. Non-Conjugate Logistic Regression (dataset_seed = 0, d = 64, N in {4, 8} + MwG at N=8 + MEADS)
     for N in (4, 8):
         h_val = float(h_tuning[f"logistic_d64_dseed0_N{N}"]["selected_h"])
-        methods_here = ["EFP", "EFP-ULA", "WGF", "McLatchie2026"]
+        methods_here = ["EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026", "McLatchie2026-HMC-MEADS"]
         if N == 8:
             methods_here.append("McLatchie2026-MwG")
         for method in methods_here:
@@ -195,8 +289,16 @@ def main() -> None:
         for d in (2, 64):
             for N in (4, 8):
                 h_val = float(h_tuning[f"gaussian_d{d}_dseed{dseed}_N{N}"]["selected_h"])
-                for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+                methods_rob = ["EFP", "EFP-ULA", "WGF", "McLatchie2026"]
+                if d == 2:
+                    methods_rob.insert(1, "EFP-MEADS")
+                for method in methods_rob:
                     _run_or_skip("gaussian", d, method, N, "main", dseed, h_val, save_snap=True)
+            for cf_row in evaluate_exp2_closed_form_rows(d=d, dataset_seed=dseed):
+                cf_k = ("gaussian", int(d), 0, cf_row["method"], "closed_form", int(dseed))
+                if cf_k not in done_keys:
+                    all_rows.append(cf_row)
+                    done_keys.add(cf_k)
 
     df_all = pd.DataFrame(all_rows)
     df_all.to_csv(csv_path, index=False)
@@ -227,9 +329,11 @@ def generate_exp2_figure(df: pd.DataFrame) -> None:
     )
     method_styles = {
         "EFP": {"color": "#1f77b4", "marker": "o", "ls": "-", "label": "EFP (GHMC)"},
+        "EFP-MEADS": {"color": "#17becf", "marker": "v", "ls": "-", "label": "EFP-MEADS (GHMC)"},
         "EFP-ULA": {"color": "#2ca02c", "marker": "s", "ls": "--", "label": "EFP-ULA"},
         "WGF": {"color": "#ff7f0e", "marker": "^", "ls": "-.", "label": "WGF"},
         "McLatchie2026": {"color": "#d62728", "marker": "d", "ls": ":", "label": "McLatchie 2026"},
+        "McLatchie2026-HMC-MEADS": {"color": "#8c564b", "marker": "X", "ls": ":", "label": "McLatchie 2026 (HMC-MEADS)"},
         "McLatchie2026-MwG": {"color": "#9467bd", "marker": "P", "ls": "-", "label": "McLatchie 2026 (MwG)"},
     }
 

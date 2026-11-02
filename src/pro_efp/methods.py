@@ -10,16 +10,22 @@ import jax.numpy as jnp
 from pro_efp.core import (
     bank_log_mu_hat,
     energy_and_grad_U_N,
+    log_q_tilde_and_grad,
     recursion_update_log_z,
 )
 from pro_efp.kernels import (
     blocked_gibbs_sweep,
     current_step_size,
+    efp_ghmc_meads_mixture_step_single,
     efp_ghmc_mixture_step_single,
+    efp_ghmc_p_mixture_step_single,
     efp_mala_mixture_step_single,
+    ghmc_step_precond_single,
+    hmc_theta_N_meads_step,
     hmc_theta_N_step,
     hold_refresh_step_1d_single,
     init_dual_averaging,
+    meads_determine_parameters,
     mwg_with_counts_sweep,
     poisson_gibbs_step_single,
     theta_N_single_particle_jump,
@@ -165,6 +171,447 @@ def _get_compiled_recursion_core(
 
         _, grad_lp_0 = jax.vmap(model.log_prior_and_grad)(theta_0)
         log_phi_0_u, grad_lphi_0 = jax.vmap(model.log_phi_and_grad)(theta_0)
+        d_dim = theta_0.shape[1]
+
+        if kernel_type in ("ghmc_meads_mix", "ghmc_p_mix"):
+            K_ens = max(N, 128)
+            n_aux = K_ens - N
+            reps = (K_ens + N - 1) // N
+            th_tiled = jnp.tile(theta_0, (reps, 1))[:K_ens]
+            lp_tiled = jnp.tile(log_phi_0_u, (reps, 1))[:K_ens]
+            th_aux_0 = th_tiled[N:]
+            lp_aux_0 = lp_tiled[N:]
+            u_bank_0 = jax.random.normal(k_mom_init, shape=theta_0.shape, dtype=jnp.float64)
+            u_aux_0 = jax.random.normal(
+                jax.random.fold_in(k_mom_init, 777777), shape=th_aux_0.shape, dtype=jnp.float64
+            )
+
+            def warmup_step_fn(carry, t):
+                (
+                    th_bank,
+                    u_bank,
+                    lp_bank,
+                    th_aux,
+                    u_aux,
+                    lp_aux,
+                    log_z,
+                    da_state,
+                    meads_eps,
+                    meads_gamma,
+                    meads_alpha,
+                    meads_rho,
+                    meads_sigma,
+                    cum_evals,
+                    cum_j_props,
+                    cum_j_accs,
+                    cum_j_cross,
+                    curr_streak,
+                    max_streak,
+                    gt100_steps,
+                    failed,
+                    diverged,
+                    first_fail_t,
+                ) = carry
+
+                th_all = jnp.concatenate([th_bank, th_aux], axis=0)
+                _, g_all, _ = jax.vmap(lambda x: log_q_tilde_and_grad(x, log_z, model))(th_all)
+                eps_m, gam_m, alp_m, rho_m, sig_m = meads_determine_parameters(
+                    th_all, g_all, t + 1
+                )
+
+                step_key = jax.random.fold_in(k_steps_root, t)
+                alpha_t = alpha_schedule(t)
+                p_keys = jax.random.split(step_key, N)
+
+                if kernel_type == "ghmc_meads_mix":
+                    th_cand, u_cand, lp_cand, _, ev_vec = jax.vmap(
+                        lambda k, th, u, lp: efp_ghmc_meads_mixture_step_single(
+                            k, th, u, lp, log_z, eps_m, rho_m, sig_m, p_J, model, L_f=ghmc_L_f
+                        )
+                    )(p_keys, th_bank, u_bank, lp_bank)
+                    da_cand = da_state
+                    eps_step_aux = eps_m
+                    rho_step_aux = rho_m
+                else:  # ghmc_p_mix
+                    th_cand, u_cand, lp_cand, da_cand, ev_vec = jax.vmap(
+                        lambda k, th, u, lp, da: efp_ghmc_p_mixture_step_single(
+                            k,
+                            th,
+                            u,
+                            lp,
+                            log_z,
+                            da,
+                            jnp.bool_(True),
+                            sig_m,
+                            p_J,
+                            model,
+                            L_f=ghmc_L_f,
+                            rho=ghmc_rho,
+                        )
+                    )(p_keys, th_bank, u_bank, lp_bank, da_state)
+                    eps_step_aux = jnp.mean(current_step_size(da_cand, jnp.bool_(True)))
+                    rho_step_aux = jnp.float64(ghmc_rho)
+
+                if n_aux > 0:
+                    aux_keys = jax.random.split(jax.random.fold_in(step_key, 999999), n_aux)
+                    th_aux_cand, u_aux_cand, lp_aux_cand, _, _ = jax.vmap(
+                        lambda k, th, u, lp: ghmc_step_precond_single(
+                            k,
+                            th,
+                            u,
+                            log_z,
+                            eps_m if kernel_type == "ghmc_meads_mix" else eps_step_aux,
+                            rho_m if kernel_type == "ghmc_meads_mix" else rho_step_aux,
+                            sig_m,
+                            model,
+                            L_f=ghmc_L_f,
+                        )
+                    )(aux_keys, th_aux, u_aux, lp_aux)
+                else:
+                    th_aux_cand, u_aux_cand, lp_aux_cand = th_aux, u_aux, lp_aux
+
+                step_evals = jnp.sum(ev_vec)
+                is_jump_vec = ev_vec == jnp.int64(1)
+                j_acc_vec = is_jump_vec & jnp.any(th_cand != th_bank, axis=-1)
+                j_cross_vec = j_acc_vec & (model.in_mode_A(th_cand) != model.in_mode_A(th_bank))
+                step_j_props = jnp.sum(is_jump_vec.astype(jnp.int64))
+                step_j_accs = jnp.sum(j_acc_vec.astype(jnp.int64))
+                step_j_cross = jnp.sum(j_cross_vec.astype(jnp.int64))
+
+                log_mu_cand = bank_log_mu_hat(lp_cand)
+                log_z_cand = recursion_update_log_z(log_z, log_mu_cand, alpha_t)
+
+                nonfin_now, div_now = check_bank_divergence(th_cand, log_z_cand, model)
+                newly_failed = (~failed) & (nonfin_now | div_now)
+                failed_next = failed | nonfin_now | div_now
+                diverged_next = diverged | div_now
+                first_fail_next = jnp.where(newly_failed, t + 1, first_fail_t)
+
+                th_next = jnp.where(failed_next, th_bank, th_cand)
+                u_next = jnp.where(failed_next, u_bank, u_cand)
+                lp_next = jnp.where(failed_next, lp_bank, lp_cand)
+                th_aux_next = jnp.where(failed_next, th_aux, th_aux_cand)
+                u_aux_next = jnp.where(failed_next, u_aux, u_aux_cand)
+                lp_aux_next = jnp.where(failed_next, lp_aux, lp_aux_cand)
+                log_z_next = jnp.where(failed_next, log_z, log_z_cand)
+                log_mu_next = jnp.where(failed_next, bank_log_mu_hat(lp_bank), log_mu_cand)
+                evals_next = cum_evals + step_evals
+                j_props_next = jnp.where(failed_next, cum_j_props, cum_j_props + step_j_props)
+                j_accs_next = jnp.where(failed_next, cum_j_accs, cum_j_accs + step_j_accs)
+                j_cross_next = jnp.where(failed_next, cum_j_cross, cum_j_cross + step_j_cross)
+
+                unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+                max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+                added_gt100 = jnp.sum(
+                    jnp.where(
+                        curr_streak_next == 101,
+                        jnp.int64(101),
+                        jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                    )
+                )
+                gt100_steps_next = gt100_steps + added_gt100
+
+                new_carry = (
+                    th_next,
+                    u_next,
+                    lp_next,
+                    th_aux_next,
+                    u_aux_next,
+                    lp_aux_next,
+                    log_z_next,
+                    da_cand,
+                    eps_m,
+                    gam_m,
+                    alp_m,
+                    rho_m,
+                    sig_m,
+                    evals_next,
+                    j_props_next,
+                    j_accs_next,
+                    j_cross_next,
+                    curr_streak_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                    failed_next,
+                    diverged_next,
+                    first_fail_next,
+                )
+                history_out = (
+                    th_next,
+                    log_z_next,
+                    log_mu_next,
+                    evals_next,
+                    j_props_next,
+                    j_accs_next,
+                    j_cross_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                )
+                return new_carry, history_out
+
+            w_len = min(warmup_iters, T)
+            init_warm_carry = (
+                theta_0,
+                u_bank_0,
+                log_phi_0_u,
+                th_aux_0,
+                u_aux_0,
+                lp_aux_0,
+                log_z_0,
+                da_0,
+                jnp.float64(init_step),
+                jnp.float64(1.0),
+                jnp.float64(0.1),
+                jnp.float64(ghmc_rho),
+                jnp.ones((d_dim,), dtype=jnp.float64),
+                jnp.asarray(init_evals, dtype=jnp.int64),
+                jnp.int64(0),
+                jnp.int64(0),
+                jnp.int64(0),
+                jnp.zeros((N,), dtype=jnp.int64),
+                jnp.int64(0),
+                jnp.int64(0),
+                jnp.bool_(False),
+                jnp.bool_(False),
+                jnp.int64(0),
+            )
+            warm_carry, warm_hist = jax.lax.scan(
+                warmup_step_fn, init_warm_carry, jnp.arange(w_len, dtype=jnp.int64)
+            )
+            (
+                th_w,
+                u_w,
+                lp_w,
+                _,
+                _,
+                _,
+                log_z_w,
+                da_w,
+                eps_f,
+                gam_f,
+                alp_f,
+                rho_f,
+                sig_f,
+                evals_w,
+                j_props_w,
+                j_accs_w,
+                j_cross_w,
+                curr_streak_w,
+                max_streak_w,
+                gt100_steps_w,
+                failed_w,
+                diverged_w,
+                first_fail_w,
+            ) = warm_carry
+
+            def post_step_fn(carry, t):
+                (
+                    th_bank,
+                    u_bank,
+                    lp_bank,
+                    log_z,
+                    cum_evals,
+                    cum_j_props,
+                    cum_j_accs,
+                    cum_j_cross,
+                    curr_streak,
+                    max_streak,
+                    gt100_steps,
+                    failed,
+                    diverged,
+                    first_fail_t,
+                ) = carry
+
+                step_key = jax.random.fold_in(k_steps_root, t)
+                alpha_t = alpha_schedule(t)
+                p_keys = jax.random.split(step_key, N)
+
+                if kernel_type == "ghmc_meads_mix":
+                    th_cand, u_cand, lp_cand, _, ev_vec = jax.vmap(
+                        lambda k, th, u, lp: efp_ghmc_meads_mixture_step_single(
+                            k, th, u, lp, log_z, eps_f, rho_f, sig_f, p_J, model, L_f=ghmc_L_f
+                        )
+                    )(p_keys, th_bank, u_bank, lp_bank)
+                else:  # ghmc_p_mix
+                    th_cand, u_cand, lp_cand, _, ev_vec = jax.vmap(
+                        lambda k, th, u, lp, da: efp_ghmc_p_mixture_step_single(
+                            k,
+                            th,
+                            u,
+                            lp,
+                            log_z,
+                            da,
+                            jnp.bool_(False),
+                            sig_f,
+                            p_J,
+                            model,
+                            L_f=ghmc_L_f,
+                            rho=ghmc_rho,
+                        )
+                    )(p_keys, th_bank, u_bank, lp_bank, da_w)
+
+                step_evals = jnp.sum(ev_vec)
+                is_jump_vec = ev_vec == jnp.int64(1)
+                j_acc_vec = is_jump_vec & jnp.any(th_cand != th_bank, axis=-1)
+                j_cross_vec = j_acc_vec & (model.in_mode_A(th_cand) != model.in_mode_A(th_bank))
+                step_j_props = jnp.sum(is_jump_vec.astype(jnp.int64))
+                step_j_accs = jnp.sum(j_acc_vec.astype(jnp.int64))
+                step_j_cross = jnp.sum(j_cross_vec.astype(jnp.int64))
+
+                log_mu_cand = bank_log_mu_hat(lp_cand)
+                log_z_cand = recursion_update_log_z(log_z, log_mu_cand, alpha_t)
+
+                nonfin_now, div_now = check_bank_divergence(th_cand, log_z_cand, model)
+                newly_failed = (~failed) & (nonfin_now | div_now)
+                failed_next = failed | nonfin_now | div_now
+                diverged_next = diverged | div_now
+                first_fail_next = jnp.where(newly_failed, t + 1, first_fail_t)
+
+                th_next = jnp.where(failed_next, th_bank, th_cand)
+                u_next = jnp.where(failed_next, u_bank, u_cand)
+                lp_next = jnp.where(failed_next, lp_bank, lp_cand)
+                log_z_next = jnp.where(failed_next, log_z, log_z_cand)
+                log_mu_next = jnp.where(failed_next, bank_log_mu_hat(lp_bank), log_mu_cand)
+                evals_next = cum_evals + step_evals
+                j_props_next = jnp.where(failed_next, cum_j_props, cum_j_props + step_j_props)
+                j_accs_next = jnp.where(failed_next, cum_j_accs, cum_j_accs + step_j_accs)
+                j_cross_next = jnp.where(failed_next, cum_j_cross, cum_j_cross + step_j_cross)
+
+                unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+                max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+                added_gt100 = jnp.sum(
+                    jnp.where(
+                        curr_streak_next == 101,
+                        jnp.int64(101),
+                        jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                    )
+                )
+                gt100_steps_next = gt100_steps + added_gt100
+
+                new_carry = (
+                    th_next,
+                    u_next,
+                    lp_next,
+                    log_z_next,
+                    evals_next,
+                    j_props_next,
+                    j_accs_next,
+                    j_cross_next,
+                    curr_streak_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                    failed_next,
+                    diverged_next,
+                    first_fail_next,
+                )
+                history_out = (
+                    th_next,
+                    log_z_next,
+                    log_mu_next,
+                    evals_next,
+                    j_props_next,
+                    j_accs_next,
+                    j_cross_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                )
+                return new_carry, history_out
+
+            if T > w_len:
+                init_post_carry = (
+                    th_w,
+                    u_w,
+                    lp_w,
+                    log_z_w,
+                    evals_w,
+                    j_props_w,
+                    j_accs_w,
+                    j_cross_w,
+                    curr_streak_w,
+                    max_streak_w,
+                    gt100_steps_w,
+                    failed_w,
+                    diverged_w,
+                    first_fail_w,
+                )
+                post_carry, post_hist = jax.lax.scan(
+                    post_step_fn, init_post_carry, jnp.arange(w_len, T, dtype=jnp.int64)
+                )
+                (
+                    th_final,
+                    _,
+                    _,
+                    log_z_final,
+                    evals_final,
+                    j_props_final,
+                    j_accs_final,
+                    j_cross_final,
+                    _,
+                    _,
+                    _,
+                    failed_final,
+                    diverged_final,
+                    first_fail_final,
+                ) = post_carry
+                history = tuple(
+                    jnp.concatenate([wh, ph], axis=0) for wh, ph in zip(warm_hist, post_hist)
+                )
+            else:
+                th_final = th_w
+                log_z_final = log_z_w
+                evals_final = evals_w
+                j_props_final = j_props_w
+                j_accs_final = j_accs_w
+                j_cross_final = j_cross_w
+                failed_final = failed_w
+                diverged_final = diverged_w
+                first_fail_final = first_fail_w
+                history = warm_hist
+
+            (
+                th_hist,
+                log_z_hist,
+                log_mu_hist,
+                evals_hist,
+                j_props_hist,
+                j_accs_hist,
+                j_cross_hist,
+                max_streak_hist,
+                gt100_steps_hist,
+            ) = history
+            final_steps = (
+                jnp.full((N,), eps_f, dtype=jnp.float64)
+                if kernel_type == "ghmc_meads_mix"
+                else current_step_size(da_w, False)
+            )
+            return {
+                "theta_hist": th_hist,
+                "log_z_hist": log_z_hist,
+                "log_mu_hist": log_mu_hist,
+                "evals_hist": evals_hist,
+                "jump_props_hist": j_props_hist,
+                "jump_accs_hist": j_accs_hist,
+                "jump_crosses_hist": j_cross_hist,
+                "max_streak_hist": max_streak_hist,
+                "gt100_steps_hist": gt100_steps_hist,
+                "theta_final": th_final,
+                "log_z_final": log_z_final,
+                "evals_final": evals_final,
+                "jump_props_final": j_props_final,
+                "jump_accs_final": j_accs_final,
+                "jump_crosses_final": j_cross_final,
+                "failed": failed_final,
+                "diverged": diverged_final,
+                "time_to_first_failure": first_fail_final,
+                "adapted_steps": final_steps,
+                "meads_eps": eps_f if kernel_type == "ghmc_meads_mix" else jnp.mean(final_steps),
+                "meads_gamma": gam_f,
+                "meads_damping": alp_f if kernel_type == "ghmc_meads_mix" else jnp.float64(1.0 - ghmc_rho * ghmc_rho),
+                "meads_rho": rho_f if kernel_type == "ghmc_meads_mix" else jnp.float64(ghmc_rho),
+                "meads_diag_P": sig_f * sig_f,
+            }
 
         def step_fn(carry, t):
             (
@@ -179,6 +626,9 @@ def _get_compiled_recursion_core(
                 cum_j_props,
                 cum_j_accs,
                 cum_j_cross,
+                curr_streak,
+                max_streak,
+                gt100_steps,
                 failed,
                 diverged,
                 first_fail_t,
@@ -302,6 +752,18 @@ def _get_compiled_recursion_core(
             j_accs_next = jnp.where(failed_next, cum_j_accs, cum_j_accs + step_j_accs)
             j_cross_next = jnp.where(failed_next, cum_j_cross, cum_j_cross + step_j_cross)
 
+            unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+            curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+            max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+            added_gt100 = jnp.sum(
+                jnp.where(
+                    curr_streak_next == 101,
+                    jnp.int64(101),
+                    jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                )
+            )
+            gt100_steps_next = gt100_steps + added_gt100
+
             new_carry = (
                 th_next,
                 mom_next,
@@ -314,6 +776,9 @@ def _get_compiled_recursion_core(
                 j_props_next,
                 j_accs_next,
                 j_cross_next,
+                curr_streak_next,
+                max_streak_next,
+                gt100_steps_next,
                 failed_next,
                 diverged_next,
                 first_fail_next,
@@ -326,6 +791,8 @@ def _get_compiled_recursion_core(
                 j_props_next,
                 j_accs_next,
                 j_cross_next,
+                max_streak_next,
+                gt100_steps_next,
             )
             return new_carry, history_out
 
@@ -339,6 +806,9 @@ def _get_compiled_recursion_core(
             da_0,
             jnp.asarray(init_evals, dtype=jnp.int64),
             jnp.int64(0),
+            jnp.int64(0),
+            jnp.int64(0),
+            jnp.zeros((N,), dtype=jnp.int64),
             jnp.int64(0),
             jnp.int64(0),
             jnp.bool_(False),
@@ -360,6 +830,9 @@ def _get_compiled_recursion_core(
             j_props_final,
             j_accs_final,
             j_cross_final,
+            _,
+            _,
+            _,
             failed_final,
             diverged_final,
             first_fail_final,
@@ -372,6 +845,8 @@ def _get_compiled_recursion_core(
             j_props_hist,
             j_accs_hist,
             j_cross_hist,
+            max_streak_hist,
+            gt100_steps_hist,
         ) = history
         final_steps = current_step_size(da_final, False)
         return {
@@ -382,6 +857,8 @@ def _get_compiled_recursion_core(
             "jump_props_hist": j_props_hist,     # (T,)
             "jump_accs_hist": j_accs_hist,       # (T,)
             "jump_crosses_hist": j_cross_hist,   # (T,)
+            "max_streak_hist": max_streak_hist,  # (T,)
+            "gt100_steps_hist": gt100_steps_hist,  # (T,)
             "theta_final": th_final,
             "log_z_final": log_z_final,
             "evals_final": evals_final,
@@ -392,6 +869,11 @@ def _get_compiled_recursion_core(
             "diverged": diverged_final,
             "time_to_first_failure": first_fail_final,
             "adapted_steps": final_steps,
+            "meads_eps": jnp.mean(final_steps),
+            "meads_gamma": jnp.float64(float("nan")),
+            "meads_damping": jnp.float64(float("nan")),
+            "meads_rho": jnp.float64(ghmc_rho if kernel_type == "ghmc_mix" else float("nan")),
+            "meads_diag_P": model.P_diag,
         }
 
     compiled = jax.jit(core_fn)
@@ -504,6 +986,388 @@ def make_mc2026_scan_fn(
         theta_0: jnp.ndarray,
         k_loop: jax.Array,
     ):
+        d_dim = theta_0.shape[1]
+        if sampler_type == "hmc_meads":
+            # 128 particle chains in R^d -> K_banks = max(1, 128 // N) coupled banks on Theta^N
+            K_banks = max(1, (128 + N - 1) // N)
+            n_aux_banks = K_banks - 1
+            k_mom_init, k_steps_root = jax.random.split(k_loop)
+            u_bank_0 = jax.random.normal(k_mom_init, shape=theta_0.shape, dtype=jnp.float64)
+            U_0, gU_0, lp_0, lmu_0 = energy_and_grad_U_N(theta_0, model)
+            init_evals = jnp.int64(N)
+
+            if n_aux_banks > 0:
+                th_aux_0 = jnp.broadcast_to(theta_0[None, :, :], (n_aux_banks, N, d_dim)).copy()
+                u_aux_0 = jax.random.normal(
+                    jax.random.fold_in(k_mom_init, 888888),
+                    shape=(n_aux_banks, N, d_dim),
+                    dtype=jnp.float64,
+                )
+                U_aux_0 = jnp.broadcast_to(U_0[None], (n_aux_banks,)).copy()
+                gU_aux_0 = jnp.broadcast_to(gU_0[None, :, :], (n_aux_banks, N, d_dim)).copy()
+                lp_aux_0 = jnp.broadcast_to(lp_0[None, :, :], (n_aux_banks, N, model.n)).copy()
+                lmu_aux_0 = jnp.broadcast_to(lmu_0[None, :], (n_aux_banks, model.n)).copy()
+            else:
+                th_aux_0 = jnp.zeros((0, N, d_dim), dtype=jnp.float64)
+                u_aux_0 = jnp.zeros((0, N, d_dim), dtype=jnp.float64)
+                U_aux_0 = jnp.zeros((0,), dtype=jnp.float64)
+                gU_aux_0 = jnp.zeros((0, N, d_dim), dtype=jnp.float64)
+                lp_aux_0 = jnp.zeros((0, N, model.n), dtype=jnp.float64)
+                lmu_aux_0 = jnp.zeros((0, model.n), dtype=jnp.float64)
+
+            def warmup_mc_step(carry, t):
+                (
+                    th_bank,
+                    u_bank,
+                    U_curr,
+                    gU_curr,
+                    lp_curr,
+                    lmu_curr,
+                    th_aux,
+                    u_aux,
+                    U_aux,
+                    gU_aux,
+                    lp_aux,
+                    lmu_aux,
+                    meads_eps,
+                    meads_gamma,
+                    meads_alpha,
+                    meads_rho,
+                    meads_sigma,
+                    cum_evals,
+                    curr_streak,
+                    max_streak,
+                    gt100_steps,
+                    failed,
+                    diverged,
+                    first_fail_t,
+                ) = carry
+
+                th_all = jnp.concatenate([th_bank[None, :, :], th_aux], axis=0).reshape(-1, d_dim)
+                # Force is -grad_U
+                g_all = (-jnp.concatenate([gU_curr[None, :, :], gU_aux], axis=0)).reshape(-1, d_dim)
+                eps_m, gam_m, alp_m, rho_m, sig_m = meads_determine_parameters(
+                    th_all, g_all, t + 1
+                )
+
+                step_key = jax.random.fold_in(k_loop, t)
+                k_hmc, k_jmp = jax.random.split(step_key)
+                th_cand, u_cand, U_cand, gU_cand, lp_cand, lmu_cand, _, ev = hmc_theta_N_meads_step(
+                    k_hmc,
+                    th_bank,
+                    u_bank,
+                    U_curr,
+                    gU_curr,
+                    lp_curr,
+                    lmu_curr,
+                    eps_m,
+                    rho_m,
+                    sig_m,
+                    model,
+                    L_f=hmc_L_f,
+                )
+                step_evals = ev
+                if with_single_jump:
+                    th_cand, U_cand, gU_cand, lp_cand, lmu_cand, ev_j = theta_N_single_particle_jump(
+                        k_jmp, th_cand, U_cand, gU_cand, lp_cand, lmu_cand, model
+                    )
+                    step_evals = step_evals + ev_j
+
+                if n_aux_banks > 0:
+                    aux_keys = jax.random.split(jax.random.fold_in(step_key, 999999), n_aux_banks)
+                    (
+                        th_aux_cand,
+                        u_aux_cand,
+                        U_aux_cand,
+                        gU_aux_cand,
+                        lp_aux_cand,
+                        lmu_aux_cand,
+                        _,
+                        _,
+                    ) = jax.vmap(
+                        lambda k, th_a, u_a, U_a, gU_a, lp_a, lmu_a: hmc_theta_N_meads_step(
+                            k, th_a, u_a, U_a, gU_a, lp_a, lmu_a, eps_m, rho_m, sig_m, model, L_f=hmc_L_f
+                        )
+                    )(aux_keys, th_aux, u_aux, U_aux, gU_aux, lp_aux, lmu_aux)
+                else:
+                    th_aux_cand, u_aux_cand, U_aux_cand, gU_aux_cand, lp_aux_cand, lmu_aux_cand = (
+                        th_aux,
+                        u_aux,
+                        U_aux,
+                        gU_aux,
+                        lp_aux,
+                        lmu_aux,
+                    )
+
+                nonfin_now, div_now = check_bank_divergence(th_cand, lmu_cand, model)
+                newly_failed = (~failed) & (nonfin_now | div_now)
+                failed_next = failed | nonfin_now | div_now
+                diverged_next = diverged | div_now
+                first_fail_next = jnp.where(newly_failed, t + 1, first_fail_t)
+
+                th_next = jnp.where(failed_next, th_bank, th_cand)
+                u_next = jnp.where(failed_next, u_bank, u_cand)
+                U_next = jnp.where(failed_next, U_curr, U_cand)
+                gU_next = jnp.where(failed_next, gU_curr, gU_cand)
+                lp_next = jnp.where(failed_next, lp_curr, lp_cand)
+                lmu_next = jnp.where(failed_next, lmu_curr, lmu_cand)
+                th_aux_next = jnp.where(failed_next, th_aux, th_aux_cand)
+                u_aux_next = jnp.where(failed_next, u_aux, u_aux_cand)
+                U_aux_next = jnp.where(failed_next, U_aux, U_aux_cand)
+                gU_aux_next = jnp.where(failed_next, gU_aux, gU_aux_cand)
+                lp_aux_next = jnp.where(failed_next, lp_aux, lp_aux_cand)
+                lmu_aux_next = jnp.where(failed_next, lmu_aux, lmu_aux_cand)
+                evals_next = cum_evals + step_evals
+
+                unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+                max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+                added_gt100 = jnp.sum(
+                    jnp.where(
+                        curr_streak_next == 101,
+                        jnp.int64(101),
+                        jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                    )
+                )
+                gt100_steps_next = gt100_steps + added_gt100
+
+                new_carry = (
+                    th_next,
+                    u_next,
+                    U_next,
+                    gU_next,
+                    lp_next,
+                    lmu_next,
+                    th_aux_next,
+                    u_aux_next,
+                    U_aux_next,
+                    gU_aux_next,
+                    lp_aux_next,
+                    lmu_aux_next,
+                    eps_m,
+                    gam_m,
+                    alp_m,
+                    rho_m,
+                    sig_m,
+                    evals_next,
+                    curr_streak_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                    failed_next,
+                    diverged_next,
+                    first_fail_next,
+                )
+                history_out = (th_next, lmu_next, evals_next, max_streak_next, gt100_steps_next)
+                return new_carry, history_out
+
+            w_len = min(warmup_iters, T)
+            init_warm_c = (
+                theta_0,
+                u_bank_0,
+                U_0,
+                gU_0,
+                lp_0,
+                lmu_0,
+                th_aux_0,
+                u_aux_0,
+                U_aux_0,
+                gU_aux_0,
+                lp_aux_0,
+                lmu_aux_0,
+                jnp.float64(init_step),
+                jnp.float64(1.0),
+                jnp.float64(0.1),
+                jnp.float64(0.9),
+                jnp.ones((d_dim,), dtype=jnp.float64),
+                init_evals,
+                jnp.zeros((N,), dtype=jnp.int64),
+                jnp.int64(0),
+                jnp.int64(0),
+                jnp.bool_(False),
+                jnp.bool_(False),
+                jnp.int64(0),
+            )
+            warm_c, warm_h = jax.lax.scan(
+                warmup_mc_step, init_warm_c, jnp.arange(w_len, dtype=jnp.int64)
+            )
+            (
+                th_w,
+                u_w,
+                U_w,
+                gU_w,
+                lp_w,
+                lmu_w,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                eps_f,
+                gam_f,
+                alp_f,
+                rho_f,
+                sig_f,
+                evals_w,
+                curr_streak_w,
+                max_streak_w,
+                gt100_steps_w,
+                failed_w,
+                diverged_w,
+                first_fail_w,
+            ) = warm_c
+
+            def post_mc_step(carry, t):
+                (
+                    th_bank,
+                    u_bank,
+                    U_curr,
+                    gU_curr,
+                    lp_curr,
+                    lmu_curr,
+                    cum_evals,
+                    curr_streak,
+                    max_streak,
+                    gt100_steps,
+                    failed,
+                    diverged,
+                    first_fail_t,
+                ) = carry
+
+                step_key = jax.random.fold_in(k_loop, t)
+                k_hmc, k_jmp = jax.random.split(step_key)
+                th_cand, u_cand, U_cand, gU_cand, lp_cand, lmu_cand, _, ev = hmc_theta_N_meads_step(
+                    k_hmc,
+                    th_bank,
+                    u_bank,
+                    U_curr,
+                    gU_curr,
+                    lp_curr,
+                    lmu_curr,
+                    eps_f,
+                    rho_f,
+                    sig_f,
+                    model,
+                    L_f=hmc_L_f,
+                )
+                step_evals = ev
+                if with_single_jump:
+                    th_cand, U_cand, gU_cand, lp_cand, lmu_cand, ev_j = theta_N_single_particle_jump(
+                        k_jmp, th_cand, U_cand, gU_cand, lp_cand, lmu_cand, model
+                    )
+                    step_evals = step_evals + ev_j
+
+                nonfin_now, div_now = check_bank_divergence(th_cand, lmu_cand, model)
+                newly_failed = (~failed) & (nonfin_now | div_now)
+                failed_next = failed | nonfin_now | div_now
+                diverged_next = diverged | div_now
+                first_fail_next = jnp.where(newly_failed, t + 1, first_fail_t)
+
+                th_next = jnp.where(failed_next, th_bank, th_cand)
+                u_next = jnp.where(failed_next, u_bank, u_cand)
+                U_next = jnp.where(failed_next, U_curr, U_cand)
+                gU_next = jnp.where(failed_next, gU_curr, gU_cand)
+                lp_next = jnp.where(failed_next, lp_curr, lp_cand)
+                lmu_next = jnp.where(failed_next, lmu_curr, lmu_cand)
+                evals_next = cum_evals + step_evals
+
+                unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+                max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+                added_gt100 = jnp.sum(
+                    jnp.where(
+                        curr_streak_next == 101,
+                        jnp.int64(101),
+                        jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                    )
+                )
+                gt100_steps_next = gt100_steps + added_gt100
+
+                new_carry = (
+                    th_next,
+                    u_next,
+                    U_next,
+                    gU_next,
+                    lp_next,
+                    lmu_next,
+                    evals_next,
+                    curr_streak_next,
+                    max_streak_next,
+                    gt100_steps_next,
+                    failed_next,
+                    diverged_next,
+                    first_fail_next,
+                )
+                history_out = (th_next, lmu_next, evals_next, max_streak_next, gt100_steps_next)
+                return new_carry, history_out
+
+            if T > w_len:
+                init_post_c = (
+                    th_w,
+                    u_w,
+                    U_w,
+                    gU_w,
+                    lp_w,
+                    lmu_w,
+                    evals_w,
+                    curr_streak_w,
+                    max_streak_w,
+                    gt100_steps_w,
+                    failed_w,
+                    diverged_w,
+                    first_fail_w,
+                )
+                post_c, post_h = jax.lax.scan(
+                    post_mc_step, init_post_c, jnp.arange(w_len, T, dtype=jnp.int64)
+                )
+                (
+                    th_final,
+                    _,
+                    _,
+                    _,
+                    _,
+                    lmu_final,
+                    evals_final,
+                    _,
+                    _,
+                    _,
+                    failed_final,
+                    diverged_final,
+                    first_fail_final,
+                ) = post_c
+                history = tuple(
+                    jnp.concatenate([wh, ph], axis=0) for wh, ph in zip(warm_h, post_h)
+                )
+            else:
+                th_final = th_w
+                lmu_final = lmu_w
+                evals_final = evals_w
+                failed_final = failed_w
+                diverged_final = diverged_w
+                first_fail_final = first_fail_w
+                history = warm_h
+
+            th_hist, lmu_hist, evals_hist, max_streak_hist, gt100_steps_hist = history
+            return {
+                "theta_hist": th_hist,
+                "log_mu_hist": lmu_hist,
+                "evals_hist": evals_hist,
+                "max_streak_hist": max_streak_hist,
+                "gt100_steps_hist": gt100_steps_hist,
+                "theta_final": th_final,
+                "log_z_final": lmu_final,
+                "evals_final": evals_final,
+                "failed": failed_final,
+                "diverged": diverged_final,
+                "time_to_first_failure": first_fail_final,
+                "adapted_steps": eps_f,
+                "meads_eps": eps_f,
+                "meads_gamma": gam_f,
+                "meads_damping": alp_f,
+                "meads_rho": rho_f,
+                "meads_diag_P": sig_f * sig_f,
+            }
+
         if sampler_type == "mwg":
             da_0 = jax.vmap(init_dual_averaging)(jnp.full((N,), init_step, dtype=jnp.float64))
         else:
@@ -527,6 +1391,9 @@ def make_mc2026_scan_fn(
                 lmu_curr,
                 da_state,
                 cum_evals,
+                curr_streak,
+                max_streak,
+                gt100_steps,
                 failed,
                 diverged,
                 first_fail_t,
@@ -592,6 +1459,18 @@ def make_mc2026_scan_fn(
             lmu_next = jnp.where(failed_next, lmu_curr, lmu_cand)
             evals_next = cum_evals + step_evals
 
+            unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+            curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
+            max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
+            added_gt100 = jnp.sum(
+                jnp.where(
+                    curr_streak_next == 101,
+                    jnp.int64(101),
+                    jnp.where(curr_streak_next > 101, jnp.int64(1), jnp.int64(0)),
+                )
+            )
+            gt100_steps_next = gt100_steps + added_gt100
+
             new_carry = (
                 th_next,
                 U_next,
@@ -600,11 +1479,14 @@ def make_mc2026_scan_fn(
                 lmu_next,
                 da_cand,
                 evals_next,
+                curr_streak_next,
+                max_streak_next,
+                gt100_steps_next,
                 failed_next,
                 diverged_next,
                 first_fail_next,
             )
-            history_out = (th_next, lmu_next, evals_next)
+            history_out = (th_next, lmu_next, evals_next, max_streak_next, gt100_steps_next)
             return new_carry, history_out
 
         init_carry = (
@@ -615,6 +1497,9 @@ def make_mc2026_scan_fn(
             lmu_0,
             da_0,
             init_evals,
+            jnp.zeros((N,), dtype=jnp.int64),
+            jnp.int64(0),
+            jnp.int64(0),
             jnp.bool_(False),
             jnp.bool_(False),
             jnp.int64(0),
@@ -630,22 +1515,33 @@ def make_mc2026_scan_fn(
             lmu_final,
             da_final,
             evals_final,
+            _,
+            _,
+            _,
             failed_final,
             diverged_final,
             first_fail_final,
         ) = final_carry
-        th_hist, lmu_hist, evals_hist = history
+        th_hist, lmu_hist, evals_hist, max_streak_hist, gt100_steps_hist = history
+        ad_steps = current_step_size(da_final, False)
         return {
             "theta_hist": th_hist,       # (T, N, d)
             "log_mu_hist": lmu_hist,     # (T, n)
             "evals_hist": evals_hist,    # (T,)
+            "max_streak_hist": max_streak_hist,  # (T,)
+            "gt100_steps_hist": gt100_steps_hist,  # (T,)
             "theta_final": th_final,
             "log_z_final": lmu_final,
             "evals_final": evals_final,
             "failed": failed_final,
             "diverged": diverged_final,
             "time_to_first_failure": first_fail_final,
-            "adapted_steps": current_step_size(da_final, False),
+            "adapted_steps": ad_steps,
+            "meads_eps": jnp.mean(ad_steps),
+            "meads_gamma": jnp.float64(float("nan")),
+            "meads_damping": jnp.float64(float("nan")),
+            "meads_rho": jnp.float64(float("nan")),
+            "meads_diag_P": model.P_diag,
         }
 
     compiled = jax.jit(run_single_seed)

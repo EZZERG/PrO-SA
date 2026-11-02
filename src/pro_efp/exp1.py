@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Tuple
+import json
 import math
 import time
 import jax
@@ -336,6 +337,7 @@ def evaluate_exp1_qn2_row(
                 "target": target,
                 "method": "McLatchie2026_exact_m2",
                 "variant": "exact_quadrature",
+                "kernel": "exact_quadrature",
                 "N": 2,
                 "d": 1,
                 "dataset_seed": dataset_seed,
@@ -366,9 +368,106 @@ def evaluate_exp1_qn2_row(
                 "bank_frac_A": w_A_qn2,
                 "jump_accept_rate": float("nan"),
                 "jump_basin_cross_frac": float("nan"),
+                "max_rej_streak": 0,
+                "stall_frac_gt100": 0.0,
                 "tunables": "exact_2d_quadrature_m2",
             }
         )
+    return rows
+
+
+def evaluate_exp1_closed_form_rows(
+    target: str,
+    dataset_seed: int = 0,
+    checkpoints: Sequence[int] = DEFAULT_CHECKPOINTS,
+) -> List[Dict[str, Any]]:
+    """Evaluate exact closed-form / quadrature held-out NLL and posterior metrics for:
+      - Standard Bayes posterior (lambda = n = 64)
+      - Tempered posterior (lambda = sqrt(n) = 8)
+    as reference rows (FOLLOWUP_3.md §2).
+    """
+    _, ds, ref, pre = make_exp1_model_and_ref(target=target, dataset_seed=dataset_seed)
+    grid = ref["grid"]
+    w_grid = ref["w"]
+    log_w = pre["log_w"]
+    nll_ref = float(ref["nll_star"])
+    s0 = float(ds["s0"])
+
+    # 1. Standard Bayes posterior (lambda = n)
+    log_unnorm_bayes = pre["log_prior"] + np.sum(pre["log_Phi"], axis=1)
+    log_Z_bayes = float(logsumexp(log_w + log_unnorm_bayes))
+    log_q_bayes = log_unnorm_bayes - log_Z_bayes
+    q_bayes = np.exp(log_q_bayes)
+    log_z_bayes = logsumexp((log_w + log_q_bayes)[:, None] + pre["log_Phi"], axis=0)
+    V_bayes = bregman_div_from_log_np(log_z_bayes, ref["log_z_star"])
+    w1_bayes, ks_bayes = w1_ks_1d_tilt(
+        grid, q_bayes, ref["cdf_grid"], ref["cdf_star"], refinement=20
+    )
+    w_A_bayes = float(np.sum(w_grid[grid < 0.0] * q_bayes[grid < 0.0]))
+    mode_err_bayes = abs(w_A_bayes - float(ref["w_star_A"]))
+    nll_bayes = exp1_nll_tilt_quadrature(
+        log_q_bayes, grid, log_w, s0, ref["gh_nodes"], ref["gh_weights"]
+    )
+
+    # 2. Tempered posterior (lambda = sqrt(n) = 8)
+    log_z_temp = ref["log_z_qn1"]
+    q_temp = ref["q_qn1_grid"]
+    V_temp = bregman_div_from_log_np(log_z_temp, ref["log_z_star"])
+    w1_temp, ks_temp = w1_ks_1d_tilt(
+        grid, q_temp, ref["cdf_grid"], ref["cdf_star"], refinement=20
+    )
+    w_A_temp = float(ref["w_A_qn1"])
+    mode_err_temp = abs(w_A_temp - float(ref["w_star_A"]))
+    nll_temp = float(ref["nll_qn1"])
+
+    rows = []
+    for ckpt in checkpoints:
+        for method_name, N_val, V_v, w1_v, ks_v, nll_v, m_err, wA_v, tun_s in [
+            ("StandardBayes_lam_n", 0, V_bayes, w1_bayes, ks_bayes, nll_bayes, mode_err_bayes, w_A_bayes, "closed_form_bayes_lambda=n"),
+            ("TemperedPosterior_lam_sqrtn", 1, V_temp, w1_temp, ks_temp, nll_temp, mode_err_temp, w_A_temp, "closed_form_tempered_lambda=sqrt(n)"),
+        ]:
+            rows.append(
+                {
+                    "experiment": "exp1",
+                    "target": target,
+                    "method": method_name,
+                    "variant": "closed_form",
+                    "kernel": "closed_form",
+                    "N": N_val,
+                    "d": 1,
+                    "dataset_seed": dataset_seed,
+                    "seed": 0,
+                    "checkpoint": ckpt,
+                    "iters": 0,
+                    "evals": 0,
+                    "wall_s_run": 0.0,
+                    "wall_s_eval": 0.0,
+                    "V": V_v,
+                    "w1": w1_v,
+                    "ks": ks_v,
+                    "nll": nll_v,
+                    "nll_ref": nll_ref,
+                    "mode_weight_err": m_err,
+                    "S": float("nan"),
+                    "kl_fwd": float("nan"),
+                    "kl_rev": float("nan"),
+                    "J_gap": float("nan"),
+                    "G": float("nan"),
+                    "G_bar": float("nan"),
+                    "gap_plugin": float("nan"),
+                    "gap_se": float("nan"),
+                    "failed": False,
+                    "diverged": False,
+                    "time_to_first_failure": 0,
+                    "tilt_mass_A": float("nan"),
+                    "bank_frac_A": wA_v,
+                    "jump_accept_rate": float("nan"),
+                    "jump_basin_cross_frac": float("nan"),
+                    "max_rej_streak": 0,
+                    "stall_frac_gt100": 0.0,
+                    "tunables": tun_s,
+                }
+            )
     return rows
 
 
@@ -390,7 +489,7 @@ def run_exp1_cell(
 ) -> List[Dict[str, Any]]:
     """Run one Experiment 1 cell across `run_seeds` and evaluate at all `checkpoints`.
 
-    method: 'EFP', 'EFP-ULA', 'WGF', or 'McLatchie2026'
+    method: 'EFP', 'EFP-GHMC', 'EFP-MEADS', 'EFP-ULA', 'WGF', 'McLatchie2026', or 'McLatchie2026-HMC-MEADS'
     Returns list of result rows (one per seed x checkpoint).
     """
     model, ds, ref, pre = make_exp1_model_and_ref(target=target, dataset_seed=dataset_seed)
@@ -418,6 +517,7 @@ def run_exp1_cell(
                         "target": target,
                         "method": method,
                         "variant": variant,
+                        "kernel": "analytic_tempered",
                         "N": N,
                         "d": 1,
                         "dataset_seed": dataset_seed,
@@ -448,30 +548,44 @@ def run_exp1_cell(
                         "bank_frac_A": w_A_qn1,
                         "jump_accept_rate": float("nan"),
                         "jump_basin_cross_frac": float("nan"),
+                        "max_rej_streak": 0,
+                        "stall_frac_gt100": 0.0,
                         "tunables": "analytic_tempered_posterior",
                     }
                 )
         return rows
 
-    z0_mode = "bank" if (method in ("WGF", "McLatchie2026") or init_mode == "adverse") else "prior_mc"
+    z0_mode = (
+        "bank"
+        if (method in ("WGF", "McLatchie2026", "McLatchie2026-HMC-MEADS") or init_mode == "adverse")
+        else "prior_mc"
+    )
     th_b, lp_b, lz_b, kl_b, init_ev = prepare_seed_batch_inputs(
         cell_seed, run_seeds, N, model, init_mode=init_mode, z0_mode=z0_mode
     )
 
     t0_run = time.perf_counter()
-    if method in ("EFP", "EFP-ULA", "WGF"):
+    if method in ("EFP", "EFP-GHMC", "EFP-MEADS", "EFP-ULA", "WGF"):
         if method == "EFP":
             kernel_type = "mala_mix"
             gain_type = "efp"
-            tunables_str = f"a=2.0,b={gain_b},p_J={p_J},init={init_mode}"
+            kernel_label = "mala_jump" if p_J > 0.0 else "mala"
+        elif method == "EFP-GHMC":
+            kernel_type = "ghmc_mix"
+            gain_type = "efp"
+            kernel_label = "ghmc_jump" if p_J > 0.0 else "ghmc"
+        elif method == "EFP-MEADS":
+            kernel_type = "ghmc_meads_mix"
+            gain_type = "efp"
+            kernel_label = "ghmc_meads_jump" if p_J > 0.0 else "ghmc_meads"
         elif method == "EFP-ULA":
             kernel_type = "ula"
             gain_type = "efp"
-            tunables_str = f"a=2.0,b={gain_b},h={ula_h},init={init_mode}"
+            kernel_label = "ula"
         else:  # WGF
             kernel_type = "ula_loo" if variant == "loo" else "ula"
             gain_type = "wgf"
-            tunables_str = f"h={ula_h},init={init_mode},variant={variant}"
+            kernel_label = "ula_loo" if variant == "loo" else "ula"
 
         batched_fn = get_batched_recursion_runner(
             model=model, N=N, T=T, kernel_type=kernel_type, gain_type=gain_type
@@ -490,14 +604,17 @@ def run_exp1_cell(
             jnp.float64(0.1),
         )
         jax.block_until_ready(out["theta_final"])
-    elif method == "McLatchie2026":
+    elif method in ("McLatchie2026", "McLatchie2026-HMC-MEADS"):
         alpha_val = (N * float(ds["lam"])) / float(ds["n"])
         with_jump = "hmc_jump" in variant
-        use_gibbs = abs(alpha_val - round(alpha_val)) < 1e-12 and (not with_jump)
-        sampler_type = "blocked_gibbs" if use_gibbs else "hmc"
-        tunables_str = (
-            f"sampler={sampler_type},alpha={alpha_val},with_jump={with_jump},init={init_mode}"
-        )
+        if method == "McLatchie2026-HMC-MEADS":
+            sampler_type = "hmc_meads"
+            kernel_label = "hmc_meads_jump" if with_jump else "hmc_meads"
+            use_gibbs = False
+        else:
+            use_gibbs = abs(alpha_val - round(alpha_val)) < 1e-12 and (not with_jump)
+            sampler_type = "blocked_gibbs" if use_gibbs else "hmc"
+            kernel_label = "blocked_gibbs" if use_gibbs else ("hmc_jump" if with_jump else "hmc")
         batched_fn = get_batched_mc2026_runner(
             model=model,
             N=N,
@@ -524,6 +641,12 @@ def run_exp1_cell(
     j_props_hist = np.asarray(out["jump_props_hist"]) if "jump_props_hist" in out else None
     j_accs_hist = np.asarray(out["jump_accs_hist"]) if "jump_accs_hist" in out else None
     j_cross_hist = np.asarray(out["jump_crosses_hist"]) if "jump_crosses_hist" in out else None
+    max_streak_hist = np.asarray(out["max_streak_hist"])  # (S, T)
+    gt100_steps_hist = np.asarray(out["gt100_steps_hist"])  # (S, T)
+    meads_eps_arr = np.asarray(out["meads_eps"]) if "meads_eps" in out else None
+    meads_damp_arr = np.asarray(out["meads_damping"]) if "meads_damping" in out else None
+    meads_rho_arr = np.asarray(out["meads_rho"]) if "meads_rho" in out else None
+    meads_diagP_arr = np.asarray(out["meads_diag_P"]) if "meads_diag_P" in out else None
 
     rows: List[Dict[str, Any]] = []
     snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -531,7 +654,7 @@ def run_exp1_cell(
     for ckpt in checkpoints:
         idx = ckpt - 1
         t0_eval = time.perf_counter()
-        if method in ("EFP", "EFP-ULA"):
+        if method in ("EFP", "EFP-GHMC", "EFP-MEADS", "EFP-ULA"):
             log_z_ckpt = log_z_hist[:, idx, :]  # (S, n)
             theta_ckpt = theta_hist[:, idx, :, 0]  # (S, N)
             if save_snapshots:
@@ -559,7 +682,7 @@ def run_exp1_cell(
                 failed_at_ckpt = bool(failed_arr[s_idx]) and (0 < fail_t <= ckpt)
                 div_at_ckpt = bool(diverged_arr[s_idx]) and (0 < fail_t <= ckpt)
                 bank_frac_A = float(np.mean(theta_ckpt[s_idx] < 0.0))
-                if method == "EFP" and p_J > 0.0 and j_props_hist is not None:
+                if method in ("EFP", "EFP-GHMC", "EFP-MEADS") and p_J > 0.0 and j_props_hist is not None:
                     jp = float(j_props_hist[s_idx, idx])
                     ja = float(j_accs_hist[s_idx, idx])
                     jc = float(j_cross_hist[s_idx, idx])
@@ -568,12 +691,33 @@ def run_exp1_cell(
                 else:
                     j_acc_rate = float("nan")
                     j_cross_frac = float("nan")
+                max_strk = int(max_streak_hist[s_idx, idx])
+                stall_f = float(gt100_steps_hist[s_idx, idx]) / float(max(ckpt * N, 1))
+                tun_dict: Dict[str, Any] = {
+                    "a": 2.0,
+                    "b": float(gain_b),
+                    "p_J": float(p_J) if method in ("EFP", "EFP-GHMC", "EFP-MEADS") else 0.0,
+                    "init": init_mode,
+                    "kernel": kernel_label,
+                }
+                if method == "EFP-ULA":
+                    tun_dict["h"] = float(ula_h)
+                if meads_eps_arr is not None and method in ("EFP", "EFP-GHMC", "EFP-MEADS"):
+                    tun_dict["eps"] = float(meads_eps_arr[s_idx])
+                if method == "EFP-MEADS" and meads_damp_arr is not None:
+                    tun_dict["damping"] = float(meads_damp_arr[s_idx])
+                    tun_dict["rho"] = float(meads_rho_arr[s_idx])
+                    tun_dict["diag_P"] = np.asarray(meads_diagP_arr[s_idx]).tolist()
+                elif method == "EFP-GHMC":
+                    tun_dict["rho"] = 0.9
+                    tun_dict["diag_P"] = [1.0]
                 rows.append(
                     {
                         "experiment": "exp1",
                         "target": target,
                         "method": method,
                         "variant": variant,
+                        "kernel": kernel_label,
                         "N": N,
                         "d": 1,
                         "dataset_seed": dataset_seed,
@@ -604,11 +748,13 @@ def run_exp1_cell(
                         "bank_frac_A": bank_frac_A,
                         "jump_accept_rate": j_acc_rate,
                         "jump_basin_cross_frac": j_cross_frac,
-                        "tunables": tunables_str,
+                        "max_rej_streak": max_strk,
+                        "stall_frac_gt100": stall_f,
+                        "tunables": json.dumps(tun_dict),
                     }
                 )
         else:
-            # Cloud methods (WGF, McLatchie2026): pool trailing half (ckpt//2, ckpt]
+            # Cloud methods (WGF, McLatchie2026, McLatchie2026-HMC-MEADS): pool trailing half (ckpt//2, ckpt]
             half = ckpt // 2
             pooled = theta_hist[:, half:ckpt, :, 0].reshape(S_seeds, -1)  # (S, (ckpt - half)*N)
             log_z_cloud = logsumexp(log_mu_hist[:, half:ckpt, :], axis=1) - math.log(
@@ -645,12 +791,30 @@ def run_exp1_cell(
                 fail_t = int(first_fail_arr[s_idx])
                 failed_at_ckpt = bool(failed_arr[s_idx]) and (0 < fail_t <= ckpt)
                 div_at_ckpt = bool(diverged_arr[s_idx]) and (0 < fail_t <= ckpt)
+                max_strk = int(max_streak_hist[s_idx, idx])
+                stall_f = float(gt100_steps_hist[s_idx, idx]) / float(max(ckpt * N, 1))
+                tun_dict_c: Dict[str, Any] = {
+                    "init": init_mode,
+                    "kernel": kernel_label,
+                    "variant": variant,
+                }
+                if method == "WGF":
+                    tun_dict_c["h"] = float(ula_h)
+                else:
+                    tun_dict_c["alpha"] = float((N * float(ds["lam"])) / float(ds["n"]))
+                    if meads_eps_arr is not None and "hmc" in kernel_label:
+                        tun_dict_c["eps"] = float(meads_eps_arr[s_idx])
+                    if method == "McLatchie2026-HMC-MEADS" and meads_damp_arr is not None:
+                        tun_dict_c["damping"] = float(meads_damp_arr[s_idx])
+                        tun_dict_c["rho"] = float(meads_rho_arr[s_idx])
+                        tun_dict_c["diag_P"] = np.asarray(meads_diagP_arr[s_idx]).tolist()
                 rows.append(
                     {
                         "experiment": "exp1",
                         "target": target,
                         "method": method,
                         "variant": variant,
+                        "kernel": kernel_label,
                         "N": N,
                         "d": 1,
                         "dataset_seed": dataset_seed,
@@ -681,7 +845,9 @@ def run_exp1_cell(
                         "bank_frac_A": m["bank_frac_A"],
                         "jump_accept_rate": float("nan"),
                         "jump_basin_cross_frac": float("nan"),
-                        "tunables": tunables_str,
+                        "max_rej_streak": max_strk,
+                        "stall_frac_gt100": stall_f,
+                        "tunables": json.dumps(tun_dict_c),
                     }
                 )
 

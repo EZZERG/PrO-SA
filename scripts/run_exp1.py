@@ -22,6 +22,7 @@ from pro_efp.exp1 import (
     SNAPSHOTS_DIR,
     TUNING_SEEDS,
     ULA_H_GRID,
+    evaluate_exp1_closed_form_rows,
     evaluate_exp1_qn2_row,
     get_batched_mc2026_runner,
     make_exp1_model_and_ref,
@@ -164,17 +165,29 @@ def main():
     print("[4/6] Running Experiment 1 main grid, adverse start, ablations, and dataset seeds 1 & 2...")
     all_rows = []
 
-    # 4a. Main grid (dataset_seed = 0): {smooth, separated} x N in {1, 4, 8, 64} x 4 methods
-    # Per FOLLOWUP_2.md §4 item 1: N in {1, 4} are run to T = 200,000 with checkpoints appended at
-    # t in {50,000; 100,000; 200,000} (same tuned constants, same seeds). Since the recursion and
-    # PRNG fold_in(k, t) are causal in t, checkpoints <= 20,000 are identical to a 20,000-step run.
     LONG_CHECKPOINTS = tuple(list(DEFAULT_CHECKPOINTS) + [50000, 100000, 200000])
+    EQEVAL_CHECKPOINTS = tuple(list(DEFAULT_CHECKPOINTS) + [50000, 100000])
+
     for target in ("smooth", "separated"):
         for N in (1, 4, 8, 64):
             h_val = float(h_tuning[f"{target}_dseed0_N{N}_prior"]["selected_h"])
-            T_cell = 200000 if N in (1, 4) else 20000
-            ckpts_cell = LONG_CHECKPOINTS if N in (1, 4) else DEFAULT_CHECKPOINTS
-            for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+            methods_here = ["EFP", "EFP-GHMC", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"]
+            if N == 4:
+                methods_here.append("McLatchie2026-HMC-MEADS")
+            for method in methods_here:
+                if N in (1, 4):
+                    T_cell = 200000
+                    ckpts_cell = LONG_CHECKPOINTS
+                elif target == "separated" and N in (8, 64) and method in ("EFP", "EFP-MEADS", "McLatchie2026"):
+                    T_cell = 200000
+                    ckpts_cell = LONG_CHECKPOINTS
+                elif target == "smooth" and N in (8, 64) and method == "McLatchie2026":
+                    T_cell = 100000
+                    ckpts_cell = EQEVAL_CHECKPOINTS
+                else:
+                    T_cell = 20000
+                    ckpts_cell = DEFAULT_CHECKPOINTS
+
                 t_c0 = time.perf_counter()
                 rows = run_exp1_cell(
                     target=target,
@@ -199,17 +212,48 @@ def main():
                 if T_cell == 200000:
                     rows_200k = [r for r in rows if r["checkpoint"] == 200000]
                     extra_msg = f", V@200k={np.mean([r['V'] for r in rows_200k]):.3e}"
+                elif T_cell == 100000:
+                    rows_100k = [r for r in rows if r["checkpoint"] == 100000]
+                    extra_msg = f", V@100k={np.mean([r['V'] for r in rows_100k]):.3e}"
                 print(
-                    f"  [main] {target:9s} N={N:2d} {method:13s}: "
+                    f"  [main] {target:9s} N={N:2d} {method:23s}: "
                     f"V@20k={mean_V:.3e}{extra_msg}, w_err={mean_werr:.4f}, fails={n_fail}/10 "
                     f"({time.perf_counter() - t_c0:.2f}s)"
                 )
-        # Exact m=2 marginal row
+        # Exact m=2 marginal row and closed-form predictive rows
         all_rows.extend(evaluate_exp1_qn2_row(target=target, dataset_seed=0))
+        all_rows.extend(evaluate_exp1_closed_form_rows(target=target, dataset_seed=0))
+
+    # 4a-bis. Crossover regime on separated target: N in {16, 32} (EFP, EFP-MEADS, McLatchie2026)
+    for N_cross in (16, 32):
+        for method in ("EFP", "EFP-MEADS", "McLatchie2026"):
+            t_c0 = time.perf_counter()
+            rows = run_exp1_cell(
+                target="separated",
+                method=method,
+                N=N_cross,
+                variant="main",
+                dataset_seed=0,
+                run_seeds=EVAL_SEEDS,
+                T=20000,
+                checkpoints=DEFAULT_CHECKPOINTS,
+                gain_b=selected_b,
+                ula_h=0.01,
+                p_J=0.2,
+                init_mode="prior",
+            )
+            all_rows.extend(rows)
+            final_rows = [r for r in rows if r["checkpoint"] == 20000]
+            print(
+                f"  [crossover] separated N={N_cross:2d} {method:15s}: "
+                f"V={np.mean([r['V'] for r in final_rows]):.3e}, "
+                f"w_err={np.mean([r['mode_weight_err'] for r in final_rows]):.4f} "
+                f"({time.perf_counter() - t_c0:.2f}s)"
+            )
 
     # 4b. Adverse all-left start at N = 4 on separated target (dataset_seed = 0)
     h_adv0 = float(h_tuning["separated_dseed0_N4_adverse"]["selected_h"])
-    for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+    for method in ("EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"):
         rows = run_exp1_cell(
             target="separated",
             method=method,
@@ -233,6 +277,31 @@ def main():
         )
 
     # 4c. Separated target ablations (dataset_seed = 0):
+    # - p_J sensitivity (p_J in {0.05, 0.5}) at N = 4 on separated target (EFP and EFP-MEADS)
+    for p_J_val, var_name in [(0.05, "pJ_0.05"), (0.5, "pJ_0.5")]:
+        for method in ("EFP", "EFP-MEADS"):
+            rows = run_exp1_cell(
+                target="separated",
+                method=method,
+                N=4,
+                variant=var_name,
+                dataset_seed=0,
+                run_seeds=EVAL_SEEDS,
+                T=20000,
+                checkpoints=DEFAULT_CHECKPOINTS,
+                gain_b=selected_b,
+                ula_h=0.01,
+                p_J=p_J_val,
+                init_mode="prior",
+            )
+            all_rows.extend(rows)
+            final_rows = [r for r in rows if r["checkpoint"] == 20000]
+            print(
+                f"  [{var_name}] separated N= 4 {method:13s}: "
+                f"V={np.mean([r['V'] for r in final_rows]):.3e}, "
+                f"w_err={np.mean([r['mode_weight_err'] for r in final_rows]):.4f}"
+            )
+
     # - Local-only EFP (p_J = 0) at N = 1 (prior), N = 4 (prior), N = 4 (adverse), N = 64 (prior)
     for N_loc, init_m, var_name in [
         (1, "prior", "local_only"),
@@ -303,12 +372,12 @@ def main():
         )
         all_rows.extend(rows)
 
-    # 4d. Dataset seeds 1 and 2 for every separated-target cell at N in {1, 4}
+    # 4d. Dataset seeds 1 and 2 for separated-target cells at N in {1, 4, 64}
     for dseed in (1, 2):
-        print(f"  Running robustness dataset seed {dseed} (separated, N in {{1, 4}})...")
+        print(f"  Running robustness dataset seed {dseed} (separated, N in {{1, 4, 64}})...")
         for N in (1, 4):
             h_val = float(h_tuning[f"separated_dseed{dseed}_N{N}_prior"]["selected_h"])
-            for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+            for method in ("EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"):
                 rows = run_exp1_cell(
                     target="separated",
                     method=method,
@@ -340,9 +409,28 @@ def main():
             )
             all_rows.extend(rows_loc)
 
-        # Adverse start at N = 4 for all four methods + local-only EFP + 2026-HMC with jump
+        # N = 64 on dataset seeds 1 and 2 (EFP, EFP-MEADS, McLatchie2026)
+        for method in ("EFP", "EFP-MEADS", "McLatchie2026"):
+            all_rows.extend(
+                run_exp1_cell(
+                    target="separated",
+                    method=method,
+                    N=64,
+                    variant="main",
+                    dataset_seed=dseed,
+                    run_seeds=EVAL_SEEDS,
+                    T=20000,
+                    checkpoints=DEFAULT_CHECKPOINTS,
+                    gain_b=selected_b,
+                    ula_h=0.01,
+                    p_J=0.2,
+                    init_mode="prior",
+                )
+            )
+
+        # Adverse start at N = 4 for EFP, EFP-MEADS, EFP-ULA, WGF, McLatchie2026 + local-only EFP + 2026-HMC with jump
         h_adv = float(h_tuning[f"separated_dseed{dseed}_N4_adverse"]["selected_h"])
-        for method in ("EFP", "EFP-ULA", "WGF", "McLatchie2026"):
+        for method in ("EFP", "EFP-MEADS", "EFP-ULA", "WGF", "McLatchie2026"):
             all_rows.extend(
                 run_exp1_cell(
                     target="separated",
@@ -390,6 +478,7 @@ def main():
                 )
             )
         all_rows.extend(evaluate_exp1_qn2_row(target="separated", dataset_seed=dseed))
+        all_rows.extend(evaluate_exp1_closed_form_rows(target="separated", dataset_seed=dseed))
 
     df_all = pd.DataFrame(all_rows)
     df_all.to_csv(RESULTS_DIR / "exp1_results.csv", index=False)
@@ -589,9 +678,12 @@ def generate_exp1_figures(df: pd.DataFrame, df_hsweep: pd.DataFrame) -> None:
     )
     method_styles = {
         "EFP": {"color": "#1f77b4", "marker": "o", "ls": "-", "label": "EFP (MALA + jump)"},
+        "EFP-MEADS": {"color": "#9467bd", "marker": "P", "ls": "-", "label": "EFP-MEADS (GHMC + jump)"},
+        "EFP-GHMC": {"color": "#17becf", "marker": "v", "ls": "--", "label": "EFP-GHMC (DA + jump)"},
         "EFP-ULA": {"color": "#2ca02c", "marker": "s", "ls": "--", "label": "EFP-ULA"},
         "WGF": {"color": "#ff7f0e", "marker": "^", "ls": "-.", "label": "WGF"},
         "McLatchie2026": {"color": "#d62728", "marker": "d", "ls": ":", "label": "McLatchie 2026"},
+        "McLatchie2026-HMC-MEADS": {"color": "#8c564b", "marker": "X", "ls": ":", "label": "McLatchie 2026 (HMC-MEADS)"},
     }
 
     # --- Figure 1: 2x4 grid of V vs iterations + mode weight error + G vs S ---

@@ -417,6 +417,31 @@ def run_exp3_cell(
     """Run one Experiment 3 cell across all `run_seeds` in a single vmap batch,
     save snapshots at checkpoints, and evaluate all exact 2-D quadrature and diagnostic metrics.
     """
+    if len(run_seeds) > 2 and T * N >= 10_000_000:
+        rows_all: List[Dict[str, Any]] = []
+        chunk_size = 2
+        for i in range(0, len(run_seeds), chunk_size):
+            sub_seeds = run_seeds[i : i + chunk_size]
+            sub_rows = run_exp3_cell(
+                b_v=b_v,
+                method=method,
+                N=N,
+                variant=variant,
+                dataset_seed=dataset_seed,
+                run_seeds=sub_seeds,
+                T=T,
+                checkpoints=checkpoints,
+                gain_a=gain_a,
+                gain_b=gain_b,
+                ula_h=ula_h,
+                p_J=p_J,
+                init_mode=init_mode,
+                save_snapshots=False,
+            )
+            rows_all.extend(sub_rows)
+        rows_all.sort(key=lambda r: (r["checkpoint"], r["seed"]))
+        return rows_all
+
     model, ds, ref, pre = make_exp3_model_and_ref(b_v=b_v, dataset_seed=dataset_seed)
     bv_id = 0 if abs(b_v - 0.04) < 1e-6 else 1
     cell_seed = 3000 + 100 * bv_id + 10 * dataset_seed + N
@@ -431,25 +456,39 @@ def run_exp3_cell(
     th_0_np = np.asarray(th_b)
 
     t0_run = time.perf_counter()
-    if method in ("EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA", "WGF"):
+    if method in ("EFP", "EFP-MEADS", "EFP-GHMC-P", "EFP-local", "EFP-PoisGibbs", "EFP-ULA", "WGF"):
         if method in ("EFP", "EFP-local"):
             kernel_type = "ghmc_mix"
             gain_type = "efp"
             semi_conj = False
             if method == "EFP-local":
                 p_J = 0.0
+            kernel_label = "ghmc_jump" if p_J > 0.0 else "ghmc"
+        elif method == "EFP-MEADS":
+            kernel_type = "ghmc_meads_mix"
+            gain_type = "efp"
+            semi_conj = False
+            kernel_label = "ghmc_meads_jump" if p_J > 0.0 else "ghmc_meads"
+        elif method == "EFP-GHMC-P":
+            kernel_type = "ghmc_p_mix"
+            gain_type = "efp"
+            semi_conj = False
+            kernel_label = "ghmc_p_jump" if p_J > 0.0 else "ghmc_p"
         elif method == "EFP-PoisGibbs":
             kernel_type = "poisson_gibbs"
             gain_type = "efp"
             semi_conj = True
+            kernel_label = "poisson_gibbs"
         elif method == "EFP-ULA":
             kernel_type = "ula"
             gain_type = "efp"
             semi_conj = False
+            kernel_label = "ula"
         else:
             kernel_type = "ula"
             gain_type = "wgf"
             semi_conj = False
+            kernel_label = "ula"
 
         batched_fn = get_batched_recursion_runner_exp3(
             model, N, T, kernel_type=kernel_type, gain_type=gain_type, semi_conjugate=semi_conj
@@ -481,7 +520,12 @@ def run_exp3_cell(
         diverged_arr = np.asarray(out["diverged"])
         first_fail_arr = np.asarray(out["time_to_first_failure"])
         adapted_steps = np.asarray(out["adapted_steps"])
+        meads_eps = np.asarray(out["meads_eps"])
+        meads_damping = np.asarray(out["meads_damping"])
+        meads_rho = np.asarray(out["meads_rho"])
+        meads_diag_P = np.asarray(out["meads_diag_P"])
     elif method == "McLatchie2026":
+        kernel_label = "blocked_gibbs"
         alpha_val = int(round(N * model.lam / float(model.n)))  # N * 4 / 16 in {1, 16}
         batched_mc = get_batched_mc2026_runner_exp3(model, N, T, alpha=alpha_val)
         out = batched_mc(th_b, kl_b)
@@ -499,11 +543,15 @@ def run_exp3_cell(
         diverged_arr = np.asarray(out["diverged"])
         first_fail_arr = np.asarray(out["time_to_first_failure"])
         adapted_steps = None
+        meads_eps = None
+        meads_damping = None
+        meads_rho = None
+        meads_diag_P = None
     else:
         raise ValueError(f"Unknown method: {method}")
 
     rows: List[Dict[str, Any]] = []
-    if method in ("EFP", "EFP-local", "EFP-PoisGibbs", "EFP-ULA"):
+    if method in ("EFP", "EFP-MEADS", "EFP-GHMC-P", "EFP-local", "EFP-PoisGibbs", "EFP-ULA"):
         # Batch-evaluate all valid (checkpoint, seed) tilts together on GPU
         t0_eval = time.perf_counter()
         valid_pairs = []
@@ -545,7 +593,7 @@ def run_exp3_cell(
                 ttff = int(first_fail_arr[s_idx]) if failed_now else 0
                 bank_frac_A = float(np.mean(th_hist[s_idx, idx, :, 0] < 0.0)) if not failed_now else float("nan")
                 diag = compute_bank_diagnostics_exp3(th_hist[s_idx, :ckpt], th_0_np[s_idx])
-                if method == "EFP" and p_J > 0.0 and j_props_hist is not None and not failed_now:
+                if method in ("EFP", "EFP-MEADS", "EFP-GHMC-P") and p_J > 0.0 and j_props_hist is not None and not failed_now:
                     jp = float(j_props_hist[s_idx, idx])
                     ja = float(j_accs_hist[s_idx, idx])
                     jc = float(j_cross_hist[s_idx, idx])
@@ -590,17 +638,23 @@ def run_exp3_cell(
                     "b_v": float(b_v),
                     "gain_a": gain_a,
                     "gain_b": gain_b,
-                    "p_J": p_J if method in ("EFP", "EFP-local") else 0.0,
+                    "p_J": p_J if method in ("EFP", "EFP-MEADS", "EFP-GHMC-P", "EFP-local") else 0.0,
                     "ula_h": ula_h if method == "EFP-ULA" else None,
-                    "adapted_step_mean": float(np.mean(adapted_steps[s_idx])) if method in ("EFP", "EFP-local") else None,
+                    "adapted_step_mean": float(np.mean(adapted_steps[s_idx])) if method in ("EFP", "EFP-GHMC-P", "EFP-local") else None,
                     "init_mode": init_mode,
                 }
+                if method in ("EFP-MEADS", "EFP-GHMC-P"):
+                    tunables_dict["eps"] = float(meads_eps[s_idx]) if method == "EFP-MEADS" else float(np.mean(adapted_steps[s_idx]))
+                    tunables_dict["damping"] = float(meads_damping[s_idx]) if method == "EFP-MEADS" else 1.0 - 0.9
+                    tunables_dict["rho"] = float(meads_rho[s_idx]) if method == "EFP-MEADS" else 0.9
+                    tunables_dict["diag_P"] = [float(x) for x in meads_diag_P[s_idx]]
                 rows.append(
                     {
                         "experiment": "exp3",
                         "target": target_label,
                         "b_v": float(b_v),
                         "method": method,
+                        "kernel": kernel_label,
                         "variant": variant,
                         "N": N,
                         "d": 2,
@@ -710,6 +764,7 @@ def run_exp3_cell(
                         "target": target_label,
                         "b_v": float(b_v),
                         "method": method,
+                        "kernel": kernel_label,
                         "variant": variant,
                         "N": N,
                         "d": 2,
