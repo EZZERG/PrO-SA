@@ -1897,11 +1897,77 @@ def compute_theoph_stage0_predictive_bands(
     struct_quants_star = weighted_empirical_quantiles(C_curves, ref["wq_star"], [0.05, 0.50, 0.95])
     struct_quants_temp = weighted_empirical_quantiles(C_curves, ref["wq_temp"], [0.05, 0.50, 0.95])
 
+    # Two-Stage Gaussian fitted to the 12 subject NLS estimates (theoph_followup.md §5)
+    from numpy.polynomial.hermite import hermgauss
+    from scipy.special import ndtr as scipy_ndtr
+
+    nls_key = "theta_nls_bateman" if tier_norm == "bateman" else "theta_nls_mm_ode"
+    nls_12 = np.asarray(ds[nls_key], dtype=np.float64)  # (12, 3)
+    mu_ts = np.mean(nls_12, axis=0)
+    cov_ts = np.cov(nls_12, rowvar=False, ddof=1)
+    cov_ts = 0.5 * (cov_ts + cov_ts.T) + 1e-10 * np.eye(3)
+    std_ts = np.sqrt(np.diag(cov_ts))
+    L_ts = np.linalg.cholesky(cov_ts)
+
+    n_gh_ts = 20
+    x_gh, w_gh = hermgauss(n_gh_ts)
+    z_1d = np.sqrt(2.0) * x_gh
+    w_1d = w_gh / np.sqrt(np.pi)
+    w_1d = w_1d / np.sum(w_1d)
+    g0, g1, g2 = np.meshgrid(z_1d, z_1d, z_1d, indexing="ij")
+    z_ts_grid = np.stack([g0.reshape(-1), g1.reshape(-1), g2.reshape(-1)], axis=-1)
+    th_ts = jnp.asarray(mu_ts[None, :] + z_ts_grid @ L_ts.T, dtype=jnp.float64)  # (8000, 3)
+    w0, w1, w2 = np.meshgrid(w_1d, w_1d, w_1d, indexing="ij")
+    wq_ts = (w0 * w1 * w2).reshape(-1)
+    wq_ts = wq_ts / np.sum(wq_ts)
+    wq_ts_j = jnp.asarray(wq_ts, dtype=jnp.float64)
+
+    C_curves_ts = np.asarray(vmap_curve(th_ts), dtype=np.float64)  # (8000, num_t)
+    C_curves_ts_j = jnp.asarray(C_curves_ts, dtype=jnp.float64)
+
+    @jax.jit
+    def find_quantiles_ts(q_levels_in: jnp.ndarray) -> jnp.ndarray:
+        def bisect_q(q_target):
+            lo = jnp.full((num_t,), -5.0, dtype=jnp.float64)
+            hi = jnp.full((num_t,), 35.0, dtype=jnp.float64)
+
+            def body(lh, _):
+                l_c, h_c = lh
+                mid = 0.5 * (l_c + h_c)
+                cdf_mid = jnp.sum(
+                    wq_ts_j[:, None]
+                    * jax.scipy.special.ndtr((mid[None, :] - C_curves_ts_j) / sigma_obs),
+                    axis=0,
+                )
+                go_right = cdf_mid < q_target
+                return (jnp.where(go_right, mid, l_c), jnp.where(go_right, h_c, mid)), None
+
+            (lo_f, hi_f), _ = jax.lax.scan(body, (lo, hi), None, length=45)
+            return 0.5 * (lo_f + hi_f)
+
+        return jax.vmap(bisect_q)(q_levels_in)
+
+    quants_ts = np.asarray(find_quantiles_ts(q_levels), dtype=np.float64)
+    struct_quants_ts = weighted_empirical_quantiles(C_curves_ts, wq_ts, [0.05, 0.50, 0.95])
+    mean_ts = np.asarray(wq_ts_j @ C_curves_ts_j, dtype=np.float64)
+    w_ts_A = float(1.0 - scipy_ndtr((math.log(1.8) - float(mu_ts[0])) / float(std_ts[0])))
+
+    # Evaluate empirical 90% coverage of Two-Stage Gaussian on the 120 clinical observations
+    from pro_efp.models import TheophModel
+
+    model_eval = TheophModel(ds, tier=tier_norm, mode="pointwise")
+    c_pred_ts_obs = np.asarray(jax.jit(jax.vmap(model_eval.predict_conc))(th_ts), dtype=np.float64)  # (8000, 120)
+    y_obs = np.asarray(ds["conc"], dtype=np.float64)
+    cdf_ts_obs = scipy_ndtr((y_obs[None, :] - c_pred_ts_obs) / sigma_obs)  # (8000, 120)
+    F_obs_ts = cdf_ts_obs.T @ wq_ts  # (120,)
+    cov_90_ts = float(np.mean((F_obs_ts >= 0.05) & (F_obs_ts <= 0.95)))
+
     return {
         "tier": tier_norm,
         "mode": ref["mode"],
         "ref_dose": float(ref_dose),
         "t_grid": t_grid,
+        "C_curves": C_curves,
         "mean_star": mean_star,
         "q05_star": quants_star[0],
         "q25_star": quants_star[1],
@@ -1920,6 +1986,19 @@ def compute_theoph_stage0_predictive_bands(
         "struct_q05_temp": struct_quants_temp[0],
         "struct_q50_temp": struct_quants_temp[1],
         "struct_q95_temp": struct_quants_temp[2],
+        "mean_ts": mean_ts,
+        "q05_ts": quants_ts[0],
+        "q25_ts": quants_ts[1],
+        "q50_ts": quants_ts[2],
+        "q75_ts": quants_ts[3],
+        "q95_ts": quants_ts[4],
+        "struct_q05_ts": struct_quants_ts[0],
+        "struct_q50_ts": struct_quants_ts[1],
+        "struct_q95_ts": struct_quants_ts[2],
+        "mu_ts": mu_ts,
+        "std_ts": std_ts,
+        "w_ts_A": w_ts_A,
+        "cov_90_ts": cov_90_ts,
     }
 
 

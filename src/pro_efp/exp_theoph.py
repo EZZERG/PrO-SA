@@ -40,7 +40,7 @@ SNAPSHOTS_DIR = ROOT_DIR / "snapshots"
 RESULTS_DIR = ROOT_DIR / "results"
 FIGURES_DIR = ROOT_DIR / "figures" / "theoph"
 
-THEOPH_N_GRID = (2, 4, 8, 16, 32)
+THEOPH_N_GRID = (1, 2, 4, 8, 16, 32)
 THEOPH_METHODS = (
     "EFP",
     "EFP-MEADS",
@@ -284,29 +284,6 @@ def run_theoph_cell(
 ) -> List[Dict[str, Any]]:
     """Run one Theophylline experiment cell across `run_seeds` and evaluate at `checkpoints` (§5–6)."""
     model, ds, ref, pre = make_theoph_model_and_ref(tier=tier, mode=mode)
-    # For Tier 2 ODE or large N with MEADS ensemble (128 chains), chunk seeds if needed to keep memory & compile fast
-    if model.tier == "mm_ode" and len(run_seeds) > 5 and method in ("EFP-MEADS", "2026-HMC-MEADS"):
-        rows_all: List[Dict[str, Any]] = []
-        chunk_s = 5
-        for i in range(0, len(run_seeds), chunk_s):
-            sub_rows = run_theoph_cell(
-                tier=tier,
-                method=method,
-                N=N,
-                mode=mode,
-                variant=variant,
-                run_seeds=run_seeds[i : i + chunk_s],
-                T=T,
-                checkpoints=checkpoints,
-                gain_a=gain_a,
-                gain_b=gain_b,
-                ula_h=ula_h,
-                p_J=p_J,
-                save_snapshots=save_snapshots,
-            )
-            rows_all.extend(sub_rows)
-        rows_all.sort(key=lambda r: (r["checkpoint"], r["seed"]))
-        return rows_all
 
     tier_id = 0 if model.tier == "bateman" else 1
     mode_id = 0 if model.mode == "pointwise" else 1
@@ -546,14 +523,16 @@ def run_theoph_cell(
                     SNAPSHOTS_DIR
                     / f"{target_label}_{model.mode}_{method}_{variant}_N{N}_t{ckpt}.npz"
                 )
-                np.savez_compressed(
-                    snap_path,
+                snap_kwargs = dict(
                     run_seeds=np.asarray(run_seeds, dtype=np.int64),
                     log_z=log_z_ckpt,
                     z=np.exp(log_z_ckpt),
                     cloud_thinned=pooled_eval,
                     theta_bank=th_hist[:, idx, :, :],
                 )
+                if ckpt == 20000 and T >= 20000:
+                    snap_kwargs["tail_1000xN"] = th_hist[:, 10000:20000:10, :, :]
+                np.savez_compressed(snap_path, **snap_kwargs)
             t0_eval = time.perf_counter()
             valid_mask = [
                 not (bool(failed_arr[s]) and first_fail_arr[s] <= ckpt) for s in range(S_seeds)
@@ -684,6 +663,12 @@ def run_theoph_stage0_precheck(
             struct_width_temp_peak = float(
                 np.mean(bands["struct_q95_temp"][peak_mask] - bands["struct_q05_temp"][peak_mask])
             )
+            width_ts_peak = float(
+                np.mean(bands["q95_ts"][peak_mask] - bands["q05_ts"][peak_mask])
+            )
+            struct_width_ts_peak = float(
+                np.mean(bands["struct_q95_ts"][peak_mask] - bands["struct_q05_ts"][peak_mask])
+            )
 
             # Check fraction of rescaled subject observations in t in [1, 4] hr covered by 5%-95% band
             subj_t = ds["subject_time"]      # (12, 10)
@@ -730,16 +715,20 @@ def run_theoph_stage0_precheck(
                 "lam_rho_star": float(ref["lam_rho_star"]),
                 "w_star_A": float(ref["w_star_A"]),
                 "w_temp_A": float(ref["w_temp_A"]),
+                "w_ts_A": float(bands["w_ts_A"]),
                 "cov_90_star": float(ref["cov_90_star"]),
                 "cov_90_temp": float(ref["cov_90_temp"]),
+                "cov_90_ts": float(bands["cov_90_ts"]),
                 "cov_rescaled_all_star": cov_rescaled_all_star,
                 "cov_rescaled_all_temp": cov_rescaled_all_temp,
                 "cov_rescaled_peak_star": cov_rescaled_peak_star,
                 "cov_rescaled_peak_temp": cov_rescaled_peak_temp,
                 "pred_90_width_peak_1_4h_star": width_star_peak,
                 "pred_90_width_peak_1_4h_temp": width_temp_peak,
+                "pred_90_width_peak_1_4h_ts": width_ts_peak,
                 "struct_90_width_peak_1_4h_star": struct_width_star_peak,
                 "struct_90_width_peak_1_4h_temp": struct_width_temp_peak,
+                "struct_90_width_peak_1_4h_ts": struct_width_ts_peak,
                 "struct_interval_t0_star": [
                     float(bands["struct_q05_star"][idx_t0]),
                     float(bands["struct_q95_star"][idx_t0]),
@@ -754,21 +743,22 @@ def run_theoph_stage0_precheck(
                 ],
             }
 
-    # Plot Stage 0 Diagnostic Figure (3x3:
+    # Plot Stage 0 Diagnostic Figure (4x3:
     # Row 0 = PrO Q* 5-95% predictive & structural intervals in dedicated subfigures;
     # Row 1 = N=1 Tempered Bayes 5-95% predictive & structural intervals in dedicated subfigures;
-    # Row 2 = 1D Posterior Marginals of log(k_a), log(k_e), log(V))
+    # Row 2 = Two-Stage Gaussian (12 NLS fits) 5-95% predictive & structural intervals in dedicated subfigures;
+    # Row 3 = 1D Posterior Marginals of log(k_a), log(k_e), log(V))
     plt.rcParams.update(
         {
             "font.size": 10,
             "axes.titlesize": 10.5,
             "axes.labelsize": 9.5,
-            "legend.fontsize": 7.8,
+            "legend.fontsize": 7.4,
             "figure.dpi": 150,
         }
     )
-    fig = plt.figure(figsize=(16.5, 12.8))
-    gs = fig.add_gridspec(3, 3, hspace=0.36, wspace=0.28)
+    fig = plt.figure(figsize=(16.5, 16.5))
+    gs = fig.add_gridspec(4, 3, hspace=0.36, wspace=0.28)
 
     raw_t_all = ds["raw_time_all"]      # (12, 11)
     raw_y_all = ds["raw_conc_all"]      # (12, 11)
@@ -822,7 +812,7 @@ def run_theoph_stage0_precheck(
         ax_star.set_xlabel("Time since oral administration $t$ (hours)")
         ax_star.set_ylabel("Serum concentration $y$ (mg/L)")
         ax_star.set_title(f"PrO $Q^*$: {col_label}")
-        ax_star.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
+        ax_star.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
         ax_star.grid(True, ls=":", alpha=0.4)
 
         # Row 1: N=1 Tempered Bayes in its own subfigure
@@ -862,14 +852,57 @@ def run_theoph_stage0_precheck(
         ax_temp.set_xlabel("Time since oral administration $t$ (hours)")
         ax_temp.set_ylabel("Serum concentration $y$ (mg/L)")
         ax_temp.set_title(f"$N=1$ Tempered Bayes: {col_label}")
-        ax_temp.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
+        ax_temp.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
         ax_temp.grid(True, ls=":", alpha=0.4)
 
-    # Row 2: 1D Posterior marginals for theta_1 = log(k_a), theta_2 = log(k_e), theta_3 = log(V)
+        # Row 2: Two-Stage Gaussian (fitted to 12 subject NLS estimates) in its own subfigure
+        ax_ts = fig.add_subplot(gs[2, c_idx])
+        for s_i in range(12):
+            lbl = "Observed subjects (rescaled to $\\bar{D}$)" if s_i == 0 else None
+            ax_ts.plot(
+                raw_t_all[s_i],
+                raw_y_rescaled[s_i],
+                color="0.45",
+                lw=0.9,
+                alpha=0.55,
+                marker="o",
+                ms=2.6,
+                label=lbl,
+            )
+        ax_ts.fill_between(
+            tg,
+            b["q05_ts"],
+            b["q95_ts"],
+            color="#9467bd",
+            alpha=0.22,
+            label=f"Two-Stage Gaussian 5–95% pred. (cov90={float(b['cov_90_ts']):.2f})",
+        )
+        ax_ts.fill_between(
+            tg,
+            b["struct_q05_ts"],
+            b["struct_q95_ts"],
+            color="#9467bd",
+            alpha=0.42,
+            label="Two-Stage Gaussian 5–95% structural $C(t;\\theta)$",
+        )
+        ax_ts.plot(tg, b["q50_ts"], color="#9467bd", ls="-.", lw=2.0, label="Two-Stage Gaussian median")
+        ax_ts.axvspan(1.0, 4.0, color="gold", alpha=0.10, label="Peak window $[1, 4]$ hr")
+        ax_ts.set_xlim(-0.5, 25.0)
+        ax_ts.set_ylim(-0.5, 13.5)
+        ax_ts.set_xlabel("Time since oral administration $t$ (hours)")
+        ax_ts.set_ylabel("Serum concentration $y$ (mg/L)")
+        ax_ts.set_title(f"Two-Stage Gaussian: {col_label}")
+        ax_ts.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
+        ax_ts.grid(True, ls=":", alpha=0.4)
+
+    # Row 3: 1D Posterior marginals for theta_1 = log(k_a), theta_2 = log(k_e), theta_3 = log(V)
     ref_b = refs_by_key[("bateman", "pointwise")]
     ref_m = refs_by_key[("mm_ode", "pointwise")]
+    b_b = bands_by_key[("bateman", "pointwise")]
     nodes_1d = ref_b["nodes_1d"]
     nls_b = ds["theta_nls_bateman"]
+    mu_ts_b = b_b["mu_ts"]
+    std_ts_b = b_b["std_ts"]
 
     param_specs = [
         (0, "$\\theta_1 = \\log k_a$ ($\\mathrm{hr}^{-1}$)", "p_ka_star", "p_ka_temp", "Marginal of $\\theta_1 = \\log k_a$"),
@@ -877,9 +910,13 @@ def run_theoph_stage0_precheck(
         (2, "$\\theta_3 = \\log V$ ($\\mathrm{L/kg}$)", "p_V_star", "p_V_temp", "Marginal of $\\theta_3 = \\log V$"),
     ]
     for p_idx, xlabel, k_star, k_temp, p_title in param_specs:
-        ax = fig.add_subplot(gs[2, p_idx])
+        ax = fig.add_subplot(gs[3, p_idx])
         x_nodes = nodes_1d[p_idx]
         dx = float(x_nodes[1] - x_nodes[0])
+        x_fine = np.linspace(float(x_nodes[0]), float(x_nodes[-1]), 300)
+        ts_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * float(std_ts_b[p_idx]))) * np.exp(
+            -0.5 * ((x_fine - float(mu_ts_b[p_idx])) / float(std_ts_b[p_idx])) ** 2
+        )
         ax.plot(
             x_nodes,
             ref_b[k_star] / dx,
@@ -898,6 +935,14 @@ def run_theoph_stage0_precheck(
             marker="s",
             ms=2.8,
             label="PrO $Q^*$ (`mm_ode`)",
+        )
+        ax.plot(
+            x_fine,
+            ts_pdf,
+            color="#9467bd",
+            lw=1.8,
+            ls=":",
+            label="Two-Stage Gaussian (`bateman`)",
         )
         ax.plot(
             x_nodes,

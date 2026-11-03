@@ -584,6 +584,11 @@ class TheophModel:
         self._h01 = jnp.asarray(-2.0 * u3_np + 3.0 * u2_np, dtype=jnp.float64)
         self._h11 = jnp.asarray((u3_np - u2_np) * self.dt_rk4, dtype=jnp.float64)
         self._rk4_steps = jnp.arange(self.k_rk4, dtype=jnp.float64)
+        steps_np = np.arange(self.k_rk4, dtype=np.float64) * self.dt_rk4
+        t_stages_np = np.stack(
+            [steps_np, steps_np + 0.5 * self.dt_rk4, steps_np + self.dt_rk4], axis=-1
+        )  # (50, 3)
+        self._rk4_t_stages = jnp.asarray(t_stages_np, dtype=jnp.float64)
         self._eye3 = jnp.eye(3, dtype=jnp.float64)
 
         # Defensive independence proposal g(theta) (§5.1)
@@ -681,23 +686,23 @@ class TheophModel:
         gamma = self.gamma_mm
         doses = self.subject_dose  # (12,)
         inflow_scale = (doses * ka) / V  # (12,)
+        exp_stages = jnp.exp(-ka * self._rk4_t_stages)  # (50, 3)
 
-        def rhs(t_val: jnp.ndarray, c_val: jnp.ndarray) -> jnp.ndarray:
+        def rhs_from_exp(e_val: jnp.ndarray, c_val: jnp.ndarray) -> jnp.ndarray:
             c_pos = jnp.maximum(c_val, 0.0)
-            return inflow_scale * jnp.exp(-ka * t_val) - (ke * c_pos) / (1.0 + gamma * c_pos)
+            return inflow_scale * e_val - (ke * c_pos) / (1.0 + gamma * c_pos)
 
-        def rk4_step(c_curr: jnp.ndarray, k_step: jnp.ndarray):
-            t_k = k_step * dt
-            k1 = rhs(t_k, c_curr)
-            k2 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k1)
-            k3 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k2)
-            k4 = rhs(t_k + dt, c_curr + dt * k3)
+        def rk4_step(c_curr: jnp.ndarray, e_k: jnp.ndarray):
+            k1 = rhs_from_exp(e_k[0], c_curr)
+            k2 = rhs_from_exp(e_k[1], c_curr + 0.5 * dt * k1)
+            k3 = rhs_from_exp(e_k[1], c_curr + 0.5 * dt * k2)
+            k4 = rhs_from_exp(e_k[2], c_curr + dt * k3)
             c_next = c_curr + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
             return c_next, (c_curr, k1)
 
         c0 = jnp.zeros((self.S,), dtype=jnp.float64)
-        c_final, (c_hist, d_hist) = jax.lax.scan(rk4_step, c0, self._rk4_steps)
-        d_final = rhs(jnp.float64(self.t_max), c_final)
+        c_final, (c_hist, d_hist) = jax.lax.scan(rk4_step, c0, exp_stages)
+        d_final = rhs_from_exp(exp_stages[-1, 2], c_final)
         c_grid = jnp.concatenate([c_hist, c_final[None, :]], axis=0)  # (K+1, 12)
         d_grid = jnp.concatenate([d_hist, d_final[None, :]], axis=0)  # (K+1, 12)
 
@@ -726,15 +731,17 @@ class TheophModel:
         gamma = self.gamma_mm
         doses = self.subject_dose  # (12,)
         inflow_scale = (doses * ka) / V  # (12,)
+        exp_stages = jnp.exp(-ka * self._rk4_t_stages)  # (50, 3)
+        one_minus_kat_stages = 1.0 - ka * self._rk4_t_stages  # (50, 3)
 
-        def rhs_with_sens(t_val: jnp.ndarray, y_val: jnp.ndarray) -> jnp.ndarray:
+        def rhs_with_sens(e_val: jnp.ndarray, om_kat: jnp.ndarray, y_val: jnp.ndarray) -> jnp.ndarray:
             # y_val: (12, 4) where col 0 is c and cols 1..3 are dc/dtheta_1..3
             c = y_val[:, 0]
             j1 = y_val[:, 1]
             j2 = y_val[:, 2]
             j3 = y_val[:, 3]
 
-            inflow = inflow_scale * jnp.exp(-ka * t_val)  # (12,)
+            inflow = inflow_scale * e_val  # (12,)
             pos_mask = c > 0.0
             c_pos = jnp.where(pos_mask, c, 0.0)
             inv_denom = 1.0 / (1.0 + gamma * c_pos)
@@ -743,23 +750,25 @@ class TheophModel:
             fc = inflow - elim
             df_dc = jnp.where(pos_mask, -ke * (inv_denom * inv_denom), 0.0)
 
-            fj1 = (1.0 - ka * t_val) * inflow + df_dc * j1
+            fj1 = om_kat * inflow + df_dc * j1
             fj2 = -elim + df_dc * j2
             fj3 = -inflow + df_dc * j3
             return jnp.stack([fc, fj1, fj2, fj3], axis=-1)
 
-        def rk4_step(y_curr: jnp.ndarray, k_step: jnp.ndarray):
-            t_k = k_step * dt
-            k1 = rhs_with_sens(t_k, y_curr)
-            k2 = rhs_with_sens(t_k + 0.5 * dt, y_curr + 0.5 * dt * k1)
-            k3 = rhs_with_sens(t_k + 0.5 * dt, y_curr + 0.5 * dt * k2)
-            k4 = rhs_with_sens(t_k + dt, y_curr + dt * k3)
+        def rk4_step(y_curr: jnp.ndarray, stage_inputs):
+            e_k, om_k = stage_inputs
+            k1 = rhs_with_sens(e_k[0], om_k[0], y_curr)
+            k2 = rhs_with_sens(e_k[1], om_k[1], y_curr + 0.5 * dt * k1)
+            k3 = rhs_with_sens(e_k[1], om_k[1], y_curr + 0.5 * dt * k2)
+            k4 = rhs_with_sens(e_k[2], om_k[2], y_curr + dt * k3)
             y_next = y_curr + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
             return y_next, (y_curr, k1)
 
         y0 = jnp.zeros((self.S, 4), dtype=jnp.float64)
-        y_final, (y_hist, d_hist) = jax.lax.scan(rk4_step, y0, self._rk4_steps)
-        d_final = rhs_with_sens(jnp.float64(self.t_max), y_final)
+        y_final, (y_hist, d_hist) = jax.lax.scan(
+            rk4_step, y0, (exp_stages, one_minus_kat_stages)
+        )
+        d_final = rhs_with_sens(exp_stages[-1, 2], one_minus_kat_stages[-1, 2], y_final)
         y_grid = jnp.concatenate([y_hist, y_final[None, :, :]], axis=0)  # (K+1, 12, 4)
         d_grid = jnp.concatenate([d_hist, d_final[None, :, :]], axis=0)  # (K+1, 12, 4)
 

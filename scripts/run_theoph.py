@@ -410,12 +410,13 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
     # -----------------------------------------------------------------------
     # Figure 3 (`fig_theoph_by_N_bateman.{pdf,png}`, `fig_theoph_by_N_mm_ode.{pdf,png}`,
     # and `fig_theoph_by_N.{pdf,png}`):
-    # 5x6 grid per tier (5 rows for N in {2, 4, 8, 16, 32} x 6 columns for the 6 methods)
+    # 6x6 grid per tier (6 rows for N in {1, 2, 4, 8, 16, 32} x 6 columns for the 6 methods)
     # Every (N, method) trajectory + confidence interval is in its own dedicated subfigure!
     # -----------------------------------------------------------------------
+    n_rows_grid = len(THEOPH_N_GRID)
     for tier, tier_short in [("bateman", "Tier 1 (Bateman)"), ("mm_ode", "Tier 2 (MM-ODE)")]:
-        fig_n = plt.figure(figsize=(19.5, 14.2))
-        gs_n = fig_n.add_gridspec(5, 6, hspace=0.42, wspace=0.25)
+        fig_n = plt.figure(figsize=(19.5, 2.85 * n_rows_grid))
+        gs_n = fig_n.add_gridspec(n_rows_grid, 6, hspace=0.42, wspace=0.25)
         sub_tier = df_m[df_m["tier"] == tier]
 
         for r_i, N in enumerate(THEOPH_N_GRID):
@@ -461,7 +462,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                 )
                 ax.get_xaxis().set_minor_formatter(matplotlib.ticker.NullFormatter())
                 ax.set_title(f"{method} ($N={N}$)")
-                if r_i == 4:
+                if r_i == n_rows_grid - 1:
                     ax.set_xlabel("Outer iterations $t$")
                 if c_i == 0:
                     ax.set_ylabel(f"$N = {N}$\n$V(z_t) = D_L(z_t, z^*)$")
@@ -470,9 +471,9 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                     ax.legend(loc="upper right", fontsize=6.8, framealpha=0.9)
 
         fig_n.suptitle(
-            f"{tier_short}: Dual Lyapunov Objective $V(z_t)$ Across Particle Bank Sizes $N \\in \\{{2,4,8,16,32\\}}$ (Median & 25–75% IQR Across 10 Seeds)",
+            f"{tier_short}: Dual Lyapunov Objective $V(z_t)$ Across Particle Bank Sizes $N \\in \\{{1,2,4,8,16,32\\}}$ (Median & 25–75% IQR Across 10 Seeds)",
             fontsize=12.0,
-            y=0.935,
+            y=0.925,
         )
         fig_n.savefig(FIGURES_DIR / f"fig_theoph_by_N_{tier}.pdf", bbox_inches="tight")
         fig_n.savefig(FIGURES_DIR / f"fig_theoph_by_N_{tier}.png", bbox_inches="tight")
@@ -491,7 +492,7 @@ def write_theoph_summary(
     lines = [
         "# Population Pharmacokinetic Inference (`Theoph`) — Experimental Summary (`mean ± sd` across 10 seeds)\n",
         "## 1. Stage 0 Pre-Check & 3D Gauss–Hermite Quadrature Reference ($M_{\\mathrm{quad}} = 40^3 = 64,000$)\n",
-        "| Tier | Mode | $d$ | $\\lambda$ | $\\|z^* - \\mu(z^*)\\|_\\infty / \\|z^*\\|_\\infty$ | $J(Q^*)$ | $\\mathrm{KL}(Q^* \\parallel \\Pi)$ | $\\lambda \\rho^*$ | $w^*(A)$ ($Q^*$) | $w_{\\mathrm{temp}}(A)$ ($N=1$) | `cov_90` ($Q^*$) | `cov_90` ($N=1$ Tempered) | Peak $[1,4]\\text{ hr}$ Structural 90% Width ($Q^*$ vs $N=1$) |",
+        "| Tier | Mode | $d$ | $\\lambda$ | $\\|z^* - \\mu(z^*)\\|_\\infty / \\|z^*\\|_\\infty$ | $J(Q^*)$ | $\\mathrm{KL}(Q^* \\parallel \\Pi)$ | $\\lambda \\rho^*$ | $w^*(A)$ ($Q^*$) | $w_{\\mathrm{temp}}(A)$ ($N=1$) | $w_{\\mathrm{TS}}(A)$ (Two-Stage) | Peak $[1,4]\\text{ hr}$ Structural 90% Width ($Q^*$ / Two-Stage / $N=1$) | `cov_90` ($Q^*$ / Two-Stage / $N=1$) |",
         "|---|---|---:|---:|---|---|---|---|---|---|---|---|---|",
     ]
     for k in ("bateman_pointwise", "mm_ode_pointwise", "bateman_windowed", "mm_ode_windowed"):
@@ -499,8 +500,9 @@ def write_theoph_summary(
         lines.append(
             f"| `{v['tier']}` | `{v['mode']}` | {v['d']} | `{v['lam']:.4f}` | `{v['rel_residual']:.2e}` | "
             f"`{v['J_star']:.4f}` | `{v['kl_star_pi']:.4f}` | `{v['lam_rho_star']:.4f}` | "
-            f"`{v['w_star_A']:.4f}` | `{v['w_temp_A']:.4f}` | **`{v['cov_90_star']:.4f}`** | "
-            f"`{v['cov_90_temp']:.4f}` | `{v['struct_90_width_peak_1_4h_star']:.2f}` vs `{v['struct_90_width_peak_1_4h_temp']:.2f}` mg/L |"
+            f"`{v['w_star_A']:.4f}` | `{v['w_temp_A']:.4f}` | `{v.get('w_ts_A', float('nan')):.4f}` | "
+            f"`{v['struct_90_width_peak_1_4h_star']:.2f}` / `{v.get('struct_90_width_peak_1_4h_ts', float('nan')):.2f}` / `{v['struct_90_width_peak_1_4h_temp']:.2f}` mg/L | "
+            f"**`{v['cov_90_star']:.4f}`** / `{v.get('cov_90_ts', float('nan')):.4f}` / `{v['cov_90_temp']:.4f}` |"
         )
 
     for sec_idx, (tier, tier_title) in enumerate([
@@ -508,6 +510,9 @@ def write_theoph_summary(
         ("mm_ode", "Tier 2: Nonlinear Michaelis–Menten RK4 ODE Model (`theoph_mm_ode`, Mode A $d=120$)"),
     ], start=2):
         lines.append(f"\n## {sec_idx}. {tier_title} — Final Checkpoint ($T = 20,000$, `mean ± sd` across 10 seeds)\n")
+        lines.append(
+            "> **Note on Metric Evaluation:** For **EFP** rows (`EFP`, `EFP-MEADS`, `EFP-local`, `EFP-ULA`), primal metrics ($W_1$, `subpop_wt_err`, `cov_90`, $\\mathcal{S}$) are evaluated on the dual tilt $Q_{z_t}$ via $40^3$ Gauss–Hermite quadrature, because $z_t$ is the algorithm's output; the $N$-particle bank is an auxiliary Monte Carlo device of fixed size $N$. For **cloud** rows (`WGF`, `2026-HMC-MEADS`), primal metrics are evaluated on the empirical pooled trajectory over the second half of the run (the algorithm's output), and dual metrics ($V$, $\\overline{\\mathcal{G}}$) are evaluated at the ergodic moment average $\\hat{z}_T$; $\\mathcal{S}(z_T)$ is omitted (`—`) for cloud rows since they do not maintain a dual tilt.\n"
+        )
         lines.append(
             "| $N$ | Method | Fails | $V(z_T)$ | $\\overline{\\mathcal{G}}(z_T)$ | $\\mathcal{S}(z_T)$ | $W_1(\\theta_1)$ ($k_a$) | $W_1(\\theta_2)$ ($k_e$) | $W_1(\\theta_3)$ ($V$) | `subpop_wt_err` | `cov_90` | `evals_per_iter_part` | `wall_clock_s` (s) |"
         )
@@ -521,12 +526,14 @@ def write_theoph_summary(
                     continue
                 n_fail = int(sub["failed"].sum())
                 ok = sub[~sub["failed"]]
+                is_cloud = method in ("WGF", "2026-HMC-MEADS")
                 if not ok.empty:
+                    s_cell = "—" if is_cloud else f"`{ok['S'].mean():.3e} ± {ok['S'].std(ddof=1):.2e}`"
                     lines.append(
                         f"| {N} | `{method}` | {n_fail}/10 | "
                         f"`{ok['V'].mean():.3e} ± {ok['V'].std(ddof=1):.2e}` | "
                         f"`{ok['G_bar'].mean():.3e} ± {ok['G_bar'].std(ddof=1):.2e}` | "
-                        f"`{ok['S'].mean():.3e} ± {ok['S'].std(ddof=1):.2e}` | "
+                        f"{s_cell} | "
                         f"`{ok['W1_ka'].mean():.4f} ± {ok['W1_ka'].std(ddof=1):.4f}` | "
                         f"`{ok['W1_ke'].mean():.4f} ± {ok['W1_ke'].std(ddof=1):.4f}` | "
                         f"`{ok['W1_V'].mean():.4f} ± {ok['W1_V'].std(ddof=1):.4f}` | "
