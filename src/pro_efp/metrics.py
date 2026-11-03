@@ -1142,4 +1142,222 @@ def exp3_evaluate_cloud_metrics_batched(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Theophylline PK: Batched 3D Gauss-Hermite Quadrature & Cloud Metrics (§6)
+# ---------------------------------------------------------------------------
+
+def theoph_evaluate_tilt_metrics_batched(
+    log_z_batch: np.ndarray,
+    ref: Dict[str, Any],
+    pre: Dict[str, Any],
+) -> list[Dict[str, float]]:
+    """Batch-evaluate exact 3D Gauss-Hermite quadrature metrics for a batch of Theophylline tilts Q_z
+    (theophylline_pk_and_ode_experiment_specification.md §3.3, §6).
+
+    log_z_batch: shape (B, d) where B is number of (seed, checkpoint) tilts.
+    Returns list of B metric dicts with V, G_bar, S, W1_ka, W1_ke, W1_V, subpop_wt_err, cov_90, etc.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy.stats import wasserstein_distance
+
+    B, d_feat = log_z_batch.shape
+    lam = float(ref["lam"])
+    n_gh = int(ref["n_gh"])
+    nodes_1d = ref["nodes_1d"]  # (3, n_gh)
+    p_ka_star = ref["p_ka_star"]
+    p_ke_star = ref["p_ke_star"]
+    p_V_star = ref["p_V_star"]
+    log_z_star = ref["log_z_star"]
+    w_star_A = float(ref["w_star_A"])
+    J_star = float(ref["J_star"])
+    log_q_star = ref["log_q_star"]
+
+    log_Phi_g = jnp.asarray(pre["log_Phi"], dtype=jnp.float64)     # (64000, d)
+    log_w_g = jnp.asarray(pre["log_w"], dtype=jnp.float64)         # (64000,)
+    in_A_g = jnp.asarray(pre["in_A_mask"])                         # (64000,)
+    Psi_g = jnp.asarray(pre["Psi_grid"], dtype=jnp.float64)        # (64000, 120)
+    log_q_star_g = jnp.asarray(log_q_star, dtype=jnp.float64)      # (64000,)
+    wq_star_g = jnp.exp(log_w_g + log_q_star_g)                    # (64000,)
+
+    @jax.jit
+    def _eval_one_tilt(lz):
+        ratios = jnp.exp(log_Phi_g - lz[None, :])
+        ell = (lam / float(d_feat)) * jnp.sum(ratios, axis=1)
+        A_eta = jax.nn.logsumexp(log_w_g + ell)
+        log_q = ell - A_eta
+        log_wq = log_w_g + log_q
+        wq = jnp.exp(log_wq)
+        log_mu = jax.nn.logsumexp(log_wq[:, None] + log_Phi_g, axis=0)
+        tilt_mass_A = jnp.sum(jnp.where(in_A_g, wq, 0.0))
+        kl_fwd = jnp.sum(wq * (log_q - log_q_star_g))
+        kl_rev = jnp.sum(wq_star_g * (log_q_star_g - log_q))
+        F_obs = Psi_g.T @ wq  # (120,)
+        cov_90 = jnp.mean((F_obs >= 0.05) & (F_obs <= 0.95))
+        wq_3d = wq.reshape(n_gh, n_gh, n_gh)
+        p_ka = jnp.sum(wq_3d, axis=(1, 2))
+        p_ke = jnp.sum(wq_3d, axis=(0, 2))
+        p_V = jnp.sum(wq_3d, axis=(0, 1))
+        return A_eta, log_mu, tilt_mass_A, kl_fwd, kl_rev, cov_90, p_ka, p_ke, p_V
+
+    batch_fn = jax.jit(jax.vmap(_eval_one_tilt))
+    A_list, lmu_list, tmA_list, klf_list, klr_list, cov_list = [], [], [], [], [], []
+    pka_list, pke_list, pV_list = [], [], []
+    chunk_b = 25
+    for start in range(0, B, chunk_b):
+        end = min(start + chunk_b, B)
+        lz_c = jnp.asarray(log_z_batch[start:end], dtype=jnp.float64)
+        A_c, lmu_c, tmA_c, klf_c, klr_c, cov_c, pka_c, pke_c, pV_c = batch_fn(lz_c)
+        A_list.append(np.asarray(A_c))
+        lmu_list.append(np.asarray(lmu_c))
+        tmA_list.append(np.asarray(tmA_c))
+        klf_list.append(np.asarray(klf_c))
+        klr_list.append(np.asarray(klr_c))
+        cov_list.append(np.asarray(cov_c))
+        pka_list.append(np.asarray(pka_c))
+        pke_list.append(np.asarray(pke_c))
+        pV_list.append(np.asarray(pV_c))
+
+    A_all = np.concatenate(A_list, axis=0)
+    lmu_all = np.concatenate(lmu_list, axis=0)
+    tmA_all = np.concatenate(tmA_list, axis=0)
+    klf_all = np.concatenate(klf_list, axis=0)
+    klr_all = np.concatenate(klr_list, axis=0)
+    cov_all = np.concatenate(cov_list, axis=0)
+    pka_all = np.concatenate(pka_list, axis=0)
+    pke_all = np.concatenate(pke_list, axis=0)
+    pV_all = np.concatenate(pV_list, axis=0)
+
+    results = []
+    for b_i in range(B):
+        lz = log_z_batch[b_i]
+        V_b = bregman_div_from_log_np(lz, log_z_star)
+        lmu = lmu_all[b_i]
+        mu = np.exp(lmu)
+        eta_z = (lam / float(d_feat)) * np.exp(-lz)
+        kl_z_pi = float(np.dot(eta_z, mu) - A_all[b_i])
+        L_mu_z = float(-np.mean(lmu))
+        J_z = float(lam * L_mu_z + kl_z_pi)
+        J_gap = max(0.0, float(J_z - J_star))
+        kl_fwd = max(0.0, float(klf_all[b_i]))
+        kl_rev = max(0.0, float(klr_all[b_i]))
+        S_val = max(kl_fwd, kl_rev, J_gap)
+        G_bar = bregman_div_from_log_np(lmu, lz)
+        G_val = float(lam * G_bar)
+
+        tmA = float(tmA_all[b_i])
+        subpop_err = abs(tmA - w_star_A)
+        cov_90 = float(cov_all[b_i])
+
+        w1_ka = float(wasserstein_distance(nodes_1d[0], nodes_1d[0], pka_all[b_i], p_ka_star))
+        w1_ke = float(wasserstein_distance(nodes_1d[1], nodes_1d[1], pke_all[b_i], p_ke_star))
+        w1_V = float(wasserstein_distance(nodes_1d[2], nodes_1d[2], pV_all[b_i], p_V_star))
+
+        results.append(
+            {
+                "V": V_b,
+                "G_bar": G_bar,
+                "G": G_val,
+                "S": S_val,
+                "kl_fwd": kl_fwd,
+                "kl_rev": kl_rev,
+                "J_gap": J_gap,
+                "W1_ka": w1_ka,
+                "W1_ke": w1_ke,
+                "W1_V": w1_V,
+                "subpop_wt_err": subpop_err,
+                "tilt_mass_A": tmA,
+                "cov_90": cov_90,
+            }
+        )
+    return results
+
+
+def theoph_evaluate_cloud_metrics_batched(
+    clouds: np.ndarray,
+    log_z_clouds: np.ndarray,
+    ref: Dict[str, Any],
+    pre: Dict[str, Any],
+    model: Any,
+) -> list[Dict[str, float]]:
+    """Batch-evaluate Theophylline cloud metrics across seeds for WGF and 2026-HMC-MEADS (§6).
+    Evaluates V, G_bar, S at exported coordinate log_z_clouds on the 3D quadrature grid,
+    and evaluates W1_ka, W1_ke, W1_V, subpop_wt_err, and cov_90 on the empirical particle cloud.
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy.stats import wasserstein_distance
+
+    pts = np.asarray(clouds, dtype=np.float64)
+    S_seeds, M, _ = pts.shape
+    nodes_1d = ref["nodes_1d"]
+    p_ka_star = ref["p_ka_star"]
+    p_ke_star = ref["p_ke_star"]
+    p_V_star = ref["p_V_star"]
+    w_star_A = float(ref["w_star_A"])
+    thresh_A = math.log(1.8)
+
+    # Coordinate metrics V, G_bar, S at log_z_clouds on the quadrature grid
+    coord_metrics = theoph_evaluate_tilt_metrics_batched(log_z_clouds, ref, pre)
+
+    # Empirical 90% posterior predictive coverage on the n = 120 observations for each seed's cloud
+    y_obs = jnp.asarray(model.y, dtype=jnp.float64)
+    sigma_obs = float(model.sigma_obs)
+
+    @jax.jit
+    def _chunk_psi_sum(th_c):
+        # th_c: (C_m, 3) -> c_pred: (C_m, 120)
+        c_pred = jax.vmap(model.predict_conc)(th_c)
+        return jnp.sum(jax.scipy.special.ndtr((y_obs[None, :] - c_pred) / sigma_obs), axis=0)
+
+    # To keep ODE evaluation fast on large pooled clouds, thin cloud to at most 2048 points for cov_90
+    max_cov_pts = 2048
+    if M > max_cov_pts:
+        thin_idx = np.linspace(0, M - 1, max_cov_pts, dtype=np.int64)
+        pts_cov = pts[:, thin_idx, :]
+    else:
+        pts_cov = pts
+    M_cov = pts_cov.shape[1]
+
+    cov_90_list = []
+    chunk_m = 512
+    for s in range(S_seeds):
+        psi_sum = np.zeros(model.n_obs, dtype=np.float64)
+        for start in range(0, M_cov, chunk_m):
+            end = min(start + chunk_m, M_cov)
+            th_c = jnp.asarray(pts_cov[s, start:end, :], dtype=jnp.float64)
+            psi_sum += np.asarray(_chunk_psi_sum(th_c), dtype=np.float64)
+        F_obs = psi_sum / float(M_cov)
+        cov_90_list.append(float(np.mean((F_obs >= 0.05) & (F_obs <= 0.95))))
+
+    results = []
+    for s in range(S_seeds):
+        cm = coord_metrics[s]
+        th_s = pts[s]  # (M, 3)
+        w_hat_A = float(np.mean(th_s[:, 0] > thresh_A))
+        subpop_err = abs(w_hat_A - w_star_A)
+        w1_ka = float(wasserstein_distance(th_s[:, 0], nodes_1d[0], None, p_ka_star))
+        w1_ke = float(wasserstein_distance(th_s[:, 1], nodes_1d[1], None, p_ke_star))
+        w1_V = float(wasserstein_distance(th_s[:, 2], nodes_1d[2], None, p_V_star))
+        results.append(
+            {
+                "V": cm["V"],
+                "G_bar": cm["G_bar"],
+                "G": cm["G"],
+                "S": cm["S"],
+                "kl_fwd": cm["kl_fwd"],
+                "kl_rev": cm["kl_rev"],
+                "J_gap": cm["J_gap"],
+                "W1_ka": w1_ka,
+                "W1_ke": w1_ke,
+                "W1_V": w1_V,
+                "subpop_wt_err": subpop_err,
+                "tilt_mass_A": cm["tilt_mass_A"],
+                "bank_frac_A": w_hat_A,
+                "cov_90": cov_90_list[s],
+            }
+        )
+    return results
+
+
 

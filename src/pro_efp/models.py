@@ -491,3 +491,350 @@ class LearnableVarianceModel:
     def in_mode_A(self, theta: jnp.ndarray) -> jnp.ndarray:
         """Needle mode region in Exp. 3: nu > 0 (around +1 cluster)."""
         return theta[..., 0] > 0.0
+
+
+# ---------------------------------------------------------------------------
+# Theophylline Population Pharmacokinetics Models (Tier 1 Bateman & Tier 2 MM-ODE)
+# ---------------------------------------------------------------------------
+
+class TheophModel:
+    """Two-Tier Theophylline PK model (theophylline_pk_and_ode_experiment_specification.md §3):
+      - Tier 1 ('bateman'): Analytical 1-compartment Bateman solution with smooth limit at ka ~ ke.
+      - Tier 2 ('mm_ode'): Nonlinear Michaelis-Menten saturable-elimination ODE integrated via
+        50-step vectorized RK4 on [0, 25] hr across all 12 subjects with cubic-Hermite interpolation.
+      - Mode A ('pointwise', d = 120, lam = sqrt(120)): Pointwise post-dose observations.
+      - Mode B ('windowed', d = 36, lam = 6.0): Subject-phase geometric-mean window blocks.
+    Parameter vector theta = (theta_1, theta_2, theta_3) in R^3 where:
+      k_a = exp(theta_1), k_e = exp(theta_2), V = exp(theta_3).
+    """
+
+    def __init__(
+        self,
+        ds: dict,
+        tier: str = "bateman",
+        mode: str = "pointwise",
+        k_rk4: int = 50,
+        t_max: float = 25.0,
+    ):
+        tier_norm = tier.lower().replace("theoph_", "")
+        if tier_norm not in ("bateman", "mm_ode"):
+            raise ValueError(f"Unknown Theoph tier: {tier}")
+        mode_norm = mode.lower()
+        if mode_norm in ("a", "pointwise"):
+            mode_norm = "pointwise"
+        elif mode_norm in ("b", "windowed"):
+            mode_norm = "windowed"
+        else:
+            raise ValueError(f"Unknown Theoph mode: {mode}")
+
+        self.tier = tier_norm
+        self.mode = mode_norm
+        self.S = int(ds["S"])
+        self.M = int(ds["M"])
+        self.n_obs = int(ds["n"])
+        self.d = 3  # parameter dimension k = 3
+        self.n = self.n_obs if self.mode == "pointwise" else int(ds["d_windowed"])
+        self.lam = (
+            float(ds["lam_pointwise"])
+            if self.mode == "pointwise"
+            else float(ds["lam_windowed"])
+        )
+
+        self.sigma_obs = float(ds["sigma_obs"])
+        self.sigma_obs_sq = self.sigma_obs ** 2
+        self.gamma_mm = float(ds["gamma_mm"])
+        self.k_rk4 = int(k_rk4)
+        self.t_max = float(t_max)
+        self.dt_rk4 = self.t_max / float(self.k_rk4)
+
+        mu_0_np = np.asarray(ds["mu_0"], dtype=np.float64)
+        sigma_0_np = np.asarray(ds["sigma_0"], dtype=np.float64)
+        self.mu_0 = jnp.asarray(mu_0_np, dtype=jnp.float64)
+        self.sigma_0 = jnp.asarray(sigma_0_np, dtype=jnp.float64)
+        self.sigma_0_sq = self.sigma_0 ** 2
+
+        # Diagonal mass / preconditioner P = Sigma_0 (§3.1, §5.2)
+        self.P_diag = self.sigma_0_sq
+        self.P_sqrt = self.sigma_0
+        self.P_inv = 1.0 / self.sigma_0_sq
+        self.P_inv_sqrt = 1.0 / self.sigma_0
+
+        self._log_norm_prior = -0.5 * float(np.sum(np.log(2.0 * math.pi * (sigma_0_np ** 2))))
+        self._log_norm_phi = -0.5 * math.log(2.0 * math.pi * self.sigma_obs_sq)
+
+        # Data arrays
+        self.time = jnp.asarray(ds["time"], dtype=jnp.float64)            # (120,)
+        self.dose = jnp.asarray(ds["dose"], dtype=jnp.float64)            # (120,)
+        self.y = jnp.asarray(ds["conc"], dtype=jnp.float64)               # (120,)
+        self.subject_dose = jnp.asarray(ds["subject_dose"], dtype=jnp.float64)  # (12,)
+        self.subject_time = jnp.asarray(ds["subject_time"], dtype=jnp.float64)  # (12, 10)
+        self.subject_conc = jnp.asarray(ds["subject_conc"], dtype=jnp.float64)  # (12, 10)
+        self.block_weights = jnp.asarray(ds["block_weights"], dtype=jnp.float64)  # (36, 120)
+
+        # Precompute interpolation indices and weights on the uniform RK4 grid [0, t_max]
+        scaled_t = np.asarray(ds["subject_time"], dtype=np.float64) / self.dt_rk4
+        rk4_idx_np = np.clip(np.floor(scaled_t).astype(np.int64), 0, self.k_rk4 - 1)
+        u_np = scaled_t - rk4_idx_np.astype(np.float64)
+        u2_np = u_np * u_np
+        u3_np = u2_np * u_np
+        self._rk4_idx = jnp.asarray(rk4_idx_np, dtype=jnp.int64)                  # (12, 10)
+        self._rk4_s_idx = jnp.arange(self.S, dtype=jnp.int64)[:, None]            # (12, 1)
+        self._h00 = jnp.asarray(2.0 * u3_np - 3.0 * u2_np + 1.0, dtype=jnp.float64)
+        self._h10 = jnp.asarray((u3_np - 2.0 * u2_np + u_np) * self.dt_rk4, dtype=jnp.float64)
+        self._h01 = jnp.asarray(-2.0 * u3_np + 3.0 * u2_np, dtype=jnp.float64)
+        self._h11 = jnp.asarray((u3_np - u2_np) * self.dt_rk4, dtype=jnp.float64)
+        self._rk4_steps = jnp.arange(self.k_rk4, dtype=jnp.float64)
+        self._eye3 = jnp.eye(3, dtype=jnp.float64)
+
+        # Defensive independence proposal g(theta) (§5.1)
+        nls_key = "theta_nls_bateman" if self.tier == "bateman" else "theta_nls_mm_ode"
+        self.g_nls_means = jnp.asarray(ds[nls_key], dtype=jnp.float64)  # (12, 3)
+        self.g_nls_std = 0.15
+        self.g_nls_var = 0.15 ** 2
+        self._log_norm_g_nls = -1.5 * math.log(2.0 * math.pi * self.g_nls_var)
+        self._fast_absorber_thresh = math.log(1.8)
+
+    def log_prior(self, theta: jnp.ndarray) -> jnp.ndarray:
+        diff = theta - self.mu_0
+        return self._log_norm_prior - 0.5 * jnp.sum((diff * diff) * self.P_inv)
+
+    def grad_log_prior(self, theta: jnp.ndarray) -> jnp.ndarray:
+        return -(theta - self.mu_0) * self.P_inv
+
+    def log_prior_and_grad(self, theta: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        diff = theta - self.mu_0
+        lp = self._log_norm_prior - 0.5 * jnp.sum((diff * diff) * self.P_inv)
+        grad = -diff * self.P_inv
+        return lp, grad
+
+    def predict_conc_bateman_and_grad(
+        self, theta: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Analytical 1-compartment Bateman concentration C_lin(t_i; theta, D_i) and exact
+        analytical gradient nabla_theta C_lin(t_i; theta, D_i) (§3.2 Tier 1).
+        Returns (C, grad_C) of shapes (120,) and (120, 3).
+        """
+        t1, t2, t3 = theta[0], theta[1], theta[2]
+        ka = jnp.exp(t1)
+        ke = jnp.exp(t2)
+        V = jnp.exp(t3)
+
+        t = self.time
+        D = self.dose
+        Ea = jnp.exp(-ka * t)
+        Ee = jnp.exp(-ke * t)
+        delta = ka - ke
+        is_close = jnp.abs(t1 - t2) < 1e-5
+        safe_delta = jnp.where(is_close, 1.0, delta)
+
+        # Standard branch (|theta_1 - theta_2| >= 1e-5)
+        pref = (D * ka) / (V * safe_delta)
+        diff_E = Ee - Ea
+        c_std = pref * diff_E
+        dc_dt1_std = pref * (ka * t * Ea - (ke * diff_E) / safe_delta)
+        dc_dt2_std = pref * ke * ((diff_E / safe_delta) - t * Ee)
+
+        # Smooth limit branch (|theta_1 - theta_2| < 1e-5)
+        kbar = 0.5 * (ka + ke)
+        Ebar = jnp.exp(-kbar * t)
+        base_lim = (D * ka * t / V) * Ebar
+        corr = 1.0 - ((delta * delta) * (t * t)) / 24.0
+        c_lim = base_lim * corr
+        dc_dt1_lim = base_lim * (
+            (1.0 - 0.5 * ka * t) * corr - (delta * ka * (t * t)) / 12.0
+        )
+        dc_dt2_lim = base_lim * (
+            (-0.5 * ke * t) * corr + (delta * ke * (t * t)) / 12.0
+        )
+
+        c_pred = jnp.where(is_close, c_lim, c_std)
+        dc_dt1 = jnp.where(is_close, dc_dt1_lim, dc_dt1_std)
+        dc_dt2 = jnp.where(is_close, dc_dt2_lim, dc_dt2_std)
+        dc_dt3 = -c_pred
+        grad_c = jnp.stack([dc_dt1, dc_dt2, dc_dt3], axis=-1)
+        return c_pred, grad_c
+
+    def predict_conc_bateman(self, theta: jnp.ndarray) -> jnp.ndarray:
+        t1, t2, t3 = theta[0], theta[1], theta[2]
+        ka = jnp.exp(t1)
+        ke = jnp.exp(t2)
+        V = jnp.exp(t3)
+        t = self.time
+        D = self.dose
+        delta = ka - ke
+        is_close = jnp.abs(t1 - t2) < 1e-5
+        safe_delta = jnp.where(is_close, 1.0, delta)
+        c_std = (D * ka / (V * safe_delta)) * (jnp.exp(-ke * t) - jnp.exp(-ka * t))
+        kbar = 0.5 * (ka + ke)
+        c_lim = (D * ka * t / V) * jnp.exp(-kbar * t) * (1.0 - ((delta * delta) * (t * t)) / 24.0)
+        return jnp.where(is_close, c_lim, c_std)
+
+    def predict_conc_mm_ode(self, theta: jnp.ndarray) -> jnp.ndarray:
+        """Vectorized 50-step RK4 integration of the 12-subject Michaelis-Menten ODE on [0, 25] hr
+        with cubic-Hermite interpolation at the 10 observation times per subject (§3.2 Tier 2).
+        Returns C of shape (120,).
+        """
+        ka = jnp.exp(theta[0])
+        ke = jnp.exp(theta[1])
+        V = jnp.exp(theta[2])
+        dt = self.dt_rk4
+        gamma = self.gamma_mm
+        doses = self.subject_dose  # (12,)
+        inflow_scale = (doses * ka) / V  # (12,)
+
+        def rhs(t_val: jnp.ndarray, c_val: jnp.ndarray) -> jnp.ndarray:
+            c_pos = jnp.maximum(c_val, 0.0)
+            return inflow_scale * jnp.exp(-ka * t_val) - (ke * c_pos) / (1.0 + gamma * c_pos)
+
+        def rk4_step(c_curr: jnp.ndarray, k_step: jnp.ndarray):
+            t_k = k_step * dt
+            k1 = rhs(t_k, c_curr)
+            k2 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k1)
+            k3 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k2)
+            k4 = rhs(t_k + dt, c_curr + dt * k3)
+            c_next = c_curr + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            return c_next, (c_curr, k1)
+
+        c0 = jnp.zeros((self.S,), dtype=jnp.float64)
+        c_final, (c_hist, d_hist) = jax.lax.scan(rk4_step, c0, self._rk4_steps)
+        d_final = rhs(jnp.float64(self.t_max), c_final)
+        c_grid = jnp.concatenate([c_hist, c_final[None, :]], axis=0)  # (K+1, 12)
+        d_grid = jnp.concatenate([d_hist, d_final[None, :]], axis=0)  # (K+1, 12)
+
+        c0_i = c_grid[self._rk4_idx, self._rk4_s_idx]
+        c1_i = c_grid[self._rk4_idx + 1, self._rk4_s_idx]
+        d0_i = d_grid[self._rk4_idx, self._rk4_s_idx]
+        d1_i = d_grid[self._rk4_idx + 1, self._rk4_s_idx]
+        c_mat = (
+            self._h00 * c0_i
+            + self._h10 * d0_i
+            + self._h01 * c1_i
+            + self._h11 * d1_i
+        )  # (12, 10)
+        return c_mat.reshape(-1)
+
+    def predict_conc_mm_ode_and_grad(
+        self, theta: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Evaluate C(theta) and nabla_theta C(theta) for Tier 2 via a single fused
+        forward-sensitivity 50-step RK4 scan carrying state + 3 parameter tangents (12, 4).
+        """
+        ka = jnp.exp(theta[0])
+        ke = jnp.exp(theta[1])
+        V = jnp.exp(theta[2])
+        dt = self.dt_rk4
+        gamma = self.gamma_mm
+        doses = self.subject_dose  # (12,)
+        inflow_scale = (doses * ka) / V  # (12,)
+
+        def rhs_with_sens(t_val: jnp.ndarray, y_val: jnp.ndarray) -> jnp.ndarray:
+            # y_val: (12, 4) where col 0 is c and cols 1..3 are dc/dtheta_1..3
+            c = y_val[:, 0]
+            j1 = y_val[:, 1]
+            j2 = y_val[:, 2]
+            j3 = y_val[:, 3]
+
+            inflow = inflow_scale * jnp.exp(-ka * t_val)  # (12,)
+            pos_mask = c > 0.0
+            c_pos = jnp.where(pos_mask, c, 0.0)
+            inv_denom = 1.0 / (1.0 + gamma * c_pos)
+            elim = ke * c_pos * inv_denom
+
+            fc = inflow - elim
+            df_dc = jnp.where(pos_mask, -ke * (inv_denom * inv_denom), 0.0)
+
+            fj1 = (1.0 - ka * t_val) * inflow + df_dc * j1
+            fj2 = -elim + df_dc * j2
+            fj3 = -inflow + df_dc * j3
+            return jnp.stack([fc, fj1, fj2, fj3], axis=-1)
+
+        def rk4_step(y_curr: jnp.ndarray, k_step: jnp.ndarray):
+            t_k = k_step * dt
+            k1 = rhs_with_sens(t_k, y_curr)
+            k2 = rhs_with_sens(t_k + 0.5 * dt, y_curr + 0.5 * dt * k1)
+            k3 = rhs_with_sens(t_k + 0.5 * dt, y_curr + 0.5 * dt * k2)
+            k4 = rhs_with_sens(t_k + dt, y_curr + dt * k3)
+            y_next = y_curr + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+            return y_next, (y_curr, k1)
+
+        y0 = jnp.zeros((self.S, 4), dtype=jnp.float64)
+        y_final, (y_hist, d_hist) = jax.lax.scan(rk4_step, y0, self._rk4_steps)
+        d_final = rhs_with_sens(jnp.float64(self.t_max), y_final)
+        y_grid = jnp.concatenate([y_hist, y_final[None, :, :]], axis=0)  # (K+1, 12, 4)
+        d_grid = jnp.concatenate([d_hist, d_final[None, :, :]], axis=0)  # (K+1, 12, 4)
+
+        y0_i = y_grid[self._rk4_idx, self._rk4_s_idx]  # (12, 10, 4)
+        y1_i = y_grid[self._rk4_idx + 1, self._rk4_s_idx]
+        d0_i = d_grid[self._rk4_idx, self._rk4_s_idx]
+        d1_i = d_grid[self._rk4_idx + 1, self._rk4_s_idx]
+        y_mat = (
+            self._h00[:, :, None] * y0_i
+            + self._h10[:, :, None] * d0_i
+            + self._h01[:, :, None] * y1_i
+            + self._h11[:, :, None] * d1_i
+        )  # (12, 10, 4)
+        y_flat = y_mat.reshape(-1, 4)
+        return y_flat[:, 0], y_flat[:, 1:4]
+
+    def predict_conc(self, theta: jnp.ndarray) -> jnp.ndarray:
+        if self.tier == "bateman":
+            return self.predict_conc_bateman(theta)
+        return self.predict_conc_mm_ode(theta)
+
+    def predict_conc_and_grad(
+        self, theta: jnp.ndarray
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        if self.tier == "bateman":
+            return self.predict_conc_bateman_and_grad(theta)
+        return self.predict_conc_mm_ode_and_grad(theta)
+
+    def log_phi_pointwise(self, theta: jnp.ndarray) -> jnp.ndarray:
+        c_pred = self.predict_conc(theta)
+        res = self.y - c_pred
+        return self._log_norm_phi - 0.5 * (res * res) / self.sigma_obs_sq
+
+    def log_phi(self, theta: jnp.ndarray) -> jnp.ndarray:
+        """theta: shape (3,). Returns shape (self.n,) log phi_i(theta)."""
+        lp_pt = self.log_phi_pointwise(theta)
+        if self.mode == "pointwise":
+            return lp_pt
+        return self.block_weights @ lp_pt
+
+    def log_phi_and_grad(self, theta: jnp.ndarray) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """theta: shape (3,). Returns (log_phi, grad_log_phi) of shapes (self.n,) and (self.n, 3)."""
+        c_pred, grad_c = self.predict_conc_and_grad(theta)
+        res = self.y - c_pred  # (120,)
+        lp_pt = self._log_norm_phi - 0.5 * (res * res) / self.sigma_obs_sq
+        grad_lp_pt = (res / self.sigma_obs_sq)[:, None] * grad_c  # (120, 3)
+        if self.mode == "pointwise":
+            return lp_pt, grad_lp_pt
+        return self.block_weights @ lp_pt, self.block_weights @ grad_lp_pt
+
+    def sample_prior(self, key: jax.Array, num_samples: int) -> jnp.ndarray:
+        z = jax.random.normal(key, shape=(num_samples, 3), dtype=jnp.float64)
+        return self.mu_0[None, :] + z * self.P_sqrt[None, :]
+
+    def log_g_data(self, theta: jnp.ndarray) -> jnp.ndarray:
+        diff = theta[None, :] - self.g_nls_means  # (12, 3)
+        sq_dist = jnp.sum(diff * diff, axis=1)
+        log_comp = self._log_norm_g_nls - 0.5 * sq_dist / self.g_nls_var
+        return jax.nn.logsumexp(log_comp) - math.log(float(self.S))
+
+    def log_g(self, theta: jnp.ndarray) -> jnp.ndarray:
+        """Defensive independence proposal g(theta) = 0.5 N(mu_0, Sigma_0) + 0.5 g_data(theta) (§5.1)."""
+        lp = self.log_prior(theta)
+        ld = self.log_g_data(theta)
+        return jnp.logaddexp(math.log(0.5) + lp, math.log(0.5) + ld)
+
+    def sample_g(self, key: jax.Array) -> jnp.ndarray:
+        k_mix, k_idx, k_norm = jax.random.split(key, 3)
+        use_prior = jax.random.uniform(k_mix, shape=(), dtype=jnp.float64) < 0.5
+        idx = jax.random.randint(k_idx, shape=(), minval=0, maxval=self.S)
+        z = jax.random.normal(k_norm, shape=(3,), dtype=jnp.float64)
+        prior_draw = self.mu_0 + self.P_sqrt * z
+        data_draw = self.g_nls_means[idx] + self.g_nls_std * z
+        return jnp.where(use_prior, prior_draw, data_draw)
+
+    def in_mode_A(self, theta: jnp.ndarray) -> jnp.ndarray:
+        """Fast-absorber subpopulation A = {theta_1 > log(1.8)} (§6)."""
+        return theta[..., 0] > self._fast_absorber_thresh

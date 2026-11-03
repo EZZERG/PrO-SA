@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Sequence, Tuple
 import math
 import numpy as np
 from scipy.integrate import solve_ivp
@@ -14,6 +14,7 @@ from pro_efp.data import (
     get_exp1_dataset,
     get_exp2_gaussian_dataset,
     get_exp3_dataset,
+    get_theoph_dataset,
     save_dataset,
     load_dataset,
 )
@@ -1555,5 +1556,370 @@ def build_or_load_exp2_d2_reference(
         "cdf_u2_star": cdf_u2_star,
     }
     return save_dataset(ref_path, payload)
+
+
+# ---------------------------------------------------------------------------
+# Theophylline PK: 3D Gauss-Hermite Quadrature Reference & Stage 0 Pre-Check (§4)
+# ---------------------------------------------------------------------------
+
+def _theoph_grid_precompute(
+    ds: Dict[str, Any],
+    tier: str = "bateman",
+    mode: str = "pointwise",
+    n_gh: int = 40,
+) -> Dict[str, Any]:
+    """Construct the 3D Gauss-Hermite quadrature grid of M_quad = n_gh^3 (default 40^3 = 64,000)
+    nodes under the Gaussian prior Pi = N(mu_0, Sigma_0), and precompute C_grid (M_quad, 120),
+    Psi_grid = Phi_N(0,1)((y_i - C_grid) / sigma_obs) (M_quad, 120), log_Phi (M_quad, d), and Phi (M_quad, d).
+    """
+    import jax
+    import jax.numpy as jnp
+    from scipy.special import ndtr
+    from pro_efp.models import TheophModel
+
+    model = TheophModel(ds, tier=tier, mode=mode)
+    mu_0 = np.asarray(ds["mu_0"], dtype=np.float64)
+    sigma_0 = np.asarray(ds["sigma_0"], dtype=np.float64)
+    sigma_obs = float(ds["sigma_obs"])
+    y_obs = np.asarray(ds["conc"], dtype=np.float64)
+
+    gh_x, gh_w = np.polynomial.hermite.hermgauss(n_gh)
+    w_1d_norm = gh_w / math.sqrt(math.pi)  # sums to 1
+
+    nodes_1d = np.zeros((3, n_gh), dtype=np.float64)
+    for j in range(3):
+        nodes_1d[j] = mu_0[j] + math.sqrt(2.0) * sigma_0[j] * gh_x
+
+    # 3D tensor-product grid of shape (n_gh, n_gh, n_gh, 3) -> flattened to (M_quad, 3)
+    t1_g, t2_g, t3_g = np.meshgrid(nodes_1d[0], nodes_1d[1], nodes_1d[2], indexing="ij")
+    theta_grid = np.stack([t1_g.ravel(), t2_g.ravel(), t3_g.ravel()], axis=-1)
+
+    w1_g, w2_g, w3_g = np.meshgrid(w_1d_norm, w_1d_norm, w_1d_norm, indexing="ij")
+    w_prior = (w1_g * w2_g * w3_g).ravel()
+    w_prior = w_prior / np.sum(w_prior)
+    log_w = np.log(w_prior)
+    M_quad = theta_grid.shape[0]
+
+    # Evaluate predicted concentrations C(t_i; theta_m, D_i) on GPU in chunks
+    vmap_c = jax.jit(jax.vmap(model.predict_conc))
+    C_grid = np.empty((M_quad, model.n_obs), dtype=np.float64)
+    chunk_size = 8000
+    for start in range(0, M_quad, chunk_size):
+        end = min(start + chunk_size, M_quad)
+        th_c = jnp.asarray(theta_grid[start:end], dtype=jnp.float64)
+        C_grid[start:end] = np.asarray(vmap_c(th_c), dtype=np.float64)
+
+    diff = y_obs[None, :] - C_grid  # (M_quad, 120)
+    log_Phi_pt = (
+        -0.5 * math.log(2.0 * math.pi * (sigma_obs ** 2))
+        - 0.5 * (diff * diff) / (sigma_obs ** 2)
+    )
+    if model.mode == "pointwise":
+        log_Phi = log_Phi_pt
+    else:
+        bw = np.asarray(ds["block_weights"], dtype=np.float64)  # (36, 120)
+        log_Phi = log_Phi_pt @ bw.T  # (M_quad, 36)
+
+    Phi = np.exp(log_Phi)
+    # Normal CDF at observed data points for exact 90% predictive interval coverage check
+    Psi_grid = ndtr(diff / sigma_obs)  # (M_quad, 120)
+    in_A_mask = theta_grid[:, 0] > math.log(1.8)
+
+    return {
+        "tier": model.tier,
+        "mode": model.mode,
+        "n_gh": n_gh,
+        "nodes_1d": nodes_1d,
+        "w_1d": w_1d_norm,
+        "theta_grid": theta_grid,
+        "w": w_prior,
+        "log_w": log_w,
+        "log_prior": np.zeros(M_quad, dtype=np.float64),
+        "C_grid": C_grid,
+        "Psi_grid": Psi_grid,
+        "log_Phi_pt": log_Phi_pt,
+        "log_Phi": log_Phi,
+        "Phi": Phi,
+        "in_A_mask": in_A_mask,
+        "lam": model.lam,
+    }
+
+
+def build_or_load_theoph_reference(
+    tier: str = "bateman",
+    mode: str = "pointwise",
+    n_gh: int = 40,
+    data_dir: Path = DATA_DIR,
+    pre: Dict[str, Any] | None = None,
+) -> Dict[str, Any]:
+    """Solve or load the 3D Gauss-Hermite quadrature reference solution z* = mu(z*) for Theophylline
+    (theophylline_pk_and_ode_experiment_specification.md §4).
+    """
+    tier_norm = tier.lower().replace("theoph_", "")
+    mode_norm = "pointwise" if mode.lower() in ("a", "pointwise") else "windowed"
+    suffix = "" if n_gh == 40 else f"_gh{n_gh}"
+    ref_path = data_dir / f"ref_theoph_{tier_norm}_{mode_norm}{suffix}.npz"
+    if ref_path.exists():
+        return load_dataset(ref_path)
+
+    ds = get_theoph_dataset(data_dir=data_dir)
+    if pre is None:
+        pre = _theoph_grid_precompute(ds, tier=tier_norm, mode=mode_norm, n_gh=n_gh)
+
+    lam = float(pre["lam"])
+    sol = solve_fixed_point_1d(pre, lam=lam, tol=1e-13)
+
+    wq_star = sol["wq_star"]  # (M_quad,)
+    in_A_mask = pre["in_A_mask"]
+    w_star_A = float(np.sum(wq_star[in_A_mask]))
+
+    # 1D marginal probability weights on the 40 Gauss-Hermite nodes for theta_1, theta_2, theta_3
+    wq_3d = wq_star.reshape(n_gh, n_gh, n_gh)
+    p_ka_star = np.sum(wq_3d, axis=(1, 2))
+    p_ke_star = np.sum(wq_3d, axis=(0, 2))
+    p_V_star = np.sum(wq_3d, axis=(0, 1))
+    cdf_ka_star = np.clip(np.cumsum(p_ka_star), 0.0, 1.0)
+    cdf_ke_star = np.clip(np.cumsum(p_ke_star), 0.0, 1.0)
+    cdf_V_star = np.clip(np.cumsum(p_V_star), 0.0, 1.0)
+
+    # Empirical 90% posterior predictive coverage of Q* across the n = 120 observations
+    F_obs_star = pre["Psi_grid"].T @ wq_star  # (120,)
+    cov_90_star = float(np.mean((F_obs_star >= 0.05) & (F_obs_star <= 0.95)))
+
+    # Also compute N=1 Tempered Bayes posterior q_temp(theta) propto pi(theta) prod_{i=1}^d phi_i(theta)^{lam/d}
+    d_feat = pre["log_Phi"].shape[1]
+    ell_temp = (lam / float(d_feat)) * np.sum(pre["log_Phi"], axis=1)
+    log_Z_temp = float(logsumexp(pre["log_w"] + ell_temp))
+    log_q_temp = ell_temp - log_Z_temp
+    wq_temp = np.exp(pre["log_w"] + log_q_temp)
+    log_z_temp = logsumexp((pre["log_w"] + log_q_temp)[:, None] + pre["log_Phi"], axis=0)
+    z_temp = np.exp(log_z_temp)
+    w_temp_A = float(np.sum(wq_temp[in_A_mask]))
+    F_obs_temp = pre["Psi_grid"].T @ wq_temp
+    cov_90_temp = float(np.mean((F_obs_temp >= 0.05) & (F_obs_temp <= 0.95)))
+
+    wq_temp_3d = wq_temp.reshape(n_gh, n_gh, n_gh)
+    p_ka_temp = np.sum(wq_temp_3d, axis=(1, 2))
+    p_ke_temp = np.sum(wq_temp_3d, axis=(0, 2))
+    p_V_temp = np.sum(wq_temp_3d, axis=(0, 1))
+
+    payload = {
+        "experiment": "theoph",
+        "tier": tier_norm,
+        "mode": mode_norm,
+        "n_gh": np.int64(n_gh),
+        "lam": np.float64(lam),
+        "nodes_1d": pre["nodes_1d"],
+        "w_1d": pre["w_1d"],
+        "z_star": sol["z_star"],
+        "log_z_star": sol["log_z_star"],
+        "mu_star": sol["mu_star"],
+        "log_mu_star": sol["log_mu_star"],
+        "wq_star": wq_star,
+        "log_q_star": sol["log_q_star"],
+        "A_eta_star": np.float64(sol["A_eta_star"]),
+        "w_star_A": np.float64(w_star_A),
+        "p_ka_star": p_ka_star,
+        "p_ke_star": p_ke_star,
+        "p_V_star": p_V_star,
+        "cdf_ka_star": cdf_ka_star,
+        "cdf_ke_star": cdf_ke_star,
+        "cdf_V_star": cdf_V_star,
+        "cov_90_star": np.float64(cov_90_star),
+        "F_obs_star": F_obs_star,
+        "C_star": sol["C_star"],
+        "Lambda_star": sol["Lambda_star"],
+        "rho_star": np.float64(sol["rho_star"]),
+        "lam_rho_star": np.float64(sol["lam_rho_star"]),
+        "kl_star_pi": np.float64(sol["kl_star_pi"]),
+        "J_star": np.float64(sol["J_star"]),
+        "rel_residual": np.float64(sol["rel_residual"]),
+        "wq_temp": wq_temp,
+        "log_q_temp": log_q_temp,
+        "z_temp": z_temp,
+        "log_z_temp": log_z_temp,
+        "w_temp_A": np.float64(w_temp_A),
+        "cov_90_temp": np.float64(cov_90_temp),
+        "F_obs_temp": F_obs_temp,
+        "p_ka_temp": p_ka_temp,
+        "p_ke_temp": p_ke_temp,
+        "p_V_temp": p_V_temp,
+    }
+    return save_dataset(ref_path, payload)
+
+
+def compute_theoph_stage0_predictive_bands(
+    tier: str = "bateman",
+    mode: str = "pointwise",
+    ref_dose: float = 4.58,
+    num_t: int = 251,
+    data_dir: Path = DATA_DIR,
+) -> Dict[str, Any]:
+    """Compute Stage 0 posterior predictive concentration distributions bar_P_{Q*}(y | t, bar_D)
+    and bar_P_{q_temp}(y | t, bar_D) across t in [0, 25] hr at reference dose bar_D = 4.58 mg/kg (§4.3).
+    """
+    import jax
+    import jax.numpy as jnp
+
+    ds = get_theoph_dataset(data_dir=data_dir)
+    pre = _theoph_grid_precompute(ds, tier=tier, mode=mode, n_gh=40)
+    ref = build_or_load_theoph_reference(tier=tier, mode=mode, n_gh=40, data_dir=data_dir, pre=pre)
+
+    t_grid = np.linspace(0.0, 25.0, num_t, dtype=np.float64)
+    theta_grid = jnp.asarray(pre["theta_grid"], dtype=jnp.float64)  # (64000, 3)
+    sigma_obs = float(ds["sigma_obs"])
+    gamma_mm = float(ds["gamma_mm"])
+    tier_norm = tier.lower().replace("theoph_", "")
+
+    if tier_norm == "bateman":
+        t_j = jnp.asarray(t_grid, dtype=jnp.float64)
+
+        @jax.jit
+        def eval_c_curve(th):
+            t1, t2, t3 = th[0], th[1], th[2]
+            ka = jnp.exp(t1)
+            ke = jnp.exp(t2)
+            V = jnp.exp(t3)
+            delta = ka - ke
+            is_close = jnp.abs(t1 - t2) < 1e-5
+            safe_delta = jnp.where(is_close, 1.0, delta)
+            c_std = (ref_dose * ka / (V * safe_delta)) * (jnp.exp(-ke * t_j) - jnp.exp(-ka * t_j))
+            kbar = 0.5 * (ka + ke)
+            c_lim = (
+                (ref_dose * ka * t_j / V)
+                * jnp.exp(-kbar * t_j)
+                * (1.0 - ((delta * delta) * (t_j * t_j)) / 24.0)
+            )
+            return jnp.where(is_close, c_lim, c_std)
+    else:
+        k_rk4 = 50
+        dt = 25.0 / float(k_rk4)
+        scaled_t = t_grid / dt
+        idx_np = np.clip(np.floor(scaled_t).astype(np.int64), 0, k_rk4 - 1)
+        u_np = scaled_t - idx_np.astype(np.float64)
+        u2_np = u_np * u_np
+        u3_np = u2_np * u_np
+        idx_j = jnp.asarray(idx_np, dtype=jnp.int64)
+        h00_j = jnp.asarray(2.0 * u3_np - 3.0 * u2_np + 1.0, dtype=jnp.float64)
+        h10_j = jnp.asarray((u3_np - 2.0 * u2_np + u_np) * dt, dtype=jnp.float64)
+        h01_j = jnp.asarray(-2.0 * u3_np + 3.0 * u2_np, dtype=jnp.float64)
+        h11_j = jnp.asarray((u3_np - u2_np) * dt, dtype=jnp.float64)
+        rk_steps = jnp.arange(k_rk4, dtype=jnp.float64)
+
+        @jax.jit
+        def eval_c_curve(th):
+            ka = jnp.exp(th[0])
+            ke = jnp.exp(th[1])
+            V = jnp.exp(th[2])
+            inflow = (ref_dose * ka) / V
+
+            def rhs(t_val, c_val):
+                c_pos = jnp.maximum(c_val, 0.0)
+                return inflow * jnp.exp(-ka * t_val) - (ke * c_pos) / (1.0 + gamma_mm * c_pos)
+
+            def step(c_curr, k_s):
+                t_k = k_s * dt
+                k1 = rhs(t_k, c_curr)
+                k2 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k1)
+                k3 = rhs(t_k + 0.5 * dt, c_curr + 0.5 * dt * k2)
+                k4 = rhs(t_k + dt, c_curr + dt * k3)
+                c_next = c_curr + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+                return c_next, (c_curr, k1)
+
+            c_fin, (c_h, d_h) = jax.lax.scan(step, jnp.float64(0.0), rk_steps)
+            d_fin = rhs(jnp.float64(25.0), c_fin)
+            c_g = jnp.concatenate([c_h, c_fin[None]], axis=0)
+            d_g = jnp.concatenate([d_h, d_fin[None]], axis=0)
+            return (
+                h00_j * c_g[idx_j]
+                + h10_j * d_g[idx_j]
+                + h01_j * c_g[idx_j + 1]
+                + h11_j * d_g[idx_j + 1]
+            )
+
+    vmap_curve = jax.jit(jax.vmap(eval_c_curve))
+    M_quad = theta_grid.shape[0]
+    C_curves = np.empty((M_quad, num_t), dtype=np.float64)
+    chunk_size = 8000
+    for start in range(0, M_quad, chunk_size):
+        end = min(start + chunk_size, M_quad)
+        C_curves[start:end] = np.asarray(vmap_curve(theta_grid[start:end]), dtype=np.float64)
+
+    C_curves_j = jnp.asarray(C_curves, dtype=jnp.float64)  # (64000, num_t)
+
+    @jax.jit
+    def find_quantiles(wq_vec: jnp.ndarray, q_levels: jnp.ndarray) -> jnp.ndarray:
+        """Vectorized 45-step bisection for Gaussian mixture quantiles at each time point."""
+        def bisect_for_q(q_target):
+            lo = jnp.full((num_t,), -5.0, dtype=jnp.float64)
+            hi = jnp.full((num_t,), 35.0, dtype=jnp.float64)
+
+            def body(lh, _):
+                l_c, h_c = lh
+                mid = 0.5 * (l_c + h_c)
+                # CDF at mid: sum_m wq_m * ndtr((mid - C_m) / sigma_obs)
+                cdf_mid = jnp.sum(
+                    wq_vec[:, None] * jax.scipy.special.ndtr((mid[None, :] - C_curves_j) / sigma_obs),
+                    axis=0,
+                )
+                go_right = cdf_mid < q_target
+                l_n = jnp.where(go_right, mid, l_c)
+                h_n = jnp.where(go_right, h_c, mid)
+                return (l_n, h_n), None
+
+            (lo_f, hi_f), _ = jax.lax.scan(body, (lo, hi), None, length=45)
+            return 0.5 * (lo_f + hi_f)
+
+        return jax.vmap(bisect_for_q)(q_levels)
+
+    q_levels = jnp.array([0.05, 0.25, 0.50, 0.75, 0.95], dtype=jnp.float64)
+    wq_star_j = jnp.asarray(ref["wq_star"], dtype=jnp.float64)
+    wq_temp_j = jnp.asarray(ref["wq_temp"], dtype=jnp.float64)
+
+    quants_star = np.asarray(find_quantiles(wq_star_j, q_levels), dtype=np.float64)
+    quants_temp = np.asarray(find_quantiles(wq_temp_j, q_levels), dtype=np.float64)
+    mean_star = np.asarray(wq_star_j @ C_curves_j, dtype=np.float64)
+    mean_temp = np.asarray(wq_temp_j @ C_curves_j, dtype=np.float64)
+
+    # Also compute noise-free structural curve C(t; theta, bar_D) 5%-95% quantiles under Q* and q_temp
+    def weighted_empirical_quantiles(values_mt: np.ndarray, weights_m: np.ndarray, qs: Sequence[float]) -> np.ndarray:
+        out = np.zeros((len(qs), values_mt.shape[1]), dtype=np.float64)
+        for t_i in range(values_mt.shape[1]):
+            col = values_mt[:, t_i]
+            order = np.argsort(col)
+            col_s = col[order]
+            w_s = weights_m[order]
+            cdf_s = np.cumsum(w_s)
+            cdf_s = cdf_s / cdf_s[-1]
+            out[:, t_i] = np.interp(qs, cdf_s, col_s)
+        return out
+
+    struct_quants_star = weighted_empirical_quantiles(C_curves, ref["wq_star"], [0.05, 0.50, 0.95])
+    struct_quants_temp = weighted_empirical_quantiles(C_curves, ref["wq_temp"], [0.05, 0.50, 0.95])
+
+    return {
+        "tier": tier_norm,
+        "mode": ref["mode"],
+        "ref_dose": float(ref_dose),
+        "t_grid": t_grid,
+        "mean_star": mean_star,
+        "q05_star": quants_star[0],
+        "q25_star": quants_star[1],
+        "q50_star": quants_star[2],
+        "q75_star": quants_star[3],
+        "q95_star": quants_star[4],
+        "struct_q05_star": struct_quants_star[0],
+        "struct_q50_star": struct_quants_star[1],
+        "struct_q95_star": struct_quants_star[2],
+        "mean_temp": mean_temp,
+        "q05_temp": quants_temp[0],
+        "q25_temp": quants_temp[1],
+        "q50_temp": quants_temp[2],
+        "q75_temp": quants_temp[3],
+        "q95_temp": quants_temp[4],
+        "struct_q05_temp": struct_quants_temp[0],
+        "struct_q50_temp": struct_quants_temp[1],
+        "struct_q95_temp": struct_quants_temp[2],
+    }
 
 
