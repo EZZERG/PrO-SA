@@ -1143,7 +1143,7 @@ def exp3_evaluate_cloud_metrics_batched(
 
 
 # ---------------------------------------------------------------------------
-# Theophylline PK: Batched 3D Gauss-Hermite Quadrature & Cloud Metrics (§6)
+# Theophylline PK: Batched 3D Quadrature & Cloud Metrics (§6, theoph_followup_v3.md §2, §3)
 # ---------------------------------------------------------------------------
 
 def theoph_evaluate_tilt_metrics_batched(
@@ -1151,82 +1151,161 @@ def theoph_evaluate_tilt_metrics_batched(
     ref: Dict[str, Any],
     pre: Dict[str, Any],
 ) -> list[Dict[str, float]]:
-    """Batch-evaluate exact 3D Gauss-Hermite quadrature metrics for a batch of Theophylline tilts Q_z
-    (theophylline_pk_and_ode_experiment_specification.md §3.3, §6).
+    """Batch-evaluate 3D quadrature metrics for a batch of Theophylline tilts Q_z
+    on the Gauss-Legendre (or Gauss-Hermite) reference grid (theoph_followup_v3.md §1, §2, §3).
 
     log_z_batch: shape (B, d) where B is number of (seed, checkpoint) tilts.
     Returns list of B metric dicts with V, G_bar, S, W1_ka, W1_ke, W1_V, subpop_wt_err, cov_90, etc.
     """
     import jax
     import jax.numpy as jnp
-    from scipy.stats import wasserstein_distance
+    from pro_efp.reference import _theoph_gl_marginal_cdf_on_grid
 
     B, d_feat = log_z_batch.shape
     lam = float(ref["lam"])
-    n_gh = int(ref["n_gh"])
-    nodes_1d = ref["nodes_1d"]  # (3, n_gh)
+    if "grid_shape" in ref:
+        g_shape = tuple(int(x) for x in ref["grid_shape"])
+    else:
+        n_gh_val = int(ref["n_gh"])
+        g_shape = (n_gh_val, n_gh_val, n_gh_val)
+    n1, n2, n3 = g_shape
+    nodes_1d = ref["nodes_1d"]
     p_ka_star = ref["p_ka_star"]
     p_ke_star = ref["p_ke_star"]
     p_V_star = ref["p_V_star"]
     log_z_star = ref["log_z_star"]
     w_star_A = float(ref["w_star_A"])
     J_star = float(ref["J_star"])
-    log_q_star = ref["log_q_star"]
+    log_q_star = np.asarray(ref["log_q_star"], dtype=np.float64)
 
-    log_Phi_g = jnp.asarray(pre["log_Phi"], dtype=jnp.float64)     # (64000, d)
-    log_w_g = jnp.asarray(pre["log_w"], dtype=jnp.float64)         # (64000,)
-    in_A_g = jnp.asarray(pre["in_A_mask"])                         # (64000,)
-    Psi_g = jnp.asarray(pre["Psi_grid"], dtype=jnp.float64)        # (64000, 120)
-    log_q_star_g = jnp.asarray(log_q_star, dtype=jnp.float64)      # (64000,)
-    wq_star_g = jnp.exp(log_w_g + log_q_star_g)                    # (64000,)
+    if "w1_x_grid_0" in ref:
+        w1_x_grids = [
+            np.asarray(ref["w1_x_grid_0"], dtype=np.float64),
+            np.asarray(ref["w1_x_grid_1"], dtype=np.float64),
+            np.asarray(ref["w1_x_grid_2"], dtype=np.float64),
+        ]
+        F_star_grids = [
+            np.asarray(ref["F_star_grid_0"], dtype=np.float64),
+            np.asarray(ref["F_star_grid_1"], dtype=np.float64),
+            np.asarray(ref["F_star_grid_2"], dtype=np.float64),
+        ]
+    else:
+        w1_x_grids = [
+            np.linspace(float(nodes_1d[j][0]), float(nodes_1d[j][-1]), 2000, dtype=np.float64)
+            for j in range(3)
+        ]
+        F_star_grids = [
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[0], p_ka_star, w1_x_grids[0]),
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[1], p_ke_star, w1_x_grids[1]),
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[2], p_V_star, w1_x_grids[2]),
+        ]
+
+    Phi_np = np.asarray(pre["Phi"], dtype=np.float64)
+    log_Phi_np = np.asarray(pre["log_Phi"], dtype=np.float64)
+    log_w_np = np.asarray(pre["log_w"], dtype=np.float64)
+    in_A_np = np.asarray(pre["in_A_mask"], dtype=bool)
+    Psi_np = np.asarray(pre["Psi_grid"], dtype=np.float64)
+    wq_star_np = np.exp(log_w_np + log_q_star)
 
     @jax.jit
-    def _eval_one_tilt(lz):
-        ratios = jnp.exp(log_Phi_g - lz[None, :])
-        ell = (lam / float(d_feat)) * jnp.sum(ratios, axis=1)
-        A_eta = jax.nn.logsumexp(log_w_g + ell)
-        log_q = ell - A_eta
-        log_wq = log_w_g + log_q
-        wq = jnp.exp(log_wq)
-        log_mu = jax.nn.logsumexp(log_wq[:, None] + log_Phi_g, axis=0)
-        tilt_mass_A = jnp.sum(jnp.where(in_A_g, wq, 0.0))
-        kl_fwd = jnp.sum(wq * (log_q - log_q_star_g))
-        kl_rev = jnp.sum(wq_star_g * (log_q_star_g - log_q))
-        F_obs = Psi_g.T @ wq  # (120,)
-        cov_90 = jnp.mean((F_obs >= 0.05) & (F_obs <= 0.95))
-        wq_3d = wq.reshape(n_gh, n_gh, n_gh)
-        p_ka = jnp.sum(wq_3d, axis=(1, 2))
-        p_ke = jnp.sum(wq_3d, axis=(0, 2))
-        p_V = jnp.sum(wq_3d, axis=(0, 1))
-        return A_eta, log_mu, tilt_mass_A, kl_fwd, kl_rev, cov_90, p_ka, p_ke, p_V
+    def _slab_pass1(Phi_c, log_w_c, eta_b):
+        # Phi_c: (M_c, d), eta_b: (B_c, d) -> ell_c: (M_c, B_c)
+        ell_c = Phi_c @ eta_b.T
+        return jax.nn.logsumexp(log_w_c[:, None] + ell_c, axis=0)
 
-    batch_fn = jax.jit(jax.vmap(_eval_one_tilt))
-    A_list, lmu_list, tmA_list, klf_list, klr_list, cov_list = [], [], [], [], [], []
-    pka_list, pke_list, pV_list = [], [], []
+    @jax.jit
+    def _slab_pass2(Phi_c, log_Phi_c, log_w_c, in_A_c, Psi_c, lq_star_c, wq_star_c, eta_b, A_eta_b):
+        # Phi_c: (c1 * n2 * n3, d), eta_b: (B_c, d)
+        ell_c = Phi_c @ eta_b.T  # (M_c, B_c)
+        log_q_c = ell_c - A_eta_b[None, :]
+        log_wq_c = log_w_c[:, None] + log_q_c
+        wq_c = jnp.exp(log_wq_c)  # (M_c, B_c)
+        lmu_c = jax.nn.logsumexp(log_wq_c[:, :, None] + log_Phi_c[:, None, :], axis=0)  # (B_c, d)
+        tmA_c = jnp.sum(jnp.where(in_A_c[:, None], wq_c, 0.0), axis=0)  # (B_c,)
+        klf_c = jnp.sum(wq_c * (log_q_c - lq_star_c[:, None]), axis=0)  # (B_c,)
+        klr_c = jnp.sum(wq_star_c[:, None] * (lq_star_c[:, None] - log_q_c), axis=0)  # (B_c,)
+        F_obs_c = wq_c.T @ Psi_c  # (B_c, 120)
+        wq_4d = wq_c.reshape(-1, n2, n3, eta_b.shape[0])
+        pka_c = jnp.sum(wq_4d, axis=(1, 2)).T  # (B_c, c1)
+        pke_c = jnp.sum(wq_4d, axis=(0, 2)).T  # (B_c, n2)
+        pV_c = jnp.sum(wq_4d, axis=(0, 1)).T   # (B_c, n3)
+        return lmu_c, tmA_c, klf_c, klr_c, F_obs_c, pka_c, pke_c, pV_c
+
+    c1_step = max(1, min(n1, 64000 // max(1, n2 * n3)))
+    slab_size = c1_step * n2 * n3
+
+    A_all = np.empty(B, dtype=np.float64)
+    lmu_all = np.empty((B, d_feat), dtype=np.float64)
+    tmA_all = np.empty(B, dtype=np.float64)
+    klf_all = np.empty(B, dtype=np.float64)
+    klr_all = np.empty(B, dtype=np.float64)
+    cov_all = np.empty(B, dtype=np.float64)
+    pka_all = np.empty((B, n1), dtype=np.float64)
+    pke_all = np.empty((B, n2), dtype=np.float64)
+    pV_all = np.empty((B, n3), dtype=np.float64)
+
     chunk_b = 25
-    for start in range(0, B, chunk_b):
-        end = min(start + chunk_b, B)
-        lz_c = jnp.asarray(log_z_batch[start:end], dtype=jnp.float64)
-        A_c, lmu_c, tmA_c, klf_c, klr_c, cov_c, pka_c, pke_c, pV_c = batch_fn(lz_c)
-        A_list.append(np.asarray(A_c))
-        lmu_list.append(np.asarray(lmu_c))
-        tmA_list.append(np.asarray(tmA_c))
-        klf_list.append(np.asarray(klf_c))
-        klr_list.append(np.asarray(klr_c))
-        cov_list.append(np.asarray(cov_c))
-        pka_list.append(np.asarray(pka_c))
-        pke_list.append(np.asarray(pke_c))
-        pV_list.append(np.asarray(pV_c))
+    for b_start in range(0, B, chunk_b):
+        b_end = min(b_start + chunk_b, B)
+        B_c = b_end - b_start
+        lz_c = np.asarray(log_z_batch[b_start:b_end], dtype=np.float64)
+        eta_b = jnp.asarray((lam / float(d_feat)) * np.exp(-lz_c), dtype=jnp.float64)
 
-    A_all = np.concatenate(A_list, axis=0)
-    lmu_all = np.concatenate(lmu_list, axis=0)
-    tmA_all = np.concatenate(tmA_list, axis=0)
-    klf_all = np.concatenate(klf_list, axis=0)
-    klr_all = np.concatenate(klr_list, axis=0)
-    cov_all = np.concatenate(cov_list, axis=0)
-    pka_all = np.concatenate(pka_list, axis=0)
-    pke_all = np.concatenate(pke_list, axis=0)
-    pV_all = np.concatenate(pV_list, axis=0)
+        A_eta_acc = np.full(B_c, -np.inf, dtype=np.float64)
+        for i1_s in range(0, n1, c1_step):
+            i1_e = min(i1_s + c1_step, n1)
+            s_idx = i1_s * n2 * n3
+            e_idx = i1_e * n2 * n3
+            lse_slab = _slab_pass1(
+                jnp.asarray(Phi_np[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(log_w_np[s_idx:e_idx], dtype=jnp.float64),
+                eta_b,
+            )
+            A_eta_acc = np.logaddexp(A_eta_acc, np.asarray(lse_slab, dtype=np.float64))
+
+        A_eta_j = jnp.asarray(A_eta_acc, dtype=jnp.float64)
+        lmu_acc = np.full((B_c, d_feat), -np.inf, dtype=np.float64)
+        tmA_acc = np.zeros(B_c, dtype=np.float64)
+        klf_acc = np.zeros(B_c, dtype=np.float64)
+        klr_acc = np.zeros(B_c, dtype=np.float64)
+        F_obs_acc = np.zeros((B_c, Psi_np.shape[1]), dtype=np.float64)
+        pka_chunks = []
+        pke_acc = np.zeros((B_c, n2), dtype=np.float64)
+        pV_acc = np.zeros((B_c, n3), dtype=np.float64)
+
+        for i1_s in range(0, n1, c1_step):
+            i1_e = min(i1_s + c1_step, n1)
+            s_idx = i1_s * n2 * n3
+            e_idx = i1_e * n2 * n3
+            lmu_s, tmA_s, klf_s, klr_s, F_obs_s, pka_s, pke_s, pV_s = _slab_pass2(
+                jnp.asarray(Phi_np[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(log_Phi_np[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(log_w_np[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(in_A_np[s_idx:e_idx]),
+                jnp.asarray(Psi_np[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(log_q_star[s_idx:e_idx], dtype=jnp.float64),
+                jnp.asarray(wq_star_np[s_idx:e_idx], dtype=jnp.float64),
+                eta_b,
+                A_eta_j,
+            )
+            lmu_acc = np.logaddexp(lmu_acc, np.asarray(lmu_s, dtype=np.float64))
+            tmA_acc += np.asarray(tmA_s, dtype=np.float64)
+            klf_acc += np.asarray(klf_s, dtype=np.float64)
+            klr_acc += np.asarray(klr_s, dtype=np.float64)
+            F_obs_acc += np.asarray(F_obs_s, dtype=np.float64)
+            pka_chunks.append(np.asarray(pka_s, dtype=np.float64))
+            pke_acc += np.asarray(pke_s, dtype=np.float64)
+            pV_acc += np.asarray(pV_s, dtype=np.float64)
+
+        A_all[b_start:b_end] = A_eta_acc
+        lmu_all[b_start:b_end] = lmu_acc
+        tmA_all[b_start:b_end] = tmA_acc
+        klf_all[b_start:b_end] = klf_acc
+        klr_all[b_start:b_end] = klr_acc
+        cov_all[b_start:b_end] = np.mean((F_obs_acc >= 0.05) & (F_obs_acc <= 0.95), axis=1)
+        pka_all[b_start:b_end] = np.concatenate(pka_chunks, axis=1)
+        pke_all[b_start:b_end] = pke_acc
+        pV_all[b_start:b_end] = pV_acc
 
     results = []
     for b_i in range(B):
@@ -1249,9 +1328,12 @@ def theoph_evaluate_tilt_metrics_batched(
         subpop_err = abs(tmA - w_star_A)
         cov_90 = float(cov_all[b_i])
 
-        w1_ka = float(wasserstein_distance(nodes_1d[0], nodes_1d[0], pka_all[b_i], p_ka_star))
-        w1_ke = float(wasserstein_distance(nodes_1d[1], nodes_1d[1], pke_all[b_i], p_ke_star))
-        w1_V = float(wasserstein_distance(nodes_1d[2], nodes_1d[2], pV_all[b_i], p_V_star))
+        F_tilt_ka = _theoph_gl_marginal_cdf_on_grid(nodes_1d[0], pka_all[b_i], w1_x_grids[0])
+        F_tilt_ke = _theoph_gl_marginal_cdf_on_grid(nodes_1d[1], pke_all[b_i], w1_x_grids[1])
+        F_tilt_V = _theoph_gl_marginal_cdf_on_grid(nodes_1d[2], pV_all[b_i], w1_x_grids[2])
+        w1_ka = float(np.trapezoid(np.abs(F_tilt_ka - F_star_grids[0]), w1_x_grids[0]))
+        w1_ke = float(np.trapezoid(np.abs(F_tilt_ke - F_star_grids[1]), w1_x_grids[1]))
+        w1_V = float(np.trapezoid(np.abs(F_tilt_V - F_star_grids[2]), w1_x_grids[2]))
 
         results.append(
             {
@@ -1280,13 +1362,15 @@ def theoph_evaluate_cloud_metrics_batched(
     pre: Dict[str, Any],
     model: Any,
 ) -> list[Dict[str, float]]:
-    """Batch-evaluate Theophylline cloud metrics across seeds for WGF and 2026-HMC-MEADS (§6).
-    Evaluates V, G_bar, S at exported coordinate log_z_clouds on the 3D quadrature grid,
-    and evaluates W1_ka, W1_ke, W1_V, subpop_wt_err, and cov_90 on the empirical particle cloud.
+    """Batch-evaluate Theophylline cloud metrics across seeds for WGF and 2026-HMC-MEADS
+    (theoph_followup_v3.md §2, §3).
+    Evaluates V, G_bar, S at exported coordinate log_z_clouds on the 3D GL quadrature grid,
+    and evaluates W1_ka, W1_ke, W1_V (via the identical 2,000-point CDF integral against F*),
+    subpop_wt_err on A = {k_a > 3.0}, and cov_90 on the empirical particle cloud.
     """
     import jax
     import jax.numpy as jnp
-    from scipy.stats import wasserstein_distance
+    from pro_efp.reference import _theoph_gl_marginal_cdf_on_grid
 
     pts = np.asarray(clouds, dtype=np.float64)
     S_seeds, M, _ = pts.shape
@@ -1295,7 +1379,29 @@ def theoph_evaluate_cloud_metrics_batched(
     p_ke_star = ref["p_ke_star"]
     p_V_star = ref["p_V_star"]
     w_star_A = float(ref["w_star_A"])
-    thresh_A = math.log(1.8)
+    thresh_A = math.log(3.0)
+
+    if "w1_x_grid_0" in ref:
+        w1_x_grids = [
+            np.asarray(ref["w1_x_grid_0"], dtype=np.float64),
+            np.asarray(ref["w1_x_grid_1"], dtype=np.float64),
+            np.asarray(ref["w1_x_grid_2"], dtype=np.float64),
+        ]
+        F_star_grids = [
+            np.asarray(ref["F_star_grid_0"], dtype=np.float64),
+            np.asarray(ref["F_star_grid_1"], dtype=np.float64),
+            np.asarray(ref["F_star_grid_2"], dtype=np.float64),
+        ]
+    else:
+        w1_x_grids = [
+            np.linspace(float(nodes_1d[j][0]), float(nodes_1d[j][-1]), 2000, dtype=np.float64)
+            for j in range(3)
+        ]
+        F_star_grids = [
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[0], p_ka_star, w1_x_grids[0]),
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[1], p_ke_star, w1_x_grids[1]),
+            _theoph_gl_marginal_cdf_on_grid(nodes_1d[2], p_V_star, w1_x_grids[2]),
+        ]
 
     # Coordinate metrics V, G_bar, S at log_z_clouds on the quadrature grid
     coord_metrics = theoph_evaluate_tilt_metrics_batched(log_z_clouds, ref, pre)
@@ -1336,9 +1442,13 @@ def theoph_evaluate_cloud_metrics_batched(
         th_s = pts[s]  # (M, 3)
         w_hat_A = float(np.mean(th_s[:, 0] > thresh_A))
         subpop_err = abs(w_hat_A - w_star_A)
-        w1_ka = float(wasserstein_distance(th_s[:, 0], nodes_1d[0], None, p_ka_star))
-        w1_ke = float(wasserstein_distance(th_s[:, 1], nodes_1d[1], None, p_ke_star))
-        w1_V = float(wasserstein_distance(th_s[:, 2], nodes_1d[2], None, p_V_star))
+
+        w1_vals = []
+        for j in range(3):
+            pts_sorted = np.sort(th_s[:, j])
+            F_cloud_j = np.searchsorted(pts_sorted, w1_x_grids[j], side="right").astype(np.float64) / float(M)
+            w1_vals.append(float(np.trapezoid(np.abs(F_cloud_j - F_star_grids[j]), w1_x_grids[j])))
+
         results.append(
             {
                 "V": cm["V"],
@@ -1348,9 +1458,9 @@ def theoph_evaluate_cloud_metrics_batched(
                 "kl_fwd": cm["kl_fwd"],
                 "kl_rev": cm["kl_rev"],
                 "J_gap": cm["J_gap"],
-                "W1_ka": w1_ka,
-                "W1_ke": w1_ke,
-                "W1_V": w1_V,
+                "W1_ka": w1_vals[0],
+                "W1_ke": w1_vals[1],
+                "W1_V": w1_vals[2],
                 "subpop_wt_err": subpop_err,
                 "tilt_mass_A": cm["tilt_mass_A"],
                 "bank_frac_A": w_hat_A,

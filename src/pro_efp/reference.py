@@ -1623,14 +1623,16 @@ def _theoph_grid_precompute(
     Phi = np.exp(log_Phi)
     # Normal CDF at observed data points for exact 90% predictive interval coverage check
     Psi_grid = ndtr(diff / sigma_obs)  # (M_quad, 120)
-    in_A_mask = theta_grid[:, 0] > math.log(1.8)
+    in_A_mask = theta_grid[:, 0] > math.log(3.0)
 
     return {
         "tier": model.tier,
         "mode": model.mode,
+        "grid_type": "gh",
         "n_gh": n_gh,
-        "nodes_1d": nodes_1d,
-        "w_1d": w_1d_norm,
+        "grid_shape": np.array([n_gh, n_gh, n_gh], dtype=np.int64),
+        "nodes_1d": [nodes_1d[0], nodes_1d[1], nodes_1d[2]],
+        "w_1d": [w_1d_norm, w_1d_norm, w_1d_norm],
         "theta_grid": theta_grid,
         "w": w_prior,
         "log_w": log_w,
@@ -1645,42 +1647,356 @@ def _theoph_grid_precompute(
     }
 
 
+def _theoph_gl_marginal_cdf_on_grid(
+    nodes_j: np.ndarray,
+    p_j: np.ndarray,
+    x_grid: np.ndarray,
+) -> np.ndarray:
+    """Piecewise-linear marginal CDF F(x) on `x_grid` from 1-D quadrature node weights `p_j` at `nodes_j`."""
+    p_norm = np.asarray(p_j, dtype=np.float64)
+    p_norm = p_norm / max(float(np.sum(p_norm)), 1e-300)
+    cdf_at_nodes = np.clip(np.cumsum(p_norm) - 0.5 * p_norm, 0.0, 1.0)
+    x_ext = np.concatenate([[float(x_grid[0])], np.asarray(nodes_j, dtype=np.float64), [float(x_grid[-1])]])
+    y_ext = np.concatenate([[0.0], cdf_at_nodes, [1.0]])
+    return np.interp(x_grid, x_ext, y_ext, left=0.0, right=1.0)
+
+
+def _theoph_fine_grid_precompute(
+    ds: Dict[str, Any],
+    tier: str = "bateman",
+    mode: str = "pointwise",
+    grid_shape: Tuple[int, int, int] = (240, 80, 80),
+) -> Dict[str, Any]:
+    """Construct the 3D tensor Gauss-Legendre quadrature grid on the box
+    theta_j in [mu_0j - 5 sigma_0j, mu_0j + 5 sigma_0j] with explicit Gaussian prior
+    density N(mu_0, Sigma_0) x GL weights (theoph_followup_v3.md §1).
+    """
+    import jax
+    import jax.numpy as jnp
+    from numpy.polynomial.legendre import leggauss
+    from scipy.special import ndtr
+    from pro_efp.models import TheophModel
+
+    model = TheophModel(ds, tier=tier, mode=mode)
+    mu_0 = np.asarray(ds["mu_0"], dtype=np.float64)
+    sigma_0 = np.asarray(ds["sigma_0"], dtype=np.float64)
+    sigma_obs = float(ds["sigma_obs"])
+    y_obs = np.asarray(ds["conc"], dtype=np.float64)
+
+    n1, n2, n3 = int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2])
+    counts = (n1, n2, n3)
+    nodes_1d: list[np.ndarray] = []
+    w_1d: list[np.ndarray] = []
+    gl_dx_1d: list[np.ndarray] = []
+    for j, nj in enumerate(counts):
+        gl_x, gl_w = leggauss(nj)
+        half_width = 5.0 * sigma_0[j]
+        th_j = mu_0[j] + half_width * gl_x
+        dx_j = half_width * gl_w
+        pri_j = (
+            np.exp(-0.5 * ((th_j - mu_0[j]) / sigma_0[j]) ** 2)
+            / (math.sqrt(2.0 * math.pi) * sigma_0[j])
+        )
+        wj = dx_j * pri_j
+        nodes_1d.append(th_j.astype(np.float64))
+        w_1d.append(wj.astype(np.float64))
+        gl_dx_1d.append(dx_j.astype(np.float64))
+
+    t1_g, t2_g, t3_g = np.meshgrid(nodes_1d[0], nodes_1d[1], nodes_1d[2], indexing="ij")
+    theta_grid = np.stack([t1_g.ravel(), t2_g.ravel(), t3_g.ravel()], axis=-1)
+
+    w1_g, w2_g, w3_g = np.meshgrid(w_1d[0], w_1d[1], w_1d[2], indexing="ij")
+    w_prior_raw = (w1_g * w2_g * w3_g).ravel()
+    box_prior_mass = float(np.sum(w_prior_raw))
+    w_prior = w_prior_raw / box_prior_mass
+    log_w = np.log(w_prior)
+    M_quad = theta_grid.shape[0]
+
+    vmap_c = jax.jit(jax.vmap(model.predict_conc))
+    C_grid = np.empty((M_quad, model.n_obs), dtype=np.float64)
+    chunk_size = 32000
+    for start in range(0, M_quad, chunk_size):
+        end = min(start + chunk_size, M_quad)
+        th_c = jnp.asarray(theta_grid[start:end], dtype=jnp.float64)
+        C_grid[start:end] = np.asarray(vmap_c(th_c), dtype=np.float64)
+
+    diff = y_obs[None, :] - C_grid  # (M_quad, 120)
+    log_Phi_pt = (
+        -0.5 * math.log(2.0 * math.pi * (sigma_obs ** 2))
+        - 0.5 * (diff * diff) / (sigma_obs ** 2)
+    )
+    if model.mode == "pointwise":
+        log_Phi = log_Phi_pt
+    else:
+        bw = np.asarray(ds["block_weights"], dtype=np.float64)
+        log_Phi = log_Phi_pt @ bw.T
+
+    Phi = np.exp(log_Phi)
+    Psi_grid = ndtr(diff / sigma_obs)  # (M_quad, 120)
+    in_A_mask = theta_grid[:, 0] > math.log(3.0)
+
+    return {
+        "tier": model.tier,
+        "mode": model.mode,
+        "grid_type": "gl",
+        "n_gh": n1,
+        "grid_shape": np.array([n1, n2, n3], dtype=np.int64),
+        "box_prior_mass": box_prior_mass,
+        "nodes_1d": nodes_1d,
+        "w_1d": [w / np.sum(w) for w in w_1d],
+        "gl_dx_1d": gl_dx_1d,
+        "theta_grid": theta_grid,
+        "w": w_prior,
+        "log_w": log_w,
+        "log_prior": np.zeros(M_quad, dtype=np.float64),
+        "C_grid": C_grid,
+        "Psi_grid": Psi_grid,
+        "log_Phi_pt": log_Phi_pt,
+        "log_Phi": log_Phi,
+        "Phi": Phi,
+        "in_A_mask": in_A_mask,
+        "lam": model.lam,
+    }
+
+
+def _solve_theoph_gl_fixed_point(
+    pre: Dict[str, Any],
+    lam: float,
+    u_init: np.ndarray,
+    tol: float = 1e-13,
+    chunk_g: int = 64000,
+) -> Dict[str, Any]:
+    """Solve z = mu(z) on a fine 3D grid by chunked GPU damped Newton polish from `u_init`."""
+    import jax
+    import jax.numpy as jnp
+
+    log_Phi_np = pre["log_Phi"]
+    Phi_np = pre["Phi"]
+    log_w_np = pre["log_w"]
+    G, n = log_Phi_np.shape
+
+    @jax.jit
+    def _chunk_pass1(lp_c, lw_c, u_j):
+        ratios = jnp.exp(lp_c - u_j[None, :])
+        ell = (lam / float(n)) * jnp.sum(ratios, axis=1)
+        lse_c = jax.nn.logsumexp(lw_c + ell)
+        lmu_c = jax.nn.logsumexp((lw_c + ell)[:, None] + lp_c, axis=0)
+        return lse_c, lmu_c
+
+    @jax.jit
+    def _chunk_pass2(lp_c, p_c, lw_c, u_j, lse):
+        ratios = jnp.exp(lp_c - u_j[None, :])
+        ell = (lam / float(n)) * jnp.sum(ratios, axis=1)
+        wq = jnp.exp(lw_c + ell - lse)
+        return (wq[:, None] * p_c).T @ p_c
+
+    def eval_mu_and_cov(u_np: np.ndarray, compute_cov: bool = True) -> Tuple[float, np.ndarray, np.ndarray, np.ndarray | None]:
+        u_j = jnp.asarray(u_np, dtype=jnp.float64)
+        lse_total = -np.inf
+        lmu_unnorm = np.full(n, -np.inf, dtype=np.float64)
+        for s in range(0, G, chunk_g):
+            e = min(s + chunk_g, G)
+            lse_c, lmu_c = _chunk_pass1(
+                jnp.asarray(log_Phi_np[s:e], dtype=jnp.float64),
+                jnp.asarray(log_w_np[s:e], dtype=jnp.float64),
+                u_j,
+            )
+            lse_total = float(np.logaddexp(lse_total, float(lse_c)))
+            lmu_unnorm = np.logaddexp(lmu_unnorm, np.asarray(lmu_c, dtype=np.float64))
+        log_mu = lmu_unnorm - lse_total
+        mu = np.exp(log_mu)
+        if not compute_cov:
+            return lse_total, log_mu, mu, None
+        sec = np.zeros((n, n), dtype=np.float64)
+        lse_j = jnp.float64(lse_total)
+        for s in range(0, G, chunk_g):
+            e = min(s + chunk_g, G)
+            sec_c = _chunk_pass2(
+                jnp.asarray(log_Phi_np[s:e], dtype=jnp.float64),
+                jnp.asarray(Phi_np[s:e], dtype=jnp.float64),
+                jnp.asarray(log_w_np[s:e], dtype=jnp.float64),
+                u_j,
+                lse_j,
+            )
+            sec += np.asarray(sec_c, dtype=np.float64)
+        C = sec - np.outer(mu, mu)
+        C = 0.5 * (C + C.T)
+        return lse_total, log_mu, mu, C
+
+    u = np.asarray(u_init, dtype=np.float64).copy()
+    for _ in range(30):
+        lse, log_mu, mu, C = eval_mu_and_cov(u, compute_cov=True)
+        z = np.exp(u)
+        F = z - mu
+        rel_err = float(np.max(np.abs(F)) / np.max(np.abs(z)))
+        if rel_err <= tol:
+            break
+        H_diag = 1.0 / (float(n) * (z * z))
+        Lambda = np.eye(n, dtype=np.float64) + lam * (C * H_diag[None, :])
+        dz = np.linalg.solve(Lambda, -F)
+        du = dz / z
+        step = 1.0
+        cur_norm = float(np.max(np.abs(F)))
+        while step >= 1e-6:
+            u_try = u + step * du
+            _, _, mu_try, _ = eval_mu_and_cov(u_try, compute_cov=False)
+            F_try = np.exp(u_try) - mu_try
+            if float(np.max(np.abs(F_try))) < cur_norm or cur_norm <= tol * float(np.max(z)):
+                u = u_try
+                break
+            step *= 0.5
+        else:
+            u = u + du
+
+    lse, log_mu, mu_star, C_star = eval_mu_and_cov(u, compute_cov=True)
+    z_star = np.exp(u)
+    F_star = z_star - mu_star
+    rel_residual = float(np.max(np.abs(F_star)) / np.max(np.abs(z_star)))
+    if rel_residual > tol:
+        raise RuntimeError(f"GL Newton polish did not reach tolerance {tol}: rel_residual={rel_residual}")
+
+    # Compute log_q_star and wq_star on CPU in chunks
+    log_q_star = np.empty(G, dtype=np.float64)
+    for s in range(0, G, chunk_g):
+        e = min(s + chunk_g, G)
+        ratios = np.exp(log_Phi_np[s:e] - u[None, :])
+        ell = (lam / float(n)) * np.sum(ratios, axis=1)
+        log_q_star[s:e] = ell - lse
+    wq_star = np.exp(log_w_np + log_q_star)
+
+    H_star_diag = 1.0 / (float(n) * (z_star * z_star))
+    H_sqrt = np.sqrt(H_star_diag)
+    sym_CH = C_star * (H_sqrt[:, None] * H_sqrt[None, :])
+    eigvals = np.linalg.eigvalsh(sym_CH)
+    rho_star = float(np.max(eigvals))
+    lam_rho_star = float(lam * rho_star)
+    Lambda_star = np.eye(n, dtype=np.float64) + lam * (C_star * H_star_diag[None, :])
+
+    eta_star = (lam / float(n)) / z_star
+    kl_star_pi = float(np.dot(eta_star, mu_star) - lse)
+    L_mu_star = float(-np.mean(log_mu))
+    J_star = float(lam * L_mu_star + kl_star_pi)
+
+    return {
+        "u_star": u,
+        "z_star": z_star,
+        "log_z_star": u,
+        "mu_star": mu_star,
+        "log_mu_star": log_mu,
+        "log_q_star": log_q_star,
+        "wq_star": wq_star,
+        "A_eta_star": float(lse),
+        "C_star": C_star,
+        "Lambda_star": Lambda_star,
+        "rho_star": rho_star,
+        "lam_rho_star": lam_rho_star,
+        "kl_star_pi": kl_star_pi,
+        "J_star": J_star,
+        "rel_residual": rel_residual,
+    }
+
+
+def _attach_theoph_ref_lists(d: Dict[str, Any]) -> Dict[str, Any]:
+    """Ensure `nodes_1d` and `w_1d` are accessible as 3-element lists on loaded reference dicts."""
+    if "nodes_1d_0" in d:
+        d["nodes_1d"] = [d["nodes_1d_0"], d["nodes_1d_1"], d["nodes_1d_2"]]
+    elif "nodes_1d" in d and isinstance(d["nodes_1d"], np.ndarray) and d["nodes_1d"].ndim == 2:
+        d["nodes_1d"] = [d["nodes_1d"][0], d["nodes_1d"][1], d["nodes_1d"][2]]
+    if "w_1d_0" in d:
+        d["w_1d"] = [d["w_1d_0"], d["w_1d_1"], d["w_1d_2"]]
+    elif "w_1d" in d and isinstance(d["w_1d"], np.ndarray) and d["w_1d"].ndim == 1:
+        d["w_1d"] = [d["w_1d"], d["w_1d"], d["w_1d"]]
+    if "grid_shape" not in d:
+        n_gh_val = int(d.get("n_gh", 40))
+        d["grid_shape"] = np.array([n_gh_val, n_gh_val, n_gh_val], dtype=np.int64)
+    return d
+
+
 def build_or_load_theoph_reference(
     tier: str = "bateman",
     mode: str = "pointwise",
     n_gh: int = 40,
+    grid: str = "gl",
+    grid_shape: Tuple[int, int, int] = (240, 80, 80),
     data_dir: Path = DATA_DIR,
     pre: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
-    """Solve or load the 3D Gauss-Hermite quadrature reference solution z* = mu(z*) for Theophylline
-    (theophylline_pk_and_ode_experiment_specification.md §4).
+    """Solve or load the 3D quadrature reference solution z* = mu(z*) for Theophylline.
+    Defaults to the converged Gauss-Legendre (`grid="gl"`) reference on `[mu_0 - 5 sigma_0, mu_0 + 5 sigma_0]`,
+    writing `data/ref_theoph_<tier>_<mode>_gl.npz` (theoph_followup_v3.md §1).
     """
     tier_norm = tier.lower().replace("theoph_", "")
     mode_norm = "pointwise" if mode.lower() in ("a", "pointwise") else "windowed"
-    suffix = "" if n_gh == 40 else f"_gh{n_gh}"
+    grid_norm = grid.lower()
+
+    if grid_norm == "gl":
+        n1, n2, n3 = int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2])
+        if (n1, n2, n3) == (240, 80, 80):
+            suffix = "_gl"
+        else:
+            suffix = f"_gl_{n1}x{n2}x{n3}"
+    else:
+        suffix = "" if n_gh == 40 else f"_gh{n_gh}"
+
     ref_path = data_dir / f"ref_theoph_{tier_norm}_{mode_norm}{suffix}.npz"
     if ref_path.exists():
-        return load_dataset(ref_path)
+        d = load_dataset(ref_path)
+        return _attach_theoph_ref_lists(d)
 
     ds = get_theoph_dataset(data_dir=data_dir)
-    if pre is None:
-        pre = _theoph_grid_precompute(ds, tier=tier_norm, mode=mode_norm, n_gh=n_gh)
+    mu_0 = np.asarray(ds["mu_0"], dtype=np.float64)
+    sigma_0 = np.asarray(ds["sigma_0"], dtype=np.float64)
 
-    lam = float(pre["lam"])
-    sol = solve_fixed_point_1d(pre, lam=lam, tol=1e-13)
+    if grid_norm == "gl":
+        if pre is None:
+            pre = _theoph_fine_grid_precompute(ds, tier=tier_norm, mode=mode_norm, grid_shape=grid_shape)
+        lam = float(pre["lam"])
+        # Warm-start from GH40 reference log_z_star
+        gh40_ref = build_or_load_theoph_reference(
+            tier=tier_norm, mode=mode_norm, n_gh=40, grid="gh", data_dir=data_dir
+        )
+        u_init = np.asarray(gh40_ref["log_z_star"], dtype=np.float64)
+        sol = _solve_theoph_gl_fixed_point(pre, lam=lam, u_init=u_init, tol=1e-13)
+        g_shape = tuple(int(x) for x in pre["grid_shape"])
+    else:
+        if pre is None:
+            pre = _theoph_grid_precompute(ds, tier=tier_norm, mode=mode_norm, n_gh=n_gh)
+        lam = float(pre["lam"])
+        if pre["log_Phi"].shape[0] > 100000:
+            gh40_ref = build_or_load_theoph_reference(
+                tier=tier_norm, mode=mode_norm, n_gh=40, grid="gh", data_dir=data_dir
+            )
+            sol = _solve_theoph_gl_fixed_point(
+                pre, lam=lam, u_init=np.asarray(gh40_ref["log_z_star"], dtype=np.float64), tol=1e-13
+            )
+        else:
+            sol = solve_fixed_point_1d(pre, lam=lam, tol=1e-13)
+        g_shape = (n_gh, n_gh, n_gh)
 
     wq_star = sol["wq_star"]  # (M_quad,)
     in_A_mask = pre["in_A_mask"]
     w_star_A = float(np.sum(wq_star[in_A_mask]))
 
-    # 1D marginal probability weights on the 40 Gauss-Hermite nodes for theta_1, theta_2, theta_3
-    wq_3d = wq_star.reshape(n_gh, n_gh, n_gh)
+    # 1D marginal probability weights on the grid nodes for theta_1, theta_2, theta_3
+    wq_3d = wq_star.reshape(g_shape)
     p_ka_star = np.sum(wq_3d, axis=(1, 2))
     p_ke_star = np.sum(wq_3d, axis=(0, 2))
     p_V_star = np.sum(wq_3d, axis=(0, 1))
-    cdf_ka_star = np.clip(np.cumsum(p_ka_star), 0.0, 1.0)
-    cdf_ke_star = np.clip(np.cumsum(p_ke_star), 0.0, 1.0)
-    cdf_V_star = np.clip(np.cumsum(p_V_star), 0.0, 1.0)
+    cdf_ka_star = np.clip(np.cumsum(p_ka_star) - 0.5 * p_ka_star, 0.0, 1.0)
+    cdf_ke_star = np.clip(np.cumsum(p_ke_star) - 0.5 * p_ke_star, 0.0, 1.0)
+    cdf_V_star = np.clip(np.cumsum(p_V_star) - 0.5 * p_V_star, 0.0, 1.0)
+
+    # 2,000-point uniform x grids on [mu_0j - 5 sigma_0j, mu_0j + 5 sigma_0j] and interpolated F*(x)
+    w1_x_grids = [
+        np.linspace(mu_0[j] - 5.0 * sigma_0[j], mu_0[j] + 5.0 * sigma_0[j], 2000, dtype=np.float64)
+        for j in range(3)
+    ]
+    nodes_1d_list = pre["nodes_1d"]
+    F_star_grids = [
+        _theoph_gl_marginal_cdf_on_grid(nodes_1d_list[0], p_ka_star, w1_x_grids[0]),
+        _theoph_gl_marginal_cdf_on_grid(nodes_1d_list[1], p_ke_star, w1_x_grids[1]),
+        _theoph_gl_marginal_cdf_on_grid(nodes_1d_list[2], p_V_star, w1_x_grids[2]),
+    ]
 
     # Empirical 90% posterior predictive coverage of Q* across the n = 120 observations
     F_obs_star = pre["Psi_grid"].T @ wq_star  # (120,)
@@ -1698,19 +2014,32 @@ def build_or_load_theoph_reference(
     F_obs_temp = pre["Psi_grid"].T @ wq_temp
     cov_90_temp = float(np.mean((F_obs_temp >= 0.05) & (F_obs_temp <= 0.95)))
 
-    wq_temp_3d = wq_temp.reshape(n_gh, n_gh, n_gh)
+    wq_temp_3d = wq_temp.reshape(g_shape)
     p_ka_temp = np.sum(wq_temp_3d, axis=(1, 2))
     p_ke_temp = np.sum(wq_temp_3d, axis=(0, 2))
     p_V_temp = np.sum(wq_temp_3d, axis=(0, 1))
 
+    w_1d_list = pre["w_1d"]
     payload = {
         "experiment": "theoph",
         "tier": tier_norm,
         "mode": mode_norm,
-        "n_gh": np.int64(n_gh),
+        "grid_type": grid_norm,
+        "n_gh": np.int64(g_shape[0]),
+        "grid_shape": np.array(g_shape, dtype=np.int64),
         "lam": np.float64(lam),
-        "nodes_1d": pre["nodes_1d"],
-        "w_1d": pre["w_1d"],
+        "nodes_1d_0": np.asarray(nodes_1d_list[0], dtype=np.float64),
+        "nodes_1d_1": np.asarray(nodes_1d_list[1], dtype=np.float64),
+        "nodes_1d_2": np.asarray(nodes_1d_list[2], dtype=np.float64),
+        "w_1d_0": np.asarray(w_1d_list[0], dtype=np.float64),
+        "w_1d_1": np.asarray(w_1d_list[1], dtype=np.float64),
+        "w_1d_2": np.asarray(w_1d_list[2], dtype=np.float64),
+        "w1_x_grid_0": w1_x_grids[0],
+        "w1_x_grid_1": w1_x_grids[1],
+        "w1_x_grid_2": w1_x_grids[2],
+        "F_star_grid_0": F_star_grids[0],
+        "F_star_grid_1": F_star_grids[1],
+        "F_star_grid_2": F_star_grids[2],
         "z_star": sol["z_star"],
         "log_z_star": sol["log_z_star"],
         "mu_star": sol["mu_star"],
@@ -1730,7 +2059,7 @@ def build_or_load_theoph_reference(
         "C_star": sol["C_star"],
         "Lambda_star": sol["Lambda_star"],
         "rho_star": np.float64(sol["rho_star"]),
-        "lam_rho_star": np.float64(sol["lam_rho_star"]),
+        "lam_rho_star": np.float64(lam * sol["rho_star"]),
         "kl_star_pi": np.float64(sol["kl_star_pi"]),
         "J_star": np.float64(sol["J_star"]),
         "rel_residual": np.float64(sol["rel_residual"]),
@@ -1745,7 +2074,127 @@ def build_or_load_theoph_reference(
         "p_ke_temp": p_ke_temp,
         "p_V_temp": p_V_temp,
     }
-    return save_dataset(ref_path, payload)
+    saved = save_dataset(ref_path, payload)
+    return _attach_theoph_ref_lists(saved)
+
+
+def compute_theoph_reference_convergence(data_dir: Path = DATA_DIR) -> Dict[str, Any]:
+    """Compute and compare Theophylline reference solutions across GH40, GH80, GL 240x64x64,
+    GL 240x80x80, GL 320x80x80, and GL 320x96x96 on both tiers (theoph_followup_v3.md §1).
+    """
+    ds = get_theoph_dataset(data_dir=data_dir)
+    out: Dict[str, Any] = {}
+
+    for tier in ("bateman", "mm_ode"):
+        pre_gh40 = _theoph_grid_precompute(ds, tier=tier, mode="pointwise", n_gh=40)
+        ref_gh40 = build_or_load_theoph_reference(
+            tier=tier, mode="pointwise", n_gh=40, grid="gh", data_dir=data_dir, pre=pre_gh40
+        )
+
+        pre_gh80 = _theoph_grid_precompute(ds, tier=tier, mode="pointwise", n_gh=80)
+        ref_gh80 = build_or_load_theoph_reference(
+            tier=tier, mode="pointwise", n_gh=80, grid="gh", data_dir=data_dir, pre=pre_gh80
+        )
+
+        gl_shapes = [(240, 64, 64), (240, 80, 80), (320, 80, 80), (320, 96, 96)]
+        gl_refs: Dict[str, Dict[str, Any]] = {}
+        for shp in gl_shapes:
+            key = f"GL_{shp[0]}x{shp[1]}x{shp[2]}"
+            pre_gl = _theoph_fine_grid_precompute(ds, tier=tier, mode="pointwise", grid_shape=shp)
+            gl_refs[key] = build_or_load_theoph_reference(
+                tier=tier, mode="pointwise", grid="gl", grid_shape=shp, data_dir=data_dir, pre=pre_gl
+            )
+
+        ref_prod = gl_refs["GL_240x80x80"]
+        ref_check_320_80 = gl_refs["GL_320x80x80"]
+        ref_check_320_96 = gl_refs["GL_320x96x96"]
+        ref_240_64 = gl_refs["GL_240x64x64"]
+
+        def _dl(lz1: np.ndarray, lz2: np.ndarray) -> float:
+            d = lz1 - lz2
+            return float(np.mean(np.expm1(d) - d))
+
+        def _row_summary(name: str, r: Dict[str, Any], shape_tuple: Tuple[int, int, int]) -> Dict[str, Any]:
+            lz = np.asarray(r["log_z_star"], dtype=np.float64)
+            lz_ref = np.asarray(ref_check_320_96["log_z_star"], dtype=np.float64)
+            return {
+                "grid": name,
+                "grid_shape": list(shape_tuple),
+                "total_nodes": int(shape_tuple[0] * shape_tuple[1] * shape_tuple[2]),
+                "KL_Qstar_Pi": float(r["kl_star_pi"]),
+                "J_star": float(r["J_star"]),
+                "w_star_A_ka_gt_3": float(r["w_star_A"]),
+                "w_temp_A_ka_gt_3": float(r["w_temp_A"]),
+                "cov_90_star": float(r["cov_90_star"]),
+                "cov_90_temp": float(r["cov_90_temp"]),
+                "rel_residual": float(r["rel_residual"]),
+                "D_L_to_GL_prod": _dl(lz, np.asarray(ref_prod["log_z_star"], dtype=np.float64)),
+                "D_L_to_GL_320x96x96": _dl(lz, lz_ref),
+                "max_abs_diff_log_z_to_GL_320x96x96": float(np.max(np.abs(lz - lz_ref))),
+            }
+
+        rows = [
+            _row_summary("GH40", ref_gh40, (40, 40, 40)),
+            _row_summary("GH80", ref_gh80, (80, 80, 80)),
+            _row_summary("GL_240x64x64", ref_240_64, (240, 64, 64)),
+            _row_summary("GL_240x80x80", ref_prod, (240, 80, 80)),
+            _row_summary("GL_320x80x80", ref_check_320_80, (320, 80, 80)),
+            _row_summary("GL_320x96x96", ref_check_320_96, (320, 96, 96)),
+        ]
+
+        max_dlogz_240x80_vs_320x80 = float(
+            np.max(np.abs(ref_prod["log_z_star"] - ref_check_320_80["log_z_star"]))
+        )
+        max_dlogz_240x80_vs_320x96 = float(
+            np.max(np.abs(ref_prod["log_z_star"] - ref_check_320_96["log_z_star"]))
+        )
+        dkl_240x80_vs_320x96 = abs(float(ref_prod["kl_star_pi"]) - float(ref_check_320_96["kl_star_pi"]))
+        dwA_240x80_vs_320x96 = abs(float(ref_prod["w_star_A"]) - float(ref_check_320_96["w_star_A"]))
+
+        max_dlogz_240x64_vs_320x80 = float(
+            np.max(np.abs(ref_240_64["log_z_star"] - ref_check_320_80["log_z_star"]))
+        )
+        dkl_240x64_vs_320x80 = abs(float(ref_240_64["kl_star_pi"]) - float(ref_check_320_80["kl_star_pi"]))
+        dwA_240x64_vs_320x80 = abs(float(ref_240_64["w_star_A"]) - float(ref_check_320_80["w_star_A"]))
+
+        out[tier] = {
+            "production_grid": "GL_240x80x80",
+            "convergence_check_grid": "GL_320x96x96",
+            "D_L_GH40_to_GL_prod": _dl(
+                np.asarray(ref_gh40["log_z_star"], dtype=np.float64),
+                np.asarray(ref_prod["log_z_star"], dtype=np.float64),
+            ),
+            "acceptance_GL_240x80x80_vs_GL_320x80x80": {
+                "max_abs_diff_log_z": max_dlogz_240x80_vs_320x80,
+                "abs_diff_KL": abs(float(ref_prod["kl_star_pi"]) - float(ref_check_320_80["kl_star_pi"])),
+                "abs_diff_w_A": abs(float(ref_prod["w_star_A"]) - float(ref_check_320_80["w_star_A"])),
+                "all_passed": bool(max_dlogz_240x80_vs_320x80 < 1e-4),
+            },
+            "acceptance_GL_240x80x80_vs_GL_320x96x96": {
+                "max_abs_diff_log_z": max_dlogz_240x80_vs_320x96,
+                "abs_diff_KL": dkl_240x80_vs_320x96,
+                "abs_diff_w_A": dwA_240x80_vs_320x96,
+                "all_passed": bool(
+                    max_dlogz_240x80_vs_320x96 < 1e-4
+                    and dkl_240x80_vs_320x96 < 1e-3
+                    and dwA_240x80_vs_320x96 < 1e-3
+                ),
+            },
+            "comparison_GL_240x64x64_vs_GL_320x80x80": {
+                "max_abs_diff_log_z": max_dlogz_240x64_vs_320x80,
+                "rms_diff_log_z": float(
+                    np.sqrt(np.mean((ref_240_64["log_z_star"] - ref_check_320_80["log_z_star"]) ** 2))
+                ),
+                "D_L": _dl(
+                    np.asarray(ref_240_64["log_z_star"], dtype=np.float64),
+                    np.asarray(ref_check_320_80["log_z_star"], dtype=np.float64),
+                ),
+                "abs_diff_KL": dkl_240x64_vs_320x80,
+                "abs_diff_w_A": dwA_240x64_vs_320x80,
+            },
+            "rows": rows,
+        }
+    return out
 
 
 def compute_theoph_stage0_predictive_bands(
@@ -1753,6 +2202,7 @@ def compute_theoph_stage0_predictive_bands(
     mode: str = "pointwise",
     ref_dose: float = 4.58,
     num_t: int = 251,
+    grid: str = "gl",
     data_dir: Path = DATA_DIR,
 ) -> Dict[str, Any]:
     """Compute Stage 0 posterior predictive concentration distributions bar_P_{Q*}(y | t, bar_D)
@@ -1762,11 +2212,15 @@ def compute_theoph_stage0_predictive_bands(
     import jax.numpy as jnp
 
     ds = get_theoph_dataset(data_dir=data_dir)
-    pre = _theoph_grid_precompute(ds, tier=tier, mode=mode, n_gh=40)
-    ref = build_or_load_theoph_reference(tier=tier, mode=mode, n_gh=40, data_dir=data_dir, pre=pre)
+    if grid.lower() == "gl":
+        pre = _theoph_fine_grid_precompute(ds, tier=tier, mode=mode)
+        ref = build_or_load_theoph_reference(tier=tier, mode=mode, grid="gl", data_dir=data_dir, pre=pre)
+    else:
+        pre = _theoph_grid_precompute(ds, tier=tier, mode=mode, n_gh=40)
+        ref = build_or_load_theoph_reference(tier=tier, mode=mode, n_gh=40, grid="gh", data_dir=data_dir, pre=pre)
 
     t_grid = np.linspace(0.0, 25.0, num_t, dtype=np.float64)
-    theta_grid = jnp.asarray(pre["theta_grid"], dtype=jnp.float64)  # (64000, 3)
+    theta_grid_np = np.asarray(pre["theta_grid"], dtype=np.float64)
     sigma_obs = float(ds["sigma_obs"])
     gamma_mm = float(ds["gamma_mm"])
     tier_norm = tier.lower().replace("theoph_", "")
@@ -1838,64 +2292,79 @@ def compute_theoph_stage0_predictive_bands(
             )
 
     vmap_curve = jax.jit(jax.vmap(eval_c_curve))
-    M_quad = theta_grid.shape[0]
+    M_quad = theta_grid_np.shape[0]
     C_curves = np.empty((M_quad, num_t), dtype=np.float64)
-    chunk_size = 8000
+    chunk_size = 32000
     for start in range(0, M_quad, chunk_size):
         end = min(start + chunk_size, M_quad)
-        C_curves[start:end] = np.asarray(vmap_curve(theta_grid[start:end]), dtype=np.float64)
-
-    C_curves_j = jnp.asarray(C_curves, dtype=jnp.float64)  # (64000, num_t)
+        th_c = jnp.asarray(theta_grid_np[start:end], dtype=jnp.float64)
+        C_curves[start:end] = np.asarray(vmap_curve(th_c), dtype=np.float64)
 
     @jax.jit
-    def find_quantiles(wq_vec: jnp.ndarray, q_levels: jnp.ndarray) -> jnp.ndarray:
-        """Vectorized 45-step bisection for Gaussian mixture quantiles at each time point."""
-        def bisect_for_q(q_target):
-            lo = jnp.full((num_t,), -5.0, dtype=jnp.float64)
-            hi = jnp.full((num_t,), 35.0, dtype=jnp.float64)
+    def _chunk_cdf(wq_c: jnp.ndarray, c_c: jnp.ndarray, mid_q: jnp.ndarray) -> jnp.ndarray:
+        # mid_q: (Q, num_t), c_c: (chunk, num_t) -> diff: (Q, chunk, num_t)
+        return jnp.sum(
+            wq_c[None, :, None] * jax.scipy.special.ndtr((mid_q[:, None, :] - c_c[None, :, :]) / sigma_obs),
+            axis=1,
+        )
 
-            def body(lh, _):
-                l_c, h_c = lh
-                mid = 0.5 * (l_c + h_c)
-                # CDF at mid: sum_m wq_m * ndtr((mid - C_m) / sigma_obs)
-                cdf_mid = jnp.sum(
-                    wq_vec[:, None] * jax.scipy.special.ndtr((mid[None, :] - C_curves_j) / sigma_obs),
-                    axis=0,
+    def find_quantiles_chunked(wq_np: np.ndarray, q_levels_np: np.ndarray) -> np.ndarray:
+        Q = len(q_levels_np)
+        lo = np.full((Q, num_t), -5.0, dtype=np.float64)
+        hi = np.full((Q, num_t), 35.0, dtype=np.float64)
+        active = wq_np > 1e-12
+        wq_act = wq_np[active]
+        wq_act = wq_act / np.sum(wq_act)
+        C_act = C_curves[active]
+        M_act = C_act.shape[0]
+        c_step = 32000
+        for _ in range(42):
+            mid = 0.5 * (lo + hi)
+            mid_j = jnp.asarray(mid, dtype=jnp.float64)
+            cdf_mid = np.zeros((Q, num_t), dtype=np.float64)
+            for s in range(0, M_act, c_step):
+                e = min(s + c_step, M_act)
+                cdf_mid += np.asarray(
+                    _chunk_cdf(
+                        jnp.asarray(wq_act[s:e], dtype=jnp.float64),
+                        jnp.asarray(C_act[s:e], dtype=jnp.float64),
+                        mid_j,
+                    ),
+                    dtype=np.float64,
                 )
-                go_right = cdf_mid < q_target
-                l_n = jnp.where(go_right, mid, l_c)
-                h_n = jnp.where(go_right, h_c, mid)
-                return (l_n, h_n), None
+            go_right = cdf_mid < q_levels_np[:, None]
+            lo = np.where(go_right, mid, lo)
+            hi = np.where(go_right, hi, mid)
+        return 0.5 * (lo + hi)
 
-            (lo_f, hi_f), _ = jax.lax.scan(body, (lo, hi), None, length=45)
-            return 0.5 * (lo_f + hi_f)
+    q_levels_np = np.array([0.05, 0.25, 0.50, 0.75, 0.95], dtype=np.float64)
+    wq_star_np = np.asarray(ref["wq_star"], dtype=np.float64)
+    wq_temp_np = np.asarray(ref["wq_temp"], dtype=np.float64)
 
-        return jax.vmap(bisect_for_q)(q_levels)
-
-    q_levels = jnp.array([0.05, 0.25, 0.50, 0.75, 0.95], dtype=jnp.float64)
-    wq_star_j = jnp.asarray(ref["wq_star"], dtype=jnp.float64)
-    wq_temp_j = jnp.asarray(ref["wq_temp"], dtype=jnp.float64)
-
-    quants_star = np.asarray(find_quantiles(wq_star_j, q_levels), dtype=np.float64)
-    quants_temp = np.asarray(find_quantiles(wq_temp_j, q_levels), dtype=np.float64)
-    mean_star = np.asarray(wq_star_j @ C_curves_j, dtype=np.float64)
-    mean_temp = np.asarray(wq_temp_j @ C_curves_j, dtype=np.float64)
+    quants_star = find_quantiles_chunked(wq_star_np, q_levels_np)
+    quants_temp = find_quantiles_chunked(wq_temp_np, q_levels_np)
+    mean_star = wq_star_np @ C_curves
+    mean_temp = wq_temp_np @ C_curves
 
     # Also compute noise-free structural curve C(t; theta, bar_D) 5%-95% quantiles under Q* and q_temp
     def weighted_empirical_quantiles(values_mt: np.ndarray, weights_m: np.ndarray, qs: Sequence[float]) -> np.ndarray:
-        out = np.zeros((len(qs), values_mt.shape[1]), dtype=np.float64)
-        for t_i in range(values_mt.shape[1]):
-            col = values_mt[:, t_i]
+        active = weights_m > 1e-12
+        val_a = values_mt[active]
+        w_a = weights_m[active]
+        w_a = w_a / np.sum(w_a)
+        out = np.zeros((len(qs), val_a.shape[1]), dtype=np.float64)
+        for t_i in range(val_a.shape[1]):
+            col = val_a[:, t_i]
             order = np.argsort(col)
             col_s = col[order]
-            w_s = weights_m[order]
+            w_s = w_a[order]
             cdf_s = np.cumsum(w_s)
             cdf_s = cdf_s / cdf_s[-1]
             out[:, t_i] = np.interp(qs, cdf_s, col_s)
         return out
 
-    struct_quants_star = weighted_empirical_quantiles(C_curves, ref["wq_star"], [0.05, 0.50, 0.95])
-    struct_quants_temp = weighted_empirical_quantiles(C_curves, ref["wq_temp"], [0.05, 0.50, 0.95])
+    struct_quants_star = weighted_empirical_quantiles(C_curves, wq_star_np, [0.05, 0.50, 0.95])
+    struct_quants_temp = weighted_empirical_quantiles(C_curves, wq_temp_np, [0.05, 0.50, 0.95])
 
     # Two-Stage Gaussian fitted to the 12 subject NLS estimates (theoph_followup.md §5)
     from numpy.polynomial.hermite import hermgauss
@@ -1947,10 +2416,11 @@ def compute_theoph_stage0_predictive_bands(
 
         return jax.vmap(bisect_q)(q_levels_in)
 
-    quants_ts = np.asarray(find_quantiles_ts(q_levels), dtype=np.float64)
+    q_levels_j = jnp.asarray(q_levels_np, dtype=jnp.float64)
+    quants_ts = np.asarray(find_quantiles_ts(q_levels_j), dtype=np.float64)
     struct_quants_ts = weighted_empirical_quantiles(C_curves_ts, wq_ts, [0.05, 0.50, 0.95])
     mean_ts = np.asarray(wq_ts_j @ C_curves_ts_j, dtype=np.float64)
-    w_ts_A = float(1.0 - scipy_ndtr((math.log(1.8) - float(mu_ts[0])) / float(std_ts[0])))
+    w_ts_A = float(1.0 - scipy_ndtr((math.log(3.0) - float(mu_ts[0])) / float(std_ts[0])))
 
     # Evaluate empirical 90% coverage of Two-Stage Gaussian on the 120 clinical observations
     from pro_efp.models import TheophModel
@@ -1961,6 +2431,12 @@ def compute_theoph_stage0_predictive_bands(
     cdf_ts_obs = scipy_ndtr((y_obs[None, :] - c_pred_ts_obs) / sigma_obs)  # (8000, 120)
     F_obs_ts = cdf_ts_obs.T @ wq_ts  # (120,)
     cov_90_ts = float(np.mean((F_obs_ts >= 0.05) & (F_obs_ts <= 0.95)))
+
+    # Marginal CDF of theta_1 = log k_a on the 2,000-point grid for Q*, Tempered, and Two-Stage
+    x_ka_grid = np.asarray(ref["w1_x_grid_0"], dtype=np.float64)
+    F_ka_star = np.asarray(ref["F_star_grid_0"], dtype=np.float64)
+    F_ka_temp = _theoph_gl_marginal_cdf_on_grid(ref["nodes_1d"][0], ref["p_ka_temp"], x_ka_grid)
+    F_ka_ts = scipy_ndtr((x_ka_grid - float(mu_ts[0])) / float(std_ts[0]))
 
     return {
         "tier": tier_norm,
@@ -1999,6 +2475,10 @@ def compute_theoph_stage0_predictive_bands(
         "std_ts": std_ts,
         "w_ts_A": w_ts_A,
         "cov_90_ts": cov_90_ts,
+        "x_ka_grid": x_ka_grid,
+        "F_ka_star": F_ka_star,
+        "F_ka_temp": F_ka_temp,
+        "F_ka_ts": F_ka_ts,
     }
 
 

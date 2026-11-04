@@ -42,6 +42,11 @@ from pro_efp.exp_theoph import (
     run_theoph_stage0_precheck,
     tune_theoph_ula_step,
 )
+from pro_efp.metrics import (
+    theoph_evaluate_cloud_metrics_batched,
+    theoph_evaluate_tilt_metrics_batched,
+)
+from pro_efp.reference import compute_theoph_reference_convergence
 from scripts.run_theoph import generate_theoph_figures, write_theoph_summary
 from theoph_analysis.loso_individualisation import run_loso_all_methods, summarize_loso
 
@@ -70,13 +75,36 @@ LARGE_N_GRID = (64, 128, 256, 512, 1024)
 LARGE_N_METHODS = ("EFP", "WGF", "2026-HMC-MEADS")
 LARGE_N_SEEDS = (10, 11, 12)
 EFP_ULA_FIXED_H = 2.0 ** (-7)  # 0.0078125
+WGF_FIXED_H = 2.0 ** (-7)      # 0.0078125
+REF_GRID_TAG = "GL_240x80x80_ka3"
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Stage 0 Pre-Check with Two-Stage Gaussian
+# Step 0: Reference convergence study (GH40, GH80, GL grids)
+# ---------------------------------------------------------------------------
+def step0_reference_convergence() -> Dict[str, Any]:
+    print("\n=== [Step 0] Computing Reference Convergence Study (GH40, GH80, GL grids) ===")
+    conv_path = RESULTS_DIR / "theoph_reference_convergence.json"
+    t0 = time.perf_counter()
+    res = compute_theoph_reference_convergence()
+    with open(conv_path, "w") as f:
+        json.dump(res, f, indent=2)
+    for tier, t_info in res.items():
+        acc = t_info["acceptance_GL_240x80x80_vs_GL_320x96x96"]
+        print(
+            f"  {tier:7s} (GL_240x80x80 vs GL_320x96x96): max_abs_log_z={acc['max_abs_diff_log_z']:.2e}, "
+            f"abs_kl={acc['abs_diff_KL']:.2e}, abs_wA={acc['abs_diff_w_A']:.2e} (all_passed={acc['all_passed']}), "
+            f"D_L(GH40, GL_prod)={t_info['D_L_GH40_to_GL_prod']:.3e}"
+        )
+    print(f"  -> Saved reference convergence study to {conv_path} ({time.perf_counter() - t0:.1f}s).")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Step 1: Stage 0 Pre-Check with Two-Stage Gaussian & GL Reference
 # ---------------------------------------------------------------------------
 def step1_stage0() -> Dict[str, Any]:
-    print("\n=== [Step 1] Running Stage 0 Pre-Check (with Two-Stage Gaussian reference) ===")
+    print("\n=== [Step 1] Running Stage 0 Pre-Check (GL Reference + Two-Stage Gaussian + theta_1 CDF) ===")
     t0 = time.perf_counter()
     stage0 = run_theoph_stage0_precheck()
     for k, v in stage0.items():
@@ -175,8 +203,128 @@ def measure_meads_warmup_timing(df_all: pd.DataFrame) -> Dict[str, Any]:
     return timing_res
 
 
+def _cell_has_complete_snapshots(
+    tier: str, mode: str, method: str, variant: str, N: int
+) -> bool:
+    for ckpt in DEFAULT_CHECKPOINTS:
+        snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_{mode}_{method}_{variant}_N{N}_t{ckpt}.npz"
+        if not snap_p.exists():
+            return False
+        with np.load(snap_p) as zf:
+            seeds = [int(s) for s in zf["run_seeds"]]
+            if seeds != list(EVAL_SEEDS):
+                return False
+            if ckpt == 20000 and method in ("WGF", "2026-HMC-MEADS") and "tail_1000xN" not in zf:
+                return False
+    return True
+
+
+def _reevaluate_cell_from_snapshots(
+    cell_rows: List[Dict[str, Any]],
+    tier: str,
+    mode: str,
+    method: str,
+    variant: str,
+    N: int,
+    ref: Dict[str, Any],
+    pre: Dict[str, Any],
+    model: Any,
+) -> List[Dict[str, Any]]:
+    """Re-evaluate all checkpoints of a stored 10-seed cell against the GL reference."""
+    is_dual = method in ("EFP", "EFP-MEADS", "EFP-local", "EFP-ULA")
+    thresh_A = math.log(3.0)
+    by_ckpt_seed = {(int(r["checkpoint"]), int(r["seed"])): dict(r) for r in cell_rows}
+    updated_rows: List[Dict[str, Any]] = []
+
+    if is_dual:
+        # Batch all valid tilts across all checkpoints into a single GPU pass over the GL slabs
+        t0_eval = time.perf_counter()
+        all_lz_valid: List[np.ndarray] = []
+        valid_meta: List[Tuple[int, int, float]] = []
+        snap_cache: Dict[int, List[int]] = {}
+        for ckpt in DEFAULT_CHECKPOINTS:
+            snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_{mode}_{method}_{variant}_N{N}_t{ckpt}.npz"
+            with np.load(snap_p) as zf:
+                seeds = [int(s) for s in zf["run_seeds"]]
+                log_z_ckpt = np.asarray(zf["log_z"], dtype=np.float64)
+                th_bank = np.asarray(zf["theta_bank"], dtype=np.float64)
+            snap_cache[ckpt] = seeds
+            for s_i, r_seed in enumerate(seeds):
+                if not bool(by_ckpt_seed[(ckpt, r_seed)]["failed"]):
+                    all_lz_valid.append(log_z_ckpt[s_i])
+                    valid_meta.append((ckpt, r_seed, float(np.mean(th_bank[s_i, :, 0] > thresh_A))))
+
+        if all_lz_valid:
+            lz_batch = np.stack(all_lz_valid, axis=0)
+            metrics_list = theoph_evaluate_tilt_metrics_batched(lz_batch, ref, pre)
+        else:
+            metrics_list = []
+        wall_eval_per = (time.perf_counter() - t0_eval) / max(len(metrics_list), 1)
+        m_iter = iter(zip(valid_meta, metrics_list))
+        m_map: Dict[Tuple[int, int], Dict[str, float]] = {}
+        for (ckpt, r_seed, b_frac), m_dict in m_iter:
+            m_dict["bank_frac_A"] = b_frac
+            m_map[(ckpt, r_seed)] = m_dict
+
+        for ckpt in DEFAULT_CHECKPOINTS:
+            for r_seed in snap_cache[ckpt]:
+                row = by_ckpt_seed[(ckpt, r_seed)]
+                if not bool(row["failed"]):
+                    row.update(m_map[(ckpt, r_seed)])
+                row["wall_s_eval"] = wall_eval_per
+                try:
+                    t_dict = json.loads(row["tunables"])
+                except Exception:
+                    t_dict = {}
+                t_dict["ref_grid"] = REF_GRID_TAG
+                row["tunables"] = json.dumps(t_dict)
+                updated_rows.append(row)
+        return updated_rows
+
+    for ckpt in DEFAULT_CHECKPOINTS:
+        snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_{mode}_{method}_{variant}_N{N}_t{ckpt}.npz"
+        with np.load(snap_p) as zf:
+            seeds = [int(s) for s in zf["run_seeds"]]
+            log_z_ckpt = np.asarray(zf["log_z"], dtype=np.float64)
+            cloud_thin = np.asarray(zf["cloud_thinned"], dtype=np.float64)
+
+        valid_indices = [
+            s_i for s_i, r_seed in enumerate(seeds)
+            if not bool(by_ckpt_seed[(ckpt, r_seed)]["failed"])
+        ]
+        t0_eval = time.perf_counter()
+        if valid_indices:
+            valid_metrics = theoph_evaluate_cloud_metrics_batched(
+                cloud_thin[valid_indices],
+                log_z_ckpt[valid_indices],
+                ref,
+                pre,
+                model,
+            )
+        else:
+            valid_metrics = []
+        wall_eval_per = (time.perf_counter() - t0_eval) / max(len(valid_metrics), 1)
+        v_iter = iter(valid_metrics)
+
+        for s_i, r_seed in enumerate(seeds):
+            row = by_ckpt_seed[(ckpt, r_seed)]
+            if not bool(row["failed"]):
+                m = next(v_iter)
+                row.update(m)
+            row["wall_s_eval"] = wall_eval_per
+            try:
+                t_dict = json.loads(row["tunables"])
+            except Exception:
+                t_dict = {}
+            t_dict["ref_grid"] = REF_GRID_TAG
+            row["tunables"] = json.dumps(t_dict)
+            updated_rows.append(row)
+
+    return updated_rows
+
+
 def step2_n1_and_efp_ula(stage0: Dict[str, Any]) -> pd.DataFrame:
-    print("\n=== [Step 2] Running N=1 across all methods & EFP-ULA at h=2^-7 across N in {1..32} ===")
+    print("\n=== [Step 2] WGF at h=2^-7, Re-evaluating all stored snapshots on GL reference & Unified W1 ===")
     h_tuning_path = RESULTS_DIR / "exp_theoph_tuning_h.json"
     if h_tuning_path.exists():
         with open(h_tuning_path, "r") as f:
@@ -184,98 +332,92 @@ def step2_n1_and_efp_ula(stage0: Dict[str, Any]) -> pd.DataFrame:
     else:
         h_tuning = {}
 
-    # Ensure N=1 ULA step size is tuned for WGF
-    updated_h = False
-    for tier in ("bateman", "mm_ode"):
-        for N in THEOPH_N_GRID:
-            key_h = f"{tier}_pointwise_N{N}"
-            if key_h not in h_tuning:
-                t_h0 = time.perf_counter()
-                res_h = tune_theoph_ula_step(tier=tier, mode="pointwise", N=N, T=20000)
-                h_tuning[key_h] = res_h
-                updated_h = True
-                print(
-                    f"  [tune h] {key_h:22s}: selected h = {res_h['selected_h']:.6g} "
-                    f"(2^{int(round(math.log2(res_h['selected_h'])))}), "
-                    f"largest_stable = {res_h['largest_stable_h']:.6g} ({time.perf_counter() - t_h0:.1f}s)"
-                )
-    if updated_h:
-        with open(h_tuning_path, "w") as f:
-            json.dump(h_tuning, f, indent=2)
-
     csv_path = RESULTS_DIR / "exp_theoph_results.csv"
     if csv_path.exists():
         df = pd.read_csv(csv_path)
     else:
         df = pd.DataFrame()
 
-    # Relabel old EFP-ULA rows that did NOT use h = 2^-7 from variant="main" to variant="wgf_h"
+    # 1. Relabel old WGF variant="main" rows (and snapshots) to variant="tuned_V"
     if not df.empty:
-        is_efp_ula_main = (df["method"] == "EFP-ULA") & (df["variant"] == "main")
-        if is_efp_ula_main.any():
-            def _check_old_h(tun_str: str) -> bool:
-                try:
-                    d = json.loads(tun_str)
-                    return abs(float(d.get("ula_h", 0.0)) - EFP_ULA_FIXED_H) > 1e-9
-                except Exception:
-                    return True
-
-            old_mask = is_efp_ula_main & df["tunables"].apply(_check_old_h)
-            n_relabeled = int(old_mask.sum())
-            if n_relabeled > 0:
-                print(f"  Relabeling {n_relabeled} previous EFP-ULA rows (h=WGF) to variant='wgf_h'...")
-                df.loc[old_mask, "variant"] = "wgf_h"
-                df.to_csv(csv_path, index=False)
-
-    all_rows = df.to_dict("records") if not df.empty else []
-    done_cells = set(
-        zip(df["tier"], df["mode"], df["method"], df["N"], df["variant"])
-    ) if not df.empty else set()
+        is_wgf_main = (df["method"] == "WGF") & (df["variant"] == "main")
+        if is_wgf_main.any():
+            n_wgf_rel = int(is_wgf_main.sum())
+            print(f"  Relabeling {n_wgf_rel} previous WGF rows (V-tuned h) from variant='main' to variant='tuned_V'...")
+            df.loc[is_wgf_main, "variant"] = "tuned_V"
+            df.to_csv(csv_path, index=False)
 
     for tier in ("bateman", "mm_ode"):
         for N in THEOPH_N_GRID:
-            wgf_h = float(h_tuning[f"{tier}_pointwise_N{N}"]["selected_h"])
+            for ckpt in DEFAULT_CHECKPOINTS:
+                old_snap = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_WGF_main_N{N}_t{ckpt}.npz"
+                new_snap = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_WGF_tuned_V_N{N}_t{ckpt}.npz"
+                if old_snap.exists() and not new_snap.exists():
+                    old_snap.rename(new_snap)
+
+    # 2. Build list of all target (tier, mode, method, variant, N, ula_h) cells to maintain in CSV
+    for tier in ("bateman", "mm_ode"):
+        model, _, ref, pre = make_theoph_model_and_ref(tier=tier, mode="pointwise")
+
+        cells_to_process: List[Tuple[str, str, int, float]] = []
+        for N in THEOPH_N_GRID:
+            wgf_tuned_h = float(h_tuning[f"{tier}_pointwise_N{N}"]["selected_h"])
             for method in THEOPH_METHODS:
-                cell_key = (tier, "pointwise", method, int(N), "main")
-                # Check if we also need to refresh snapshot for §1 (seed 10 at N in {1, 2, 8, 32})
-                need_tail_refresh = False
-                if N in FOLLOWUP_N_BANDS and method in ("EFP", "EFP-MEADS", "WGF", "2026-HMC-MEADS"):
-                    snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_main_N{N}_t20000.npz"
-                    if not snap_p.exists():
-                        need_tail_refresh = True
-                    else:
-                        with np.load(snap_p) as zf:
-                            seeds_in_snap = list(zf["run_seeds"])
-                            if 10 not in seeds_in_snap:
-                                need_tail_refresh = True
-                            if method in ("WGF", "2026-HMC-MEADS") and "tail_1000xN" not in zf:
-                                need_tail_refresh = True
+                if method == "WGF":
+                    cells_to_process.append(("WGF", "h_2m7", int(N), WGF_FIXED_H))
+                    cells_to_process.append(("WGF", "tuned_V", int(N), wgf_tuned_h))
+                elif method == "EFP-ULA":
+                    cells_to_process.append(("EFP-ULA", "main", int(N), EFP_ULA_FIXED_H))
+                    if int(N) in (2, 4, 8, 16):
+                        cells_to_process.append(("EFP-ULA", "wgf_h", int(N), wgf_tuned_h))
+                else:
+                    cells_to_process.append((method, "main", int(N), wgf_tuned_h))
 
-                if cell_key in done_cells and not need_tail_refresh:
-                    continue
+        for method, variant, N, h_use in cells_to_process:
+            mask_cell = (
+                (df["tier"] == tier)
+                & (df["mode"] == "pointwise")
+                & (df["method"] == method)
+                & (df["variant"] == variant)
+                & (df["N"] == N)
+            ) if not df.empty else pd.Series([], dtype=bool)
+            cell_df = df[mask_cell] if not df.empty else pd.DataFrame()
 
-                h_use = EFP_ULA_FIXED_H if method == "EFP-ULA" else wgf_h
-                t_c = time.perf_counter()
-                if cell_key in done_cells and need_tail_refresh:
-                    print(f"  [refresh snapshot w/ tail_1000xN & all 10 seeds] {tier:7s} N={N:2d} {method:15s}")
-                    # Remove existing rows for this cell so we don't duplicate
-                    all_rows = [
-                        r for r in all_rows
-                        if not (
-                            r["tier"] == tier
-                            and r["mode"] == "pointwise"
-                            and r["method"] == method
-                            and int(r["N"]) == int(N)
-                            and r["variant"] == "main"
-                        )
-                    ]
+            # Check if already evaluated on GL_240x80x80_ka3
+            already_gl = False
+            if len(cell_df) == len(EVAL_SEEDS) * len(DEFAULT_CHECKPOINTS):
+                try:
+                    t0_dict = json.loads(str(cell_df.iloc[0]["tunables"]))
+                    already_gl = (t0_dict.get("ref_grid") == REF_GRID_TAG)
+                except Exception:
+                    already_gl = False
 
+            has_snaps = _cell_has_complete_snapshots(tier, "pointwise", method, variant, N)
+            if already_gl and has_snaps:
+                continue
+
+            t_c = time.perf_counter()
+            if has_snaps and len(cell_df) == len(EVAL_SEEDS) * len(DEFAULT_CHECKPOINTS):
+                updated_rows = _reevaluate_cell_from_snapshots(
+                    cell_df.to_dict("records"), tier, "pointwise", method, variant, N, ref, pre, model
+                )
+                df = pd.concat([df[~mask_cell], pd.DataFrame(updated_rows)], ignore_index=True)
+                df.to_csv(csv_path, index=False)
+                f_rows = [r for r in updated_rows if r["checkpoint"] == 20000 and not r["failed"]]
+                mean_V = float(np.mean([r["V"] for r in f_rows])) if f_rows else float("nan")
+                mean_G = float(np.mean([r["G_bar"] for r in f_rows])) if f_rows else float("nan")
+                mean_W1 = float(np.mean([r["W1_ka"] for r in f_rows])) if f_rows else float("nan")
+                print(
+                    f"  [re-eval GL] {tier:7s} N={N:2d} {method:15s} ({variant:7s}, h={h_use:.5g}): "
+                    f"V={mean_V:.3e}, G_bar={mean_G:.3e}, W1_ka={mean_W1:.4f} ({time.perf_counter() - t_c:.2f}s)"
+                )
+            else:
                 rows = run_theoph_cell(
                     tier=tier,
                     method=method,
                     N=N,
                     mode="pointwise",
-                    variant="main",
+                    variant=variant,
                     run_seeds=EVAL_SEEDS,
                     T=20000,
                     checkpoints=DEFAULT_CHECKPOINTS,
@@ -285,9 +427,15 @@ def step2_n1_and_efp_ula(stage0: Dict[str, Any]) -> pd.DataFrame:
                     p_J=0.2,
                     save_snapshots=True,
                 )
-                all_rows.extend(rows)
-                done_cells.add(cell_key)
-                pd.DataFrame(all_rows).to_csv(csv_path, index=False)
+                for r in rows:
+                    t_dict = json.loads(r["tunables"])
+                    t_dict["ref_grid"] = REF_GRID_TAG
+                    r["tunables"] = json.dumps(t_dict)
+                if not df.empty:
+                    df = pd.concat([df[~mask_cell], pd.DataFrame(rows)], ignore_index=True)
+                else:
+                    df = pd.DataFrame(rows)
+                df.to_csv(csv_path, index=False)
 
                 f_rows = [r for r in rows if r["checkpoint"] == 20000]
                 ok_rows = [r for r in f_rows if not r["failed"]]
@@ -297,17 +445,17 @@ def step2_n1_and_efp_ula(stage0: Dict[str, Any]) -> pd.DataFrame:
                 mean_W1 = float(np.mean([r["W1_ka"] for r in ok_rows])) if ok_rows else float("nan")
                 mean_wall = float(np.mean([r["wall_clock_s"] for r in f_rows]))
                 print(
-                    f"  [main] {tier:7s} N={N:2d} {method:15s} (h={h_use:.5g}): "
+                    f"  [run+GL]     {tier:7s} N={N:2d} {method:15s} ({variant:7s}, h={h_use:.5g}): "
                     f"V={mean_V:.3e}, G_bar={mean_G:.3e}, W1_ka={mean_W1:.4f}, "
                     f"fails={n_fail}/10, wall={mean_wall:.2f}s/seed (total {time.perf_counter() - t_c:.1f}s)"
                 )
 
-    df_all = pd.DataFrame(all_rows)
-    df_all.to_csv(csv_path, index=False)
-    measure_meads_warmup_timing(df_all)
-    generate_theoph_figures(df_all, stage0)
-    write_theoph_summary(df_all, stage0, h_tuning)
-    return df_all
+    df.to_csv(csv_path, index=False)
+    measure_meads_warmup_timing(df)
+    stage0 = step1_stage0()
+    generate_theoph_figures(df, stage0)
+    write_theoph_summary(df, stage0, h_tuning)
+    return df
 
 
 # ---------------------------------------------------------------------------
@@ -432,7 +580,7 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
     ref_dose = 4.58
     t_grid = np.linspace(0.05, 25.0, 200)
     win_1_4 = (t_grid >= 1.0) & (t_grid <= 4.0)
-    thresh_A = math.log(1.8)
+    thresh_A = math.log(3.0)
 
     export_dict: Dict[str, np.ndarray] = {"t_grid": t_grid, "ref_dose": np.array(ref_dose)}
     summary_rows: List[Dict[str, Any]] = []
@@ -451,39 +599,82 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
     for tier in ("bateman", "mm_ode"):
         model, ds, ref, pre = make_theoph_model_and_ref(tier=tier, mode="pointwise")
         sigma_obs = float(ds["sigma_obs"])
-        theta_grid = pre["theta_grid"]      # (64000, 3)
-        log_w_grid = pre["log_w"]           # (64000,)
-        phi_grid = pre["Phi"]               # (64000, 120)
+        theta_grid = pre["theta_grid"]      # (M_gl, 3)
+        log_w_grid = pre["log_w"]           # (M_gl,)
+        phi_grid = pre["Phi"]               # (M_gl, 120)
         lam_val = float(pre["lam"])
         d_feat = int(phi_grid.shape[1])
-        q_star = ref["wq_star"]             # (64000,)
+        q_star = ref["wq_star"]             # (M_gl,)
+        grid_shape = tuple(int(x) for x in pre.get("grid_shape", np.array([240, 80, 80])))
 
-        # Precompute structural curves on the 64,000 quadrature nodes
+        def _gl_exact_marginals_1d(q_flat: np.ndarray) -> List[np.ndarray]:
+            q_3d = q_flat.reshape(grid_shape)
+            p_1d = [
+                np.sum(q_3d, axis=(1, 2)),
+                np.sum(q_3d, axis=(0, 2)),
+                np.sum(q_3d, axis=(0, 1)),
+            ]
+            return [
+                np.interp(
+                    th_grids[j],
+                    pre["nodes_1d"][j],
+                    p_1d[j] / pre["gl_dx_1d"][j],
+                    left=0.0,
+                    right=0.0,
+                )
+                for j in range(3)
+            ]
+
+        # Precompute q_z for all 8 dual runs first so we only evaluate c_quad on active nodes (q > 1e-10)
+        dual_snaps: Dict[Tuple[str, int], Dict[str, np.ndarray]] = {}
+        active_mask = q_star > 1e-10
+        for N in FOLLOWUP_N_BANDS:
+            for method in ("EFP", "EFP-MEADS"):
+                snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_main_N{N}_t20000.npz"
+                with np.load(snap_p) as zf:
+                    seeds = list(zf["run_seeds"])
+                    s_idx = seeds.index(10)
+                    log_z_T = np.asarray(zf["log_z"][s_idx], dtype=np.float64)
+                    z_T = np.asarray(zf["z"][s_idx], dtype=np.float64)
+                    theta_bank = np.asarray(zf["theta_bank"][s_idx], dtype=np.float64)
+                eta_T = (lam_val / float(d_feat)) * np.exp(-log_z_T)
+                log_q_unnorm = log_w_grid + (phi_grid @ eta_T)
+                log_q_z = log_q_unnorm - float(logsumexp(log_q_unnorm))
+                q_z = np.exp(log_q_z)
+                active_mask = active_mask | (q_z > 1e-10)
+                dual_snaps[(method, N)] = {
+                    "log_z_T": log_z_T,
+                    "z_T": z_T,
+                    "theta_bank": theta_bank,
+                    "q_z": q_z,
+                }
+
+        theta_active = theta_grid[active_mask]
         if tier == "bateman":
-            ka = np.exp(theta_grid[:, 0:1])
-            ke = np.exp(theta_grid[:, 1:2])
-            V_vol = np.exp(theta_grid[:, 2:3])
+            ka = np.exp(theta_active[:, 0:1])
+            ke = np.exp(theta_active[:, 1:2])
+            V_vol = np.exp(theta_active[:, 2:3])
             t_row = t_grid[None, :]
-            c_quad = (ref_dose * ka / (V_vol * (ka - ke))) * (np.exp(-ke * t_row) - np.exp(-ka * t_row))
+            c_quad_active = (ref_dose * ka / (V_vol * (ka - ke))) * (np.exp(-ke * t_row) - np.exp(-ka * t_row))
             mm_curve_fn = None
         else:
             mm_curve_fn = _make_mm_ode_grid_curve_fn(t_grid, ref_dose, float(ds["gamma_mm"]))
             c_chunks = []
-            for start in range(0, theta_grid.shape[0], 8000):
-                th_b = jnp.asarray(theta_grid[start : start + 8000], dtype=jnp.float64)
+            for start in range(0, theta_active.shape[0], 16000):
+                th_b = jnp.asarray(theta_active[start : start + 16000], dtype=jnp.float64)
                 c_chunks.append(np.asarray(mm_curve_fn(th_b), dtype=np.float64))
-            c_quad = np.concatenate(c_chunks, axis=0)
+            c_quad_active = np.concatenate(c_chunks, axis=0)
 
-        struct_q_star = _weighted_quantiles_2d(c_quad, q_star, quantiles=(0.05, 0.50, 0.95))
-        pred_q_star = _compute_predictive_quantiles_from_particles(c_quad, q_star, sigma_obs)
+        q_star_active = q_star[active_mask]
+        q_star_active = q_star_active / np.sum(q_star_active)
+        struct_q_star = _weighted_quantiles_2d(c_quad_active, q_star_active, quantiles=(0.05, 0.50, 0.95))
+        pred_q_star = _compute_predictive_quantiles_from_particles(c_quad_active, q_star_active, sigma_obs)
         w_star_A = float(np.sum(q_star[theta_grid[:, 0] > thresh_A]))
         width_star_mean = float(np.mean(struct_q_star[2, win_1_4] - struct_q_star[0, win_1_4]))
         width_star_peak = float(np.max(struct_q_star[2, win_1_4] - struct_q_star[0, win_1_4]))
 
-        # Exact Q* marginals via weighted KDE
-        kde_star = [
-            _weighted_kde_1d(th_grids[j], theta_grid[:, j], q_star, bws[j]) for j in range(3)
-        ]
+        # Exact Q* marginals directly from the GL 1-D marginal density (smooth, zero KDE grid artifact)
+        kde_star = _gl_exact_marginals_1d(q_star)
 
         # Rescaled subject curves
         subj_doses = np.asarray(ds["subject_dose"], dtype=np.float64)
@@ -509,7 +700,7 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                 "tier": tier,
                 "method": "Q* (exact)",
                 "N": 0,
-                "representation": "quadrature_40^3",
+                "representation": "GL_240x80x80",
                 "w_A": w_star_A,
                 "w_A_err": 0.0,
                 "struct_90_width_mean_1_4h": width_star_mean,
@@ -520,27 +711,21 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
         for N in FOLLOWUP_N_BANDS:
             # 1. Dual methods: EFP and EFP-MEADS
             for method in ("EFP", "EFP-MEADS"):
-                snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_main_N{N}_t20000.npz"
-                with np.load(snap_p) as zf:
-                    seeds = list(zf["run_seeds"])
-                    s_idx = seeds.index(10)
-                    log_z_T = np.asarray(zf["log_z"][s_idx], dtype=np.float64)      # (120,)
-                    z_T = np.asarray(zf["z"][s_idx], dtype=np.float64)              # (120,)
-                    theta_bank = np.asarray(zf["theta_bank"][s_idx], dtype=np.float64)  # (N, 3)
+                d_snap = dual_snaps[(method, N)]
+                log_z_T = d_snap["log_z_T"]
+                z_T = d_snap["z_T"]
+                theta_bank = d_snap["theta_bank"]
+                q_z = d_snap["q_z"]
 
                 prefix = f"{tier}_{method}_N{N}_seed10"
                 export_dict[f"{prefix}_z_T"] = z_T
                 export_dict[f"{prefix}_log_z_T"] = log_z_T
                 export_dict[f"{prefix}_theta_bank"] = theta_bank
 
-                # Evaluate tilt Q_{z_T} on the 40^3 grid: q_z(theta) propto pi(theta) exp((lam/d) sum_i phi_i(theta)/z_{T,i})
-                eta_T = (lam_val / float(d_feat)) * np.exp(-log_z_T)
-                log_q_unnorm = log_w_grid + (phi_grid @ eta_T)
-                log_q_z = log_q_unnorm - float(logsumexp(log_q_unnorm))
-                q_z = np.exp(log_q_z)
-
-                struct_q = _weighted_quantiles_2d(c_quad, q_z, quantiles=(0.05, 0.50, 0.95))
-                pred_q = _compute_predictive_quantiles_from_particles(c_quad, q_z, sigma_obs)
+                q_z_active = q_z[active_mask]
+                q_z_active = q_z_active / np.sum(q_z_active)
+                struct_q = _weighted_quantiles_2d(c_quad_active, q_z_active, quantiles=(0.05, 0.50, 0.95))
+                pred_q = _compute_predictive_quantiles_from_particles(c_quad_active, q_z_active, sigma_obs)
                 w_A = float(np.sum(q_z[theta_grid[:, 0] > thresh_A]))
                 w_mean = float(np.mean(struct_q[2, win_1_4] - struct_q[0, win_1_4]))
                 w_peak = float(np.max(struct_q[2, win_1_4] - struct_q[0, win_1_4]))
@@ -571,9 +756,7 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                     "w_peak": w_peak,
                 }
                 marginals_cache[(tier, method, N)] = {
-                    "kde": [
-                        _weighted_kde_1d(th_grids[j], theta_grid[:, j], q_z, bws[j]) for j in range(3)
-                    ]
+                    "kde": _gl_exact_marginals_1d(q_z)
                 }
                 summary_rows.append(
                     {
@@ -601,9 +784,10 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                         }
                     )
 
-            # 2. Cloud methods: WGF and 2026-HMC-MEADS (pooled trajectory 10001..20000 thinned by 10 -> 1000*N points)
+            # 2. Cloud methods: WGF (h_2m7) and 2026-HMC-MEADS (main)
             for method in ("WGF", "2026-HMC-MEADS"):
-                snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_main_N{N}_t20000.npz"
+                var_cloud = "h_2m7" if method == "WGF" else "main"
+                snap_p = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_{var_cloud}_N{N}_t20000.npz"
                 with np.load(snap_p) as zf:
                     seeds = list(zf["run_seeds"])
                     s_idx = seeds.index(10)
@@ -670,20 +854,19 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
 
     # -----------------------------------------------------------------------
     # Plot `figures/theoph/fig_theoph_bands_runs.{pdf,png}`
-    # 5 rows (Row 0: EFP tilt + dashed N-atom bank, Row 1: EFP-MEADS tilt,
-    #         Row 2: 2026-HMC-MEADS pooled tail, Row 3: WGF pooled tail, Row 4: Exact Q*)
+    # 4 rows (Row 0: EFP tilt + dashed N-atom bank, Row 1: EFP-MEADS tilt,
+    #         Row 2: 2026-HMC-MEADS pooled tail, Row 3: WGF pooled tail)
     # x 8 columns (Cols 0..3: Bateman N in {1,2,8,32}; Cols 4..7: MM-ODE N in {1,2,8,32})
-    # Identical y-limits [-0.5, 13.5] everywhere, each method in its own subfigure row!
+    # Exact Q* 5-95% structural band edges overlaid as black dotted reference on every panel.
     # -----------------------------------------------------------------------
-    fig_b = plt.figure(figsize=(23.0, 14.8))
-    gs_b = fig_b.add_gridspec(5, 8, hspace=0.42, wspace=0.22)
+    fig_b = plt.figure(figsize=(23.0, 12.2))
+    gs_b = fig_b.add_gridspec(4, 8, hspace=0.42, wspace=0.22)
 
     row_specs = [
         ("EFP", "EFP Tilt $Q_{z_T}$", "#1f77b4"),
         ("EFP-MEADS", "EFP-MEADS Tilt $Q_{z_T}$", "#8c564b"),
         ("2026-HMC-MEADS", "2026-HMC-MEADS Tail", "#d62728"),
-        ("WGF", "WGF Tail", "#ff7f0e"),
-        ("Q*", "Exact Reference $Q^*$", "#2ca02c"),
+        ("WGF", "WGF Tail ($h=2^{-7}$)", "#ff7f0e"),
     ]
 
     for t_idx, (tier, tier_label) in enumerate([("bateman", "Bateman"), ("mm_ode", "MM-ODE")]):
@@ -707,19 +890,12 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                         label="12 subjects (rescaled)" if s == 0 else None,
                     )
 
-                if m_key == "Q*":
-                    sq = tref["struct_q_star"]
-                    pq = tref["pred_q_star"]
-                    w_A = tref["w_star_A"]
-                    w_m90 = tref["width_star_mean"]
-                    struct_bank = None
-                else:
-                    bc = bands_cache[(tier, m_key, N)]
-                    sq = bc["struct_q"]
-                    pq = bc["pred_q"]
-                    w_A = bc["w_A"]
-                    w_m90 = bc["w_mean"]
-                    struct_bank = bc.get("struct_bank", None)
+                bc = bands_cache[(tier, m_key, N)]
+                sq = bc["struct_q"]
+                pq = bc["pred_q"]
+                w_A = bc["w_A"]
+                w_m90 = bc["w_mean"]
+                struct_bank = bc.get("struct_bank", None)
 
                 ax.fill_between(
                     t_grid,
@@ -739,18 +915,17 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                 )
                 ax.plot(t_grid, sq[1], color=color, lw=1.9, label="Median $C(t; \\theta, \\bar{D})$")
 
-                # Overlay exact Q* 5-95% structural band edges as thin black dotted reference on run rows
-                if m_key != "Q*":
-                    ax.plot(t_grid, tref["struct_q_star"][0], color="k", ls=":", lw=0.95, alpha=0.75)
-                    ax.plot(
-                        t_grid,
-                        tref["struct_q_star"][2],
-                        color="k",
-                        ls=":",
-                        lw=0.95,
-                        alpha=0.75,
-                        label="Exact $Q^*$ 5–95% struct.",
-                    )
+                # Overlay exact Q* 5-95% structural band edges as thin black dotted reference
+                ax.plot(t_grid, tref["struct_q_star"][0], color="k", ls=":", lw=0.95, alpha=0.75)
+                ax.plot(
+                    t_grid,
+                    tref["struct_q_star"][2],
+                    color="k",
+                    ls=":",
+                    lw=0.95,
+                    alpha=0.75,
+                    label="Exact $Q^*$ 5–95% struct.",
+                )
 
                 # On the EFP row, also draw the N-atom bank 5-95% structural quantiles as thin dashed lines
                 if m_key == "EFP" and struct_bank is not None:
@@ -774,28 +949,26 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
 
                 ax.set_xlim(0.0, 25.0)
                 ax.set_ylim(-0.5, 13.5)
-                if m_key == "Q*":
-                    ax.set_title(
-                        f"{tier_label}: Exact $Q^*$\n$w^*(A)={w_A:.3f}$, w90={w_m90:.2f}",
-                        fontsize=8.6,
-                    )
-                else:
-                    ax.set_title(
-                        f"{tier_label} $N={N}$: {m_key}\n$w(A)={w_A:.3f}$, w90={w_m90:.2f}",
-                        fontsize=8.6,
-                    )
-                if r_i == 4:
+                ax.set_title(
+                    f"{tier_label} $N={N}$: {m_key}\n$w(A)={w_A:.3f}$, mean [1,4]h w90={w_m90:.2f}",
+                    fontsize=8.2,
+                )
+                if r_i == 3:
                     ax.set_xlabel("Time $t$ (hours)", fontsize=8.5)
                 if col == 0:
                     ax.set_ylabel(f"{m_label}\nConc. (mg/L)", fontsize=8.5)
                 ax.grid(True, ls=":", alpha=0.4)
-                if col == 0 and r_i in (0, 2, 4):
+                if col == 0 and r_i in (0, 2):
                     ax.legend(loc="upper right", fontsize=6.2, framealpha=0.9)
 
+    b_ref = tier_refs["bateman"]
+    m_ref = tier_refs["mm_ode"]
     fig_b.suptitle(
-        "Fitted Predictive & Structural Bands Directly From Run Outputs at $T=20,000$ (`seed = 10`, $N \\in \\{1, 2, 8, 32\\}$) vs. Exact $Q^*$",
-        fontsize=12.5,
-        y=0.935,
+        "Fitted Predictive & Structural Bands From Run Outputs at $T=20,000$ (`seed = 10`, $N \\in \\{1, 2, 8, 32\\}$) vs. Exact $Q^*$ "
+        f"(Bateman $Q^*$: $w^*(A)={b_ref['w_star_A']:.3f}$, w90={b_ref['width_star_mean']:.2f}; "
+        f"MM-ODE $Q^*$: $w^*(A)={m_ref['w_star_A']:.3f}$, w90={m_ref['width_star_mean']:.2f})",
+        fontsize=11.5,
+        y=0.94,
     )
     fig_b.savefig(FIGURES_DIR / "fig_theoph_bands_runs.pdf", bbox_inches="tight")
     fig_b.savefig(FIGURES_DIR / "fig_theoph_bands_runs.png", bbox_inches="tight")
@@ -817,7 +990,7 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
         ("EFP", "#1f77b4", "-", 1.9, "EFP ($Q_{z_T}$)"),
         ("EFP-MEADS", "#8c564b", "--", 1.7, "EFP-MEADS ($Q_{z_T}$)"),
         ("2026-HMC-MEADS", "#d62728", "-.", 1.7, "2026-HMC-MEADS (tail)"),
-        ("WGF", "#ff7f0e", ":", 1.8, "WGF (tail)"),
+        ("WGF", "#ff7f0e", ":", 1.8, "WGF (tail, $h=2^{-7}$)"),
     ]
 
     for t_idx, (tier, tier_label) in enumerate([("bateman", "Bateman"), ("mm_ode", "MM-ODE")]):
@@ -828,13 +1001,13 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
             kde_ref = tref["kde_star"][p_idx]
             for c_i, N in enumerate(FOLLOWUP_N_BANDS):
                 ax = fig_m.add_subplot(gs_m[row, c_i])
-                ax.fill_between(xg, 0.0, kde_ref, color="0.75", alpha=0.45, label="Exact $Q^*$")
+                ax.fill_between(xg, 0.0, kde_ref, color="0.75", alpha=0.45, label="Exact $Q^*$ (GL)")
                 ax.plot(xg, kde_ref, color="k", lw=1.4, ls="-")
                 for m_key, col_c, ls_c, lw_c, lbl in m_styles:
                     kde_m = marginals_cache[(tier, m_key, N)]["kde"][p_idx]
                     ax.plot(xg, kde_m, color=col_c, ls=ls_c, lw=lw_c, label=lbl)
                 if p_idx == 0:
-                    ax.axvline(thresh_A, color="0.35", ls=":", lw=1.0, label="$k_a = 1.8$ split")
+                    ax.axvline(thresh_A, color="0.35", ls=":", lw=1.0, label="$k_a = 3.0$ split")
                 ax.set_title(f"{tier_label} ($N={N}$): {param_labels[p_idx]}", fontsize=9.0)
                 if row in (2, 5):
                     ax.set_xlabel(param_labels[p_idx], fontsize=8.5)
@@ -845,7 +1018,7 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
                     ax.legend(loc="upper left", fontsize=6.8, framealpha=0.9)
 
     fig_m.suptitle(
-        "Marginal Parameter Densities of Fitted Run Outputs at $T=20,000$ (`seed = 10`, $N \\in \\{1, 2, 8, 32\\}$) vs. Exact $Q^*$",
+        "Marginal Parameter Densities of Fitted Run Outputs at $T=20,000$ (`seed = 10`, $N \\in \\{1, 2, 8, 32\\}$) vs. Exact $Q^*$ (GL)",
         fontsize=12.2,
         y=0.935,
     )
@@ -859,20 +1032,27 @@ def step3_fitted_runs_bands_and_marginals() -> pd.DataFrame:
 # Step 4: §4 Leave-One-Subject-Out (LOSO, Bateman 12 folds)
 # ---------------------------------------------------------------------------
 def step4_loso() -> pd.DataFrame:
-    print("\n=== [Step 4] Running 12-Fold Leave-One-Subject-Out (LOSO) on Bateman (d=110) ===")
+    print("\n=== [Step 4] Running 12-Fold Leave-One-Subject-Out (LOSO) on Bateman (d=110, GL ref, WGF h=2^-7) ===")
     loso_csv = RESULTS_DIR / "theoph_loso_results.csv"
-    if loso_csv.exists():
-        df_loso = pd.read_csv(loso_csv)
-        # Verify all expected rows exist (12 folds * (4 quad + 4 N * 6 methods) = 336 rows)
-        if len(df_loso) >= 336:
-            print(f"  Loaded existing complete LOSO results ({len(df_loso)} rows) from {loso_csv}")
-        else:
-            df_loso = run_loso_all_methods()
-    else:
+    loso_sum_path = RESULTS_DIR / "theoph_loso_summary.json"
+    need_rerun = True
+    if loso_csv.exists() and loso_sum_path.exists():
+        try:
+            with open(loso_sum_path, "r") as f:
+                s_old = json.load(f)
+            if isinstance(s_old, list) and len(s_old) > 0 and "diff_vs_Qstar_mean" in s_old[0]:
+                df_loso = pd.read_csv(loso_csv)
+                if len(df_loso) >= 336:
+                    print(f"  Loaded existing GL-evaluated LOSO results ({len(df_loso)} rows) from {loso_csv}")
+                    need_rerun = False
+        except Exception:
+            need_rerun = True
+
+    if need_rerun:
         df_loso = run_loso_all_methods()
 
     summary_rows = summarize_loso(df_loso)
-    with open(RESULTS_DIR / "theoph_loso_summary.json", "w") as f:
+    with open(loso_sum_path, "w") as f:
         json.dump(summary_rows, f, indent=2)
 
     # Plot `figures/theoph/fig_theoph_loso.{pdf,png}`:
@@ -967,46 +1147,109 @@ def step4_loso() -> pd.DataFrame:
 # Step 5: §3 Large-N Sweep (N in {64, 128, 256, 512, 1024}, seeds 10..12)
 # ---------------------------------------------------------------------------
 def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
-    print("\n=== [Step 5] Running Large-N Sweep N in {64, 128, 256, 512, 1024} (seeds 10, 11, 12) ===")
+    print("\n=== [Step 5] Running Large-N Sweep N in {64, 128, 256, 512, 1024} (seeds 10, 11, 12, GL ref) ===")
     large_csv = RESULTS_DIR / "theoph_large_N_results.csv"
     if large_csv.exists():
         df_large = pd.read_csv(large_csv)
-        large_rows = df_large.to_dict("records")
-        done_large = set(zip(df_large["tier"], df_large["method"], df_large["N"]))
-        print(f"  Loaded {len(large_rows)} existing large-N rows ({len(done_large)} cells).")
     else:
-        large_rows = []
-        done_large = set()
+        df_large = pd.DataFrame()
 
     # For WGF at N >= 64, use the N=32 tuned step size (2^-7 = 0.0078125 on both tiers)
     wgf_large_h = 2.0 ** (-7)
 
     for tier in ("bateman", "mm_ode"):
+        model, _, ref, pre = make_theoph_model_and_ref(tier=tier, mode="pointwise")
         for N in LARGE_N_GRID:
             for method in LARGE_N_METHODS:
-                if (tier, method, int(N)) in done_large:
-                    print(f"  [skip cached large-N] {tier:7s} N={N:4d} {method:15s}")
+                mask_cell = (
+                    (df_large["tier"] == tier)
+                    & (df_large["method"] == method)
+                    & (df_large["N"] == int(N))
+                ) if not df_large.empty else pd.Series([], dtype=bool)
+                cell_df = df_large[mask_cell] if not df_large.empty else pd.DataFrame()
+
+                already_gl = False
+                if len(cell_df) == len(LARGE_N_SEEDS) * 2:
+                    try:
+                        t0_dict = json.loads(str(cell_df.iloc[0]["tunables"]))
+                        already_gl = (t0_dict.get("ref_grid") == REF_GRID_TAG)
+                    except Exception:
+                        already_gl = False
+
+                snap_10k = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_large_N_N{N}_t10000.npz"
+                snap_20k = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_large_N_N{N}_t20000.npz"
+                has_snaps = snap_10k.exists() and snap_20k.exists()
+
+                if already_gl and has_snaps:
+                    print(f"  [skip cached GL large-N] {tier:7s} N={N:4d} {method:15s}")
                     continue
+
                 t0 = time.perf_counter()
-                rows = run_theoph_cell(
-                    tier=tier,
-                    method=method,
-                    N=N,
-                    mode="pointwise",
-                    variant="large_N",
-                    run_seeds=LARGE_N_SEEDS,
-                    T=20000,
-                    checkpoints=(10000, 20000),
-                    gain_a=2.0,
-                    gain_b=20.0,
-                    ula_h=wgf_large_h,
-                    p_J=0.2,
-                    save_snapshots=False,
-                )
-                large_rows.extend(rows)
-                done_large.add((tier, method, int(N)))
-                pd.DataFrame(large_rows).to_csv(large_csv, index=False)
-                jax.clear_caches()
+                if has_snaps and len(cell_df) == len(LARGE_N_SEEDS) * 2:
+                    is_dual = (method == "EFP")
+                    thresh_A = math.log(3.0)
+                    by_ckpt_seed = {(int(r["checkpoint"]), int(r["seed"])): dict(r) for r in cell_df.to_dict("records")}
+                    rows: List[Dict[str, Any]] = []
+                    for ckpt, snap_p in [(10000, snap_10k), (20000, snap_20k)]:
+                        with np.load(snap_p) as zf:
+                            seeds = [int(s) for s in zf["run_seeds"]]
+                            log_z_ckpt = np.asarray(zf["log_z"], dtype=np.float64)
+                            th_bank = np.asarray(zf["theta_bank"], dtype=np.float64)
+                            cloud_thin = np.asarray(zf["cloud_thinned"], dtype=np.float64) if not is_dual else None
+                        valid_indices = [
+                            s_i for s_i, r_seed in enumerate(seeds)
+                            if not bool(by_ckpt_seed[(ckpt, r_seed)]["failed"])
+                        ]
+                        if valid_indices:
+                            if is_dual:
+                                valid_metrics = theoph_evaluate_tilt_metrics_batched(
+                                    log_z_ckpt[valid_indices], ref, pre
+                                )
+                            else:
+                                valid_metrics = theoph_evaluate_cloud_metrics_batched(
+                                    cloud_thin[valid_indices], log_z_ckpt[valid_indices], ref, pre, model
+                                )
+                        else:
+                            valid_metrics = []
+                        v_iter = iter(valid_metrics)
+                        for s_i, r_seed in enumerate(seeds):
+                            row = by_ckpt_seed[(ckpt, r_seed)]
+                            if not bool(row["failed"]):
+                                m = next(v_iter)
+                                if is_dual:
+                                    m["bank_frac_A"] = float(np.mean(th_bank[s_i, :, 0] > thresh_A))
+                                row.update(m)
+                            t_dict = json.loads(row["tunables"])
+                            t_dict["ref_grid"] = REF_GRID_TAG
+                            row["tunables"] = json.dumps(t_dict)
+                            rows.append(row)
+                else:
+                    rows = run_theoph_cell(
+                        tier=tier,
+                        method=method,
+                        N=N,
+                        mode="pointwise",
+                        variant="large_N",
+                        run_seeds=LARGE_N_SEEDS,
+                        T=20000,
+                        checkpoints=(10000, 20000),
+                        gain_a=2.0,
+                        gain_b=20.0,
+                        ula_h=wgf_large_h,
+                        p_J=0.2,
+                        save_snapshots=True,
+                    )
+                    for r in rows:
+                        t_dict = json.loads(r["tunables"])
+                        t_dict["ref_grid"] = REF_GRID_TAG
+                        r["tunables"] = json.dumps(t_dict)
+                    jax.clear_caches()
+
+                if not df_large.empty:
+                    df_large = pd.concat([df_large[~mask_cell], pd.DataFrame(rows)], ignore_index=True)
+                else:
+                    df_large = pd.DataFrame(rows)
+                df_large.to_csv(large_csv, index=False)
 
                 f_rows = [r for r in rows if r["checkpoint"] == 20000 and not r["failed"]]
                 m_V = float(np.mean([r["V"] for r in f_rows])) if f_rows else float("nan")
@@ -1019,23 +1262,35 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
                     f"wall={m_wall:.2f}s/seed (total {time.perf_counter() - t0:.1f}s)"
                 )
 
-    df_large = pd.DataFrame(large_rows)
     df_large.to_csv(large_csv, index=False)
 
     # Combine N in {1, 2, 4, 8, 16, 32} (seeds 10, 11, 12) from df_main with df_large (N in {64..1024})
-    sub_small = df_main[
+    active_small_mask = (
         (df_main["mode"] == "pointwise")
-        & (df_main["variant"] == "main")
         & (df_main["checkpoint"] == 20000)
-        & (df_main["method"].isin(LARGE_N_METHODS))
         & (df_main["seed"].isin(LARGE_N_SEEDS))
-    ]
+        & (
+            ((df_main["method"].isin(["EFP", "2026-HMC-MEADS"])) & (df_main["variant"] == "main"))
+            | ((df_main["method"] == "WGF") & (df_main["variant"] == "h_2m7"))
+        )
+    )
+    sub_small = df_main[active_small_mask]
     sub_big = df_large[
         (df_large["checkpoint"] == 20000)
         & (df_large["method"].isin(LARGE_N_METHODS))
         & (df_large["seed"].isin(LARGE_N_SEEDS))
     ]
     df_comb = pd.concat([sub_small, sub_big], ignore_index=True)
+
+    # Load old GH40 reference error D_L(z*_GH40, z*_GL) if available
+    conv_path = RESULTS_DIR / "theoph_reference_convergence.json"
+    old_ref_err_by_tier: Dict[str, float] = {"bateman": 3.25e-5, "mm_ode": 3.31e-5}
+    if conv_path.exists():
+        with open(conv_path, "r") as f:
+            conv_data = json.load(f)
+        for tier in ("bateman", "mm_ode"):
+            if tier in conv_data and "D_L_GH40_to_GL_prod" in conv_data[tier]:
+                old_ref_err_by_tier[tier] = float(conv_data[tier]["D_L_GH40_to_GL_prod"])
 
     # Compute log-log slopes on N in {64..1024} (and N in {8..1024}), crossover N matching EFP(N=2), and N*V for EFP
     analysis_summary: Dict[str, Any] = {}
@@ -1047,7 +1302,11 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             "W1_ka": float(efp_n2["W1_ka"].mean()),
             "subpop_wt_err": float(efp_n2["subpop_wt_err"].mean()),
         }
-        tier_info: Dict[str, Any] = {"efp_N2_reference": efp_n2_means, "methods": {}}
+        tier_info: Dict[str, Any] = {
+            "efp_N2_reference": efp_n2_means,
+            "old_gh40_reference_error_V": old_ref_err_by_tier[tier],
+            "methods": {},
+        }
 
         for method in LARGE_N_METHODS:
             m_df = t_df[t_df["method"] == method]
@@ -1102,10 +1361,10 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
     # 7 rows x 6 columns:
     #   Cols 0..2: Bateman (Col 0: EFP, Col 1: WGF, Col 2: 2026-HMC-MEADS)
     #   Cols 3..5: MM-ODE  (Col 3: EFP, Col 4: WGF, Col 5: 2026-HMC-MEADS)
-    #   Row 0: V(z_T) vs N (log-log, mean ± 1 SD, with EFP N=2 dashed line & fitted slope)
+    #   Row 0: V(z_T) vs N (log-log, mean ± 1 SD, with EFP N=2 dashed line & old reference error line)
     #   Row 1: W_1(theta_1) vs N (log-log, mean ± 1 SD, with EFP N=2 dashed line & fitted slope)
     #   Row 2: subpop_wt_err vs N (log-log, mean ± 1 SD, with EFP N=2 dashed line & fitted slope)
-    #   Row 3: N * V(z_T) vs N (log-log, testing O(1/N) variance scaling vs quadrature floor)
+    #   Row 3: N * V(z_T) vs N (log-log, testing O(1/N) variance scaling)
     #   Row 4: V(z_T) vs cumulative gradient evaluations (log-log)
     #   Row 5: W_1(theta_1) vs cumulative gradient evaluations (log-log)
     #   Row 6: subpop_wt_err vs cumulative gradient evaluations (log-log)
@@ -1122,6 +1381,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
         t_info = analysis_summary[tier]
         efp_ref_df = pd.DataFrame(t_info["methods"]["EFP"]["by_N"])
         efp_n2_ref = t_info["efp_N2_reference"]
+        old_ref_v = t_info["old_gh40_reference_error_V"]
 
         for m_idx, method in enumerate(LARGE_N_METHODS):
             col = t_idx * 3 + m_idx
@@ -1144,18 +1404,19 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
                 alpha=0.22,
             )
             ax0.axhline(efp_n2_ref["V"], color="#1f77b4", ls="--", lw=0.95, alpha=0.75, label="EFP ($N=2$)")
+            ax0.axhline(old_ref_v, color="0.35", ls="-.", lw=1.0, alpha=0.80, label="old reference error")
             sl_v = m_info["slopes_N8_1024"].get("V", float("nan"))
             cn_v = m_info["crossover_N_vs_EFP_N2"].get("V", ">1024")
             ax0.set_xscale("log", base=2)
             ax0.set_yscale("log")
-            ax0.set_ylim(1e-5, 1.5)
+            ax0.set_ylim(5e-8, 1.5)
             ax0.set_title(f"{tier_label} {method}\n$V(z_T)$ (slope={sl_v:.2f}, $N^*={cn_v}$)", fontsize=8.6)
             ax0.set_xlabel("Particle bank size $N$", fontsize=8.0)
             if col == 0:
                 ax0.set_ylabel("Dual Objective $V(z_T)$", fontsize=8.5)
             ax0.grid(True, which="both", ls=":", alpha=0.4)
             if col in (0, 1):
-                ax0.legend(loc="upper right", fontsize=6.2, framealpha=0.9)
+                ax0.legend(loc="upper right", fontsize=6.0, framealpha=0.9)
 
             # Row 1: W1_ka vs N
             ax1 = fig_ln.add_subplot(gs_ln[1, col])
@@ -1174,7 +1435,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             cn_w1 = m_info["crossover_N_vs_EFP_N2"].get("W1_ka", ">1024")
             ax1.set_xscale("log", base=2)
             ax1.set_yscale("log")
-            ax1.set_ylim(3e-3, 6e-1)
+            ax1.set_ylim(2e-4, 6e-1)
             ax1.set_title(f"{tier_label} {method}\n$W_1(\\theta_1)$ (slope={sl_w1:.2f}, $N^*={cn_w1}$)", fontsize=8.4)
             ax1.set_xlabel("Particle bank size $N$", fontsize=8.0)
             if col == 0:
@@ -1198,7 +1459,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             cn_sp = m_info["crossover_N_vs_EFP_N2"].get("subpop_wt_err", ">1024")
             ax2.set_xscale("log", base=2)
             ax2.set_yscale("log")
-            ax2.set_ylim(1e-3, 4e-1)
+            ax2.set_ylim(8e-5, 5e-1)
             ax2.set_title(f"{tier_label} {method}\n$|w(A)-w^*(A)|$ (slope={sl_sp:.2f}, $N^*={cn_sp}$)", fontsize=8.4)
             ax2.set_xlabel("Particle bank size $N$", fontsize=8.0)
             if col == 0:
@@ -1221,7 +1482,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             )
             ax3.set_xscale("log", base=2)
             ax3.set_yscale("log")
-            ax3.set_ylim(1e-4, 2.0)
+            ax3.set_ylim(1e-5, 2.0)
             ax3.set_title(f"{tier_label} {method}\n$N \\cdot V(z_T)$ vs $N$", fontsize=8.4)
             ax3.set_xlabel("Particle bank size $N$", fontsize=8.0)
             if col == 0:
@@ -1235,16 +1496,17 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             ax4.plot(evals, m_df["V_mean"], color=st["color"], marker=st["marker"], ls=st["ls"], lw=1.8, ms=4.0)
             ax4.fill_between(
                 evals,
-                np.maximum(m_df["V_mean"] - m_df["V_sd"].fillna(0.0), 1e-7),
+                np.maximum(m_df["V_mean"] - m_df["V_sd"].fillna(0.0), 1e-8),
                 m_df["V_mean"] + m_df["V_sd"].fillna(0.0),
                 color=st["color"],
                 alpha=0.22,
             )
             ax4.axhline(efp_n2_ref["V"], color="#1f77b4", ls="--", lw=0.95, alpha=0.75)
+            ax4.axhline(old_ref_v, color="0.35", ls="-.", lw=1.0, alpha=0.80, label="old reference error")
             ax4.set_xscale("log")
             ax4.set_yscale("log")
             ax4.set_xlim(1.5e4, 2.5e8)
-            ax4.set_ylim(1e-5, 1.5)
+            ax4.set_ylim(5e-8, 1.5)
             ax4.set_title(f"{tier_label} {method}\n$V(z_T)$ vs Grad. Evals", fontsize=8.4)
             ax4.set_xlabel("Cumulative gradient evaluations", fontsize=8.0)
             if col == 0:
@@ -1267,7 +1529,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             ax5.set_xscale("log")
             ax5.set_yscale("log")
             ax5.set_xlim(1.5e4, 2.5e8)
-            ax5.set_ylim(3e-3, 6e-1)
+            ax5.set_ylim(2e-4, 6e-1)
             ax5.set_title(f"{tier_label} {method}\n$W_1(\\theta_1)$ vs Grad. Evals", fontsize=8.4)
             ax5.set_xlabel("Cumulative gradient evaluations", fontsize=8.0)
             if col == 0:
@@ -1290,7 +1552,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             ax6.set_xscale("log")
             ax6.set_yscale("log")
             ax6.set_xlim(1.5e4, 2.5e8)
-            ax6.set_ylim(1e-3, 4e-1)
+            ax6.set_ylim(8e-5, 5e-1)
             ax6.set_title(f"{tier_label} {method}\n$|w(A)-w^*(A)|$ vs Grad. Evals", fontsize=8.4)
             ax6.set_xlabel("Cumulative gradient evaluations", fontsize=8.0)
             if col == 0:
@@ -1298,7 +1560,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
             ax6.grid(True, which="both", ls=":", alpha=0.4)
 
     fig_ln.suptitle(
-        "Large-$N$ Scaling ($N \\in \\{1, 2, \\dots, 1024\\}$, $T=20,000$, Seeds 10–12): Metrics vs. $N$ and vs. Cumulative Gradient Evaluations",
+        "Large-$N$ Scaling ($N \\in \\{1, 2, \\dots, 1024\\}$, $T=20,000$, Seeds 10–12, GL Reference): Metrics vs. $N$ and vs. Cumulative Gradient Evaluations",
         fontsize=12.5,
         y=0.92,
     )
@@ -1310,7 +1572,7 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--step", type=int, default=0, help="Run a specific step (1..5), or 0 for all.")
+    parser.add_argument("--step", type=int, default=-1, help="Run a specific step (0..5), or -1 for all.")
     args = parser.parse_args()
 
     t_start = time.perf_counter()
@@ -1321,18 +1583,24 @@ def main() -> None:
     stage0 = None
     df_main = None
 
-    if args.step in (0, 1):
+    if args.step in (-1, 0):
+        step0_reference_convergence()
+    if args.step in (-1, 1):
         stage0 = step1_stage0()
-    if args.step in (0, 2):
+    if args.step in (-1, 2):
         if stage0 is None:
-            with open(RESULTS_DIR / "theoph_stage0_precheck.json") as f:
-                stage0 = json.load(f)
+            s0_path = RESULTS_DIR / "theoph_stage0_precheck.json"
+            if s0_path.exists():
+                with open(s0_path) as f:
+                    stage0 = json.load(f)
+            else:
+                stage0 = step1_stage0()
         df_main = step2_n1_and_efp_ula(stage0)
-    if args.step in (0, 3):
+    if args.step in (-1, 3):
         step3_fitted_runs_bands_and_marginals()
-    if args.step in (0, 4):
+    if args.step in (-1, 4):
         step4_loso()
-    if args.step in (0, 5):
+    if args.step in (-1, 5):
         if df_main is None:
             df_main = pd.read_csv(RESULTS_DIR / "exp_theoph_results.csv")
         step5_large_N_sweep(df_main)

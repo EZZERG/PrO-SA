@@ -29,6 +29,8 @@ from pro_efp.methods import (
 )
 from pro_efp.models import TheophModel
 from pro_efp.reference import (
+    _theoph_fine_grid_precompute,
+    _theoph_gl_marginal_cdf_on_grid,
     _theoph_grid_precompute,
     build_or_load_theoph_reference,
     compute_theoph_stage0_predictive_bands,
@@ -54,7 +56,7 @@ EVAL_SEEDS = tuple(range(10, 20))
 ULA_H_GRID = tuple(2.0 ** (-k) for k in range(2, 13))
 
 _MODEL_REF_CACHE_THEOPH: Dict[
-    Tuple[str, str], Tuple[TheophModel, Dict[str, Any], Dict[str, Any], Dict[str, Any]]
+    Tuple[str, str, str], Tuple[TheophModel, Dict[str, Any], Dict[str, Any], Dict[str, Any]]
 ] = {}
 _VMAP_REC_CACHE_THEOPH: Dict[Tuple[Any, ...], Any] = {}
 _VMAP_MC2026_CACHE_THEOPH: Dict[Tuple[Any, ...], Any] = {}
@@ -63,21 +65,29 @@ _VMAP_MC2026_CACHE_THEOPH: Dict[Tuple[Any, ...], Any] = {}
 def make_theoph_model_and_ref(
     tier: str = "bateman",
     mode: str = "pointwise",
+    grid: str = "gl",
     data_dir: Path = DATA_DIR,
 ) -> Tuple[TheophModel, Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
     """Load Theoph dataset, build model, precompute 3D quadrature grid, and load reference (cached)."""
     tier_norm = tier.lower().replace("theoph_", "")
     mode_norm = "pointwise" if mode.lower() in ("a", "pointwise") else "windowed"
-    key = (tier_norm, mode_norm)
+    grid_norm = grid.lower()
+    key = (tier_norm, mode_norm, grid_norm)
     if key in _MODEL_REF_CACHE_THEOPH:
         return _MODEL_REF_CACHE_THEOPH[key]
 
     ds = get_theoph_dataset(data_dir=data_dir)
     model = TheophModel(ds, tier=tier_norm, mode=mode_norm)
-    pre = _theoph_grid_precompute(ds, tier=tier_norm, mode=mode_norm, n_gh=40)
-    ref = build_or_load_theoph_reference(
-        tier=tier_norm, mode=mode_norm, n_gh=40, data_dir=data_dir, pre=pre
-    )
+    if grid_norm == "gl":
+        pre = _theoph_fine_grid_precompute(ds, tier=tier_norm, mode=mode_norm)
+        ref = build_or_load_theoph_reference(
+            tier=tier_norm, mode=mode_norm, grid="gl", data_dir=data_dir, pre=pre
+        )
+    else:
+        pre = _theoph_grid_precompute(ds, tier=tier_norm, mode=mode_norm, n_gh=40)
+        ref = build_or_load_theoph_reference(
+            tier=tier_norm, mode=mode_norm, n_gh=40, grid="gh", data_dir=data_dir, pre=pre
+        )
     _MODEL_REF_CACHE_THEOPH[key] = (model, ds, ref, pre)
     return model, ds, ref, pre
 
@@ -380,7 +390,7 @@ def run_theoph_cell(
         raise ValueError(f"Unknown method: {method}")
 
     rows: List[Dict[str, Any]] = []
-    thresh_A = math.log(1.8)
+    thresh_A = math.log(3.0)
 
     if method in ("EFP", "EFP-MEADS", "EFP-local", "EFP-ULA"):
         t0_eval = time.perf_counter()
@@ -621,13 +631,13 @@ def run_theoph_stage0_precheck(
     figures_dir: Path = FIGURES_DIR,
     results_dir: Path = RESULTS_DIR,
 ) -> Dict[str, Any]:
-    """Execute the Stage 0 Pre-Check (§4):
-      1. Solve 3D Gauss-Hermite quadrature reference z* = mu(z*) for Tier 1 (bateman) and Tier 2 (mm_ode)
-         in Mode A (pointwise, d=120) and Mode B (windowed, d=36).
+    """Execute the Stage 0 Pre-Check (§4, theoph_followup_v3.md §1, §3, §7):
+      1. Solve 3D Gauss-Legendre quadrature reference z* = mu(z*) for Tier 1 (bateman) and Tier 2 (mm_ode)
+         in Mode A (pointwise, d=120).
       2. Compute posterior predictive bands bar_P_{Q*}(y | t, bar_D) and bar_P_{q_temp}(y | t, bar_D)
          across t in [0, 25] hr at reference dose bar_D = 4.58 mg/kg.
-      3. Generate diagnostic figure `figures/fig_theoph_stage0_precheck.{pdf,png}` and
-         save Stage 0 summary metrics to `results/theoph_stage0_precheck.json`.
+      3. Generate diagnostic figure `figures/theoph/fig_theoph_stage0_precheck.{pdf,png}` (including
+         the theta_1 CDF panel) and save Stage 0 summary metrics to `results/theoph_stage0_precheck.json`.
     """
     import matplotlib
     matplotlib.use("Agg")
@@ -640,114 +650,117 @@ def run_theoph_stage0_precheck(
     stage0_summary: Dict[str, Any] = {}
     bands_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
     refs_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    pres_by_key: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
     for tier in ("bateman", "mm_ode"):
-        for mode in ("pointwise", "windowed"):
-            _, _, ref, _ = make_theoph_model_and_ref(tier=tier, mode=mode)
-            bands = compute_theoph_stage0_predictive_bands(
-                tier=tier, mode=mode, ref_dose=ref_dose
-            )
-            refs_by_key[(tier, mode)] = ref
-            bands_by_key[(tier, mode)] = bands
+        mode = "pointwise"
+        _, _, ref, pre = make_theoph_model_and_ref(tier=tier, mode=mode, grid="gl")
+        bands = compute_theoph_stage0_predictive_bands(
+            tier=tier, mode=mode, ref_dose=ref_dose, grid="gl"
+        )
+        refs_by_key[(tier, mode)] = ref
+        bands_by_key[(tier, mode)] = bands
+        pres_by_key[(tier, mode)] = pre
 
-            t_grid = bands["t_grid"]
-            peak_mask = (t_grid >= 1.0) & (t_grid <= 4.0)
-            idx_t0 = 0
-            idx_t24 = int(np.argmin(np.abs(t_grid - 24.0)))
+        t_grid = bands["t_grid"]
+        peak_mask = (t_grid >= 1.0) & (t_grid <= 4.0)
+        idx_t0 = 0
+        idx_t24 = int(np.argmin(np.abs(t_grid - 24.0)))
 
-            width_star_peak = float(np.mean(bands["q95_star"][peak_mask] - bands["q05_star"][peak_mask]))
-            width_temp_peak = float(np.mean(bands["q95_temp"][peak_mask] - bands["q05_temp"][peak_mask]))
-            struct_width_star_peak = float(
-                np.mean(bands["struct_q95_star"][peak_mask] - bands["struct_q05_star"][peak_mask])
-            )
-            struct_width_temp_peak = float(
-                np.mean(bands["struct_q95_temp"][peak_mask] - bands["struct_q05_temp"][peak_mask])
-            )
-            width_ts_peak = float(
-                np.mean(bands["q95_ts"][peak_mask] - bands["q05_ts"][peak_mask])
-            )
-            struct_width_ts_peak = float(
-                np.mean(bands["struct_q95_ts"][peak_mask] - bands["struct_q05_ts"][peak_mask])
-            )
+        width_star_peak = float(np.mean(bands["q95_star"][peak_mask] - bands["q05_star"][peak_mask]))
+        width_temp_peak = float(np.mean(bands["q95_temp"][peak_mask] - bands["q05_temp"][peak_mask]))
+        struct_width_star_peak = float(
+            np.mean(bands["struct_q95_star"][peak_mask] - bands["struct_q05_star"][peak_mask])
+        )
+        struct_width_temp_peak = float(
+            np.mean(bands["struct_q95_temp"][peak_mask] - bands["struct_q05_temp"][peak_mask])
+        )
+        width_ts_peak = float(
+            np.mean(bands["q95_ts"][peak_mask] - bands["q05_ts"][peak_mask])
+        )
+        struct_width_ts_peak = float(
+            np.mean(bands["struct_q95_ts"][peak_mask] - bands["struct_q05_ts"][peak_mask])
+        )
 
-            # Check fraction of rescaled subject observations in t in [1, 4] hr covered by 5%-95% band
-            subj_t = ds["subject_time"]      # (12, 10)
-            subj_y = ds["subject_conc"]      # (12, 10)
-            subj_d = ds["subject_dose"]      # (12,)
-            y_rescaled = subj_y * (ref_dose / subj_d[:, None])
+        # Check fraction of rescaled subject observations in t in [1, 4] hr covered by 5%-95% band
+        subj_t = ds["subject_time"]      # (12, 10)
+        subj_y = ds["subject_conc"]      # (12, 10)
+        subj_d = ds["subject_dose"]      # (12,)
+        y_rescaled = subj_y * (ref_dose / subj_d[:, None])
 
-            t_flat = subj_t.ravel()
-            y_res_flat = y_rescaled.ravel()
-            q05_star_interp = np.interp(t_flat, t_grid, bands["q05_star"])
-            q95_star_interp = np.interp(t_flat, t_grid, bands["q95_star"])
-            q05_temp_interp = np.interp(t_flat, t_grid, bands["q05_temp"])
-            q95_temp_interp = np.interp(t_flat, t_grid, bands["q95_temp"])
+        t_flat = subj_t.ravel()
+        y_res_flat = y_rescaled.ravel()
+        q05_star_interp = np.interp(t_flat, t_grid, bands["q05_star"])
+        q95_star_interp = np.interp(t_flat, t_grid, bands["q95_star"])
+        q05_temp_interp = np.interp(t_flat, t_grid, bands["q05_temp"])
+        q95_temp_interp = np.interp(t_flat, t_grid, bands["q95_temp"])
 
-            obs_peak_mask = (t_flat >= 1.0) & (t_flat <= 4.0)
-            cov_rescaled_all_star = float(
-                np.mean((y_res_flat >= q05_star_interp) & (y_res_flat <= q95_star_interp))
+        obs_peak_mask = (t_flat >= 1.0) & (t_flat <= 4.0)
+        cov_rescaled_all_star = float(
+            np.mean((y_res_flat >= q05_star_interp) & (y_res_flat <= q95_star_interp))
+        )
+        cov_rescaled_all_temp = float(
+            np.mean((y_res_flat >= q05_temp_interp) & (y_res_flat <= q95_temp_interp))
+        )
+        cov_rescaled_peak_star = float(
+            np.mean(
+                (y_res_flat[obs_peak_mask] >= q05_star_interp[obs_peak_mask])
+                & (y_res_flat[obs_peak_mask] <= q95_star_interp[obs_peak_mask])
             )
-            cov_rescaled_all_temp = float(
-                np.mean((y_res_flat >= q05_temp_interp) & (y_res_flat <= q95_temp_interp))
+        )
+        cov_rescaled_peak_temp = float(
+            np.mean(
+                (y_res_flat[obs_peak_mask] >= q05_temp_interp[obs_peak_mask])
+                & (y_res_flat[obs_peak_mask] <= q95_temp_interp[obs_peak_mask])
             )
-            cov_rescaled_peak_star = float(
-                np.mean(
-                    (y_res_flat[obs_peak_mask] >= q05_star_interp[obs_peak_mask])
-                    & (y_res_flat[obs_peak_mask] <= q95_star_interp[obs_peak_mask])
-                )
-            )
-            cov_rescaled_peak_temp = float(
-                np.mean(
-                    (y_res_flat[obs_peak_mask] >= q05_temp_interp[obs_peak_mask])
-                    & (y_res_flat[obs_peak_mask] <= q95_temp_interp[obs_peak_mask])
-                )
-            )
+        )
 
-            key_str = f"{tier}_{mode}"
-            stage0_summary[key_str] = {
-                "tier": tier,
-                "mode": mode,
-                "d": 120 if mode == "pointwise" else 36,
-                "lam": float(ref["lam"]),
-                "rel_residual": float(ref["rel_residual"]),
-                "J_star": float(ref["J_star"]),
-                "kl_star_pi": float(ref["kl_star_pi"]),
-                "lam_rho_star": float(ref["lam_rho_star"]),
-                "w_star_A": float(ref["w_star_A"]),
-                "w_temp_A": float(ref["w_temp_A"]),
-                "w_ts_A": float(bands["w_ts_A"]),
-                "cov_90_star": float(ref["cov_90_star"]),
-                "cov_90_temp": float(ref["cov_90_temp"]),
-                "cov_90_ts": float(bands["cov_90_ts"]),
-                "cov_rescaled_all_star": cov_rescaled_all_star,
-                "cov_rescaled_all_temp": cov_rescaled_all_temp,
-                "cov_rescaled_peak_star": cov_rescaled_peak_star,
-                "cov_rescaled_peak_temp": cov_rescaled_peak_temp,
-                "pred_90_width_peak_1_4h_star": width_star_peak,
-                "pred_90_width_peak_1_4h_temp": width_temp_peak,
-                "pred_90_width_peak_1_4h_ts": width_ts_peak,
-                "struct_90_width_peak_1_4h_star": struct_width_star_peak,
-                "struct_90_width_peak_1_4h_temp": struct_width_temp_peak,
-                "struct_90_width_peak_1_4h_ts": struct_width_ts_peak,
-                "struct_interval_t0_star": [
-                    float(bands["struct_q05_star"][idx_t0]),
-                    float(bands["struct_q95_star"][idx_t0]),
-                ],
-                "struct_interval_t24_star": [
-                    float(bands["struct_q05_star"][idx_t24]),
-                    float(bands["struct_q95_star"][idx_t24]),
-                ],
-                "pred_interval_t24_star": [
-                    float(bands["q05_star"][idx_t24]),
-                    float(bands["q95_star"][idx_t24]),
-                ],
-            }
+        key_str = f"{tier}_{mode}"
+        stage0_summary[key_str] = {
+            "tier": tier,
+            "mode": mode,
+            "grid": "GL_240x80x80",
+            "d": 120,
+            "lam": float(ref["lam"]),
+            "rel_residual": float(ref["rel_residual"]),
+            "J_star": float(ref["J_star"]),
+            "kl_star_pi": float(ref["kl_star_pi"]),
+            "lam_rho_star": float(ref["lam_rho_star"]),
+            "w_star_A": float(ref["w_star_A"]),
+            "w_temp_A": float(ref["w_temp_A"]),
+            "w_ts_A": float(bands["w_ts_A"]),
+            "cov_90_star": float(ref["cov_90_star"]),
+            "cov_90_temp": float(ref["cov_90_temp"]),
+            "cov_90_ts": float(bands["cov_90_ts"]),
+            "cov_rescaled_all_star": cov_rescaled_all_star,
+            "cov_rescaled_all_temp": cov_rescaled_all_temp,
+            "cov_rescaled_peak_star": cov_rescaled_peak_star,
+            "cov_rescaled_peak_temp": cov_rescaled_peak_temp,
+            "pred_90_width_peak_1_4h_star": width_star_peak,
+            "pred_90_width_peak_1_4h_temp": width_temp_peak,
+            "pred_90_width_peak_1_4h_ts": width_ts_peak,
+            "struct_90_width_peak_1_4h_star": struct_width_star_peak,
+            "struct_90_width_peak_1_4h_temp": struct_width_temp_peak,
+            "struct_90_width_peak_1_4h_ts": struct_width_ts_peak,
+            "struct_interval_t0_star": [
+                float(bands["struct_q05_star"][idx_t0]),
+                float(bands["struct_q95_star"][idx_t0]),
+            ],
+            "struct_interval_t24_star": [
+                float(bands["struct_q05_star"][idx_t24]),
+                float(bands["struct_q95_star"][idx_t24]),
+            ],
+            "pred_interval_t24_star": [
+                float(bands["q05_star"][idx_t24]),
+                float(bands["q95_star"][idx_t24]),
+            ],
+        }
 
-    # Plot Stage 0 Diagnostic Figure (4x3:
-    # Row 0 = PrO Q* 5-95% predictive & structural intervals in dedicated subfigures;
-    # Row 1 = N=1 Tempered Bayes 5-95% predictive & structural intervals in dedicated subfigures;
-    # Row 2 = Two-Stage Gaussian (12 NLS fits) 5-95% predictive & structural intervals in dedicated subfigures;
-    # Row 3 = 1D Posterior Marginals of log(k_a), log(k_e), log(V))
+    # Plot Stage 0 Diagnostic Figure (5 rows:
+    # Rows 0-2 (2 columns: Bateman vs MM-ODE): PrO Q* (GL), N=1 Tempered Bayes, Two-Stage Gaussian;
+    # Row 3 (3 columns): 1D Posterior Marginal densities of log(k_a), log(k_e), log(V) on GL grid;
+    # Row 4 (2 columns: Bateman vs MM-ODE): theta_1 = log(k_a) CDF of Q* (GL), Tempered, Two-Stage,
+    # and seed-10 run outputs at N in {1, 2, 8, 32})
     plt.rcParams.update(
         {
             "font.size": 10,
@@ -757,8 +770,8 @@ def run_theoph_stage0_precheck(
             "figure.dpi": 150,
         }
     )
-    fig = plt.figure(figsize=(16.5, 16.5))
-    gs = fig.add_gridspec(4, 3, hspace=0.36, wspace=0.28)
+    fig = plt.figure(figsize=(15.5, 20.0))
+    gs = fig.add_gridspec(5, 6, hspace=0.38, wspace=0.45)
 
     raw_t_all = ds["raw_time_all"]      # (12, 11)
     raw_y_all = ds["raw_conc_all"]      # (12, 11)
@@ -766,17 +779,16 @@ def run_theoph_stage0_precheck(
     raw_y_rescaled = raw_y_all * (ref_dose / subj_d[:, None])
 
     col_specs = [
-        (0, "bateman", "pointwise", "Tier 1 (`bateman`, Mode A $d=120$)"),
-        (1, "mm_ode", "pointwise", "Tier 2 (`mm_ode`, Mode A $d=120$)"),
-        (2, "bateman", "windowed", "Tier 1 (`bateman`, Mode B $d=36$)"),
+        (slice(0, 3), "bateman", "pointwise", "Tier 1 (`bateman`, $d=120$)"),
+        (slice(3, 6), "mm_ode", "pointwise", "Tier 2 (`mm_ode`, $d=120$)"),
     ]
-    for c_idx, tier_k, mode_k, col_label in col_specs:
+    for c_slice, tier_k, mode_k, col_label in col_specs:
         b = bands_by_key[(tier_k, mode_k)]
         r = refs_by_key[(tier_k, mode_k)]
         tg = b["t_grid"]
 
         # Row 0: PrO Q* in its own subfigure
-        ax_star = fig.add_subplot(gs[0, c_idx])
+        ax_star = fig.add_subplot(gs[0, c_slice])
         for s_i in range(12):
             lbl = "Observed subjects (rescaled to $\\bar{D}$)" if s_i == 0 else None
             ax_star.plot(
@@ -795,7 +807,7 @@ def run_theoph_stage0_precheck(
             b["q95_star"],
             color="#1f77b4",
             alpha=0.22,
-            label=f"PrO $Q^*$ 5–95% pred. (cov90={float(r['cov_90_star']):.2f})",
+            label=f"PrO $Q^*$ (GL) 5–95% pred. (cov90={float(r['cov_90_star']):.3f})",
         )
         ax_star.fill_between(
             tg,
@@ -803,7 +815,7 @@ def run_theoph_stage0_precheck(
             b["struct_q95_star"],
             color="#1f77b4",
             alpha=0.40,
-            label="PrO $Q^*$ 5–95% structural $C(t;\\theta)$",
+            label="PrO $Q^*$ (GL) 5–95% structural $C(t;\\theta)$",
         )
         ax_star.plot(tg, b["q50_star"], color="#1f77b4", lw=2.0, label="PrO $Q^*$ median")
         ax_star.axvspan(1.0, 4.0, color="gold", alpha=0.10, label="Peak window $[1, 4]$ hr")
@@ -811,12 +823,12 @@ def run_theoph_stage0_precheck(
         ax_star.set_ylim(-0.5, 13.5)
         ax_star.set_xlabel("Time since oral administration $t$ (hours)")
         ax_star.set_ylabel("Serum concentration $y$ (mg/L)")
-        ax_star.set_title(f"PrO $Q^*$: {col_label}")
-        ax_star.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
+        ax_star.set_title(f"PrO $Q^*$ (GL): {col_label}")
+        ax_star.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
         ax_star.grid(True, ls=":", alpha=0.4)
 
         # Row 1: N=1 Tempered Bayes in its own subfigure
-        ax_temp = fig.add_subplot(gs[1, c_idx])
+        ax_temp = fig.add_subplot(gs[1, c_slice])
         for s_i in range(12):
             lbl = "Observed subjects (rescaled to $\\bar{D}$)" if s_i == 0 else None
             ax_temp.plot(
@@ -835,7 +847,7 @@ def run_theoph_stage0_precheck(
             b["q95_temp"],
             color="#d62728",
             alpha=0.22,
-            label=f"$N=1$ Tempered 5–95% pred. (cov90={float(r['cov_90_temp']):.2f})",
+            label=f"$N=1$ Tempered 5–95% pred. (cov90={float(r['cov_90_temp']):.3f})",
         )
         ax_temp.fill_between(
             tg,
@@ -852,11 +864,11 @@ def run_theoph_stage0_precheck(
         ax_temp.set_xlabel("Time since oral administration $t$ (hours)")
         ax_temp.set_ylabel("Serum concentration $y$ (mg/L)")
         ax_temp.set_title(f"$N=1$ Tempered Bayes: {col_label}")
-        ax_temp.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
+        ax_temp.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
         ax_temp.grid(True, ls=":", alpha=0.4)
 
         # Row 2: Two-Stage Gaussian (fitted to 12 subject NLS estimates) in its own subfigure
-        ax_ts = fig.add_subplot(gs[2, c_idx])
+        ax_ts = fig.add_subplot(gs[2, c_slice])
         for s_i in range(12):
             lbl = "Observed subjects (rescaled to $\\bar{D}$)" if s_i == 0 else None
             ax_ts.plot(
@@ -875,7 +887,7 @@ def run_theoph_stage0_precheck(
             b["q95_ts"],
             color="#9467bd",
             alpha=0.22,
-            label=f"Two-Stage Gaussian 5–95% pred. (cov90={float(b['cov_90_ts']):.2f})",
+            label=f"Two-Stage Gaussian 5–95% pred. (cov90={float(b['cov_90_ts']):.3f})",
         )
         ax_ts.fill_between(
             tg,
@@ -892,49 +904,47 @@ def run_theoph_stage0_precheck(
         ax_ts.set_xlabel("Time since oral administration $t$ (hours)")
         ax_ts.set_ylabel("Serum concentration $y$ (mg/L)")
         ax_ts.set_title(f"Two-Stage Gaussian: {col_label}")
-        ax_ts.legend(loc="upper right", fontsize=7.0, framealpha=0.9)
+        ax_ts.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
         ax_ts.grid(True, ls=":", alpha=0.4)
 
     # Row 3: 1D Posterior marginals for theta_1 = log(k_a), theta_2 = log(k_e), theta_3 = log(V)
     ref_b = refs_by_key[("bateman", "pointwise")]
     ref_m = refs_by_key[("mm_ode", "pointwise")]
+    pre_b = pres_by_key[("bateman", "pointwise")]
     b_b = bands_by_key[("bateman", "pointwise")]
     nodes_1d = ref_b["nodes_1d"]
+    gl_dx_1d = pre_b["gl_dx_1d"]
     nls_b = ds["theta_nls_bateman"]
     mu_ts_b = b_b["mu_ts"]
     std_ts_b = b_b["std_ts"]
 
     param_specs = [
-        (0, "$\\theta_1 = \\log k_a$ ($\\mathrm{hr}^{-1}$)", "p_ka_star", "p_ka_temp", "Marginal of $\\theta_1 = \\log k_a$"),
-        (1, "$\\theta_2 = \\log k_e$ ($\\mathrm{hr}^{-1}$)", "p_ke_star", "p_ke_temp", "Marginal of $\\theta_2 = \\log k_e$"),
-        (2, "$\\theta_3 = \\log V$ ($\\mathrm{L/kg}$)", "p_V_star", "p_V_temp", "Marginal of $\\theta_3 = \\log V$"),
+        (slice(0, 2), 0, "$\\theta_1 = \\log k_a$ ($\\mathrm{hr}^{-1}$)", "p_ka_star", "p_ka_temp", "Marginal of $\\theta_1 = \\log k_a$"),
+        (slice(2, 4), 1, "$\\theta_2 = \\log k_e$ ($\\mathrm{hr}^{-1}$)", "p_ke_star", "p_ke_temp", "Marginal of $\\theta_2 = \\log k_e$"),
+        (slice(4, 6), 2, "$\\theta_3 = \\log V$ ($\\mathrm{L/kg}$)", "p_V_star", "p_V_temp", "Marginal of $\\theta_3 = \\log V$"),
     ]
-    for p_idx, xlabel, k_star, k_temp, p_title in param_specs:
-        ax = fig.add_subplot(gs[3, p_idx])
+    for p_slice, p_idx, xlabel, k_star, k_temp, p_title in param_specs:
+        ax = fig.add_subplot(gs[3, p_slice])
         x_nodes = nodes_1d[p_idx]
-        dx = float(x_nodes[1] - x_nodes[0])
-        x_fine = np.linspace(float(x_nodes[0]), float(x_nodes[-1]), 300)
+        dx_vec = gl_dx_1d[p_idx]
+        x_fine = np.linspace(float(x_nodes[0]), float(x_nodes[-1]), 400)
         ts_pdf = (1.0 / (math.sqrt(2.0 * math.pi) * float(std_ts_b[p_idx]))) * np.exp(
             -0.5 * ((x_fine - float(mu_ts_b[p_idx])) / float(std_ts_b[p_idx])) ** 2
         )
         ax.plot(
             x_nodes,
-            ref_b[k_star] / dx,
+            ref_b[k_star] / dx_vec,
             color="#1f77b4",
-            lw=2.0,
-            marker="o",
-            ms=3.0,
-            label="PrO $Q^*$ (`bateman`)",
+            lw=2.1,
+            label="PrO $Q^*$ (`bateman`, GL)",
         )
         ax.plot(
             x_nodes,
-            ref_m[k_star] / dx,
+            ref_m[k_star] / dx_vec,
             color="#2ca02c",
-            lw=1.8,
+            lw=1.9,
             ls="-.",
-            marker="s",
-            ms=2.8,
-            label="PrO $Q^*$ (`mm_ode`)",
+            label="PrO $Q^*$ (`mm_ode`, GL)",
         )
         ax.plot(
             x_fine,
@@ -946,13 +956,12 @@ def run_theoph_stage0_precheck(
         )
         ax.plot(
             x_nodes,
-            ref_b[k_temp] / dx,
+            ref_b[k_temp] / dx_vec,
             color="#d62728",
             lw=1.6,
             ls="--",
             label="$N=1$ Tempered (`bateman`)",
         )
-        # Rug plot of the 12 subject NLS estimates
         ax.scatter(
             nls_b[:, p_idx],
             np.zeros(12) + 0.02,
@@ -964,17 +973,109 @@ def run_theoph_stage0_precheck(
         )
         if p_idx == 0:
             ax.axvline(
-                math.log(1.8),
+                math.log(3.0),
                 color="purple",
                 ls=":",
-                lw=1.5,
-                label="Fast-absorber $k_a = 1.8$",
+                lw=1.6,
+                label="Fast-absorber $k_a = 3.0$",
             )
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Posterior marginal density")
         ax.set_title(p_title)
-        ax.legend(loc="upper right", fontsize=7.5, framealpha=0.9)
+        ax.legend(loc="upper right", fontsize=7.2, framealpha=0.9)
         ax.grid(True, ls=":", alpha=0.4)
+
+    # Row 4: theta_1 = log(k_a) CDF panel (section 3) for Tier 1 (bateman) and Tier 2 (mm_ode),
+    # showing Q* (GL), Tempered, Two-Stage, and seed-10 run outputs at N in {1, 2, 8, 32}
+    for c_slice, tier_k, mode_k, col_label in col_specs:
+        ax_cdf = fig.add_subplot(gs[4, c_slice])
+        b = bands_by_key[(tier_k, mode_k)]
+        r = refs_by_key[(tier_k, mode_k)]
+        pre_t = pres_by_key[(tier_k, mode_k)]
+        x_ka = b["x_ka_grid"]
+        ax_cdf.plot(
+            x_ka,
+            b["F_ka_star"],
+            color="#1f77b4",
+            lw=2.5,
+            label=f"PrO $Q^*$ (GL, $w^*(A)={float(r['w_star_A']):.3f}$)",
+        )
+        ax_cdf.plot(
+            x_ka,
+            b["F_ka_temp"],
+            color="#d62728",
+            lw=2.0,
+            ls="--",
+            label=f"$N=1$ Tempered ($w(A)={float(r['w_temp_A']):.3f}$)",
+        )
+        ax_cdf.plot(
+            x_ka,
+            b["F_ka_ts"],
+            color="#9467bd",
+            lw=2.0,
+            ls=":",
+            label=f"Two-Stage Gaussian ($w(A)={float(b['w_ts_A']):.3f}$)",
+        )
+
+        # Overlay seed-10 run outputs at N in {1, 2, 8, 32} if snapshots are present
+        run_styles = [
+            ("EFP", "main", 1, "#17becf", "-.", 1.2),
+            ("EFP", "main", 32, "#005a8d", "-", 1.8),
+            ("WGF", "h_2m7", 1, "#ff7f0e", "--", 1.2),
+            ("WGF", "h_2m7", 8, "#b85c00", "-.", 1.4),
+            ("WGF", "h_2m7", 32, "#8c4600", "-", 1.6),
+            ("2026-HMC-MEADS", "main", 1, "#e377c2", "--", 1.2),
+            ("2026-HMC-MEADS", "main", 2, "#c53a9d", "-.", 1.3),
+            ("2026-HMC-MEADS", "main", 8, "#2ca02c", "-.", 1.4),
+            ("2026-HMC-MEADS", "main", 32, "#196619", "-", 1.6),
+        ]
+        for m_name, var_name, n_val, col_c, ls_c, lw_c in run_styles:
+            snap_file = SNAPSHOTS_DIR / f"theoph_{tier_k}_pointwise_{m_name}_{var_name}_N{n_val}_t20000.npz"
+            if not snap_file.exists() and var_name == "h_2m7":
+                snap_file = SNAPSHOTS_DIR / f"theoph_{tier_k}_pointwise_{m_name}_main_N{n_val}_t20000.npz"
+            if snap_file.exists():
+                with np.load(snap_file, allow_pickle=False) as s_data:
+                    if m_name == "EFP":
+                        lz_s10 = np.asarray(s_data["log_z"][0], dtype=np.float64)
+                        m_tilt = theoph_evaluate_tilt_metrics_batched(lz_s10[None, :], r, pre_t)[0]
+                        # Compute 1D marginal p_ka for seed 10 tilt
+                        g_shp = tuple(int(x) for x in r["grid_shape"])
+                        lam_v = float(r["lam"])
+                        eta_s10 = (lam_v / 120.0) * np.exp(-lz_s10)
+                        ell_s10 = pre_t["Phi"] @ eta_s10
+                        lwq_s10 = pre_t["log_w"] + ell_s10 - logsumexp(pre_t["log_w"] + ell_s10)
+                        p_ka_s10 = np.sum(np.exp(lwq_s10).reshape(g_shp), axis=(1, 2))
+                        F_s10 = _theoph_gl_marginal_cdf_on_grid(r["nodes_1d"][0], p_ka_s10, x_ka)
+                        wA_s10 = float(m_tilt["tilt_mass_A"])
+                    else:
+                        pts_s10 = np.sort(np.asarray(s_data["cloud_thinned"][0, :, 0], dtype=np.float64))
+                        F_s10 = np.searchsorted(pts_s10, x_ka, side="right").astype(np.float64) / float(len(pts_s10))
+                        wA_s10 = float(np.mean(pts_s10 > math.log(3.0)))
+                lbl_m = "2026-HMC" if m_name == "2026-HMC-MEADS" else m_name
+                ax_cdf.plot(
+                    x_ka,
+                    F_s10,
+                    color=col_c,
+                    ls=ls_c,
+                    lw=lw_c,
+                    alpha=0.85,
+                    label=f"{lbl_m} $N={n_val}$ ($w(A)={wA_s10:.3f}$)",
+                )
+
+        ax_cdf.axvline(
+            math.log(3.0),
+            color="purple",
+            ls=":",
+            lw=1.7,
+            label="Threshold $\\theta_1 = \\log 3.0$ ($k_a = 3.0$)",
+        )
+        ax_cdf.set_xlim(-1.0, 3.0)
+        ax_cdf.set_ylim(-0.02, 1.02)
+        ax_cdf.set_xlabel("$\\theta_1 = \\log k_a$ ($\\mathrm{hr}^{-1}$)")
+        ax_cdf.set_ylabel("Marginal CDF $F(\\theta_1)$")
+        ax_cdf.set_title(f"$\\theta_1 = \\log k_a$ CDF & Subpopulation $A = \\{{k_a > 3.0\\}}$: {col_label}")
+        ax_cdf.legend(loc="lower right", fontsize=6.6, ncol=2, framealpha=0.92)
+        ax_cdf.grid(True, ls=":", alpha=0.4)
 
     fig.savefig(figures_dir / "fig_theoph_stage0_precheck.pdf", bbox_inches="tight")
     fig.savefig(figures_dir / "fig_theoph_stage0_precheck.png", bbox_inches="tight")

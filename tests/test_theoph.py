@@ -66,10 +66,11 @@ def test_theoph_3d_quadrature_reference_and_g_decomposition():
 
         lam = float(ref["lam"])
         # Recompute log_mu(z) on grid to check D_L(mu(z), z*)
-        ratios = np.exp(pre["log_Phi"] - log_z_pert[None, :])
-        ell = (lam / float(log_z_star.shape[0])) * np.sum(ratios, axis=1)
+        eta_pert = (lam / float(log_z_star.shape[0])) * np.exp(-log_z_pert)
+        ell = pre["Phi"] @ eta_pert
         log_wq = pre["log_w"] + ell - float(jax.nn.logsumexp(pre["log_w"] + ell))
-        log_mu_z = np.asarray(jax.nn.logsumexp(log_wq[:, None] + pre["log_Phi"], axis=0))
+        wq = np.exp(log_wq)
+        log_mu_z = np.log(wq @ pre["Phi"])
 
         d_mu_zstar = bregman_div_from_log_np(log_mu_z, log_z_star)
         d_zstar_z = bregman_div_from_log_np(log_z_star, log_z_pert)

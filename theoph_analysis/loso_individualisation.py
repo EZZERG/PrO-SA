@@ -40,7 +40,7 @@ from pro_efp.exp_theoph import (
     prepare_seed_batch_inputs_theoph,
 )
 from pro_efp.models import TheophModel
-from pro_efp.reference import solve_fixed_point_1d
+from pro_efp.reference import _solve_theoph_gl_fixed_point
 
 
 LOSO_N_GRID = (1, 2, 8, 32)
@@ -216,15 +216,17 @@ def build_two_stage_gaussian_quadrature(
 def evaluate_loso_quadrature_references(
     ds: Dict[str, Any] | None = None,
     pre: Dict[str, Any] | None = None,
+    ref_full: Dict[str, Any] | None = None,
 ) -> pd.DataFrame:
-    """Evaluate the 4 deterministic quadrature references across all 12 LOSO folds on Bateman:
-      - `Q* (Quadrature)`: Exact PrO solution on the 11 training subjects (d=110, lambda=sqrt(110))
+    """Evaluate the 4 deterministic quadrature references across all 12 LOSO folds on Bateman
+    using the converged Gauss-Legendre grid (theoph_followup_v3.md §5):
+      - `Q* (quad)`: Exact PrO solution on the 11 training subjects (d=110, lambda=sqrt(110))
       - `Two-Stage Gaussian`: N(hat_mu_TS, hat_Sigma_TS) fitted to the 11 training NLS fits
-      - `Tempered Bayes (N=1)`: q_temp,-s(theta) propto pi(theta) prod_{i in train} phi_i(theta)^{lambda/d}
+      - `Tempered (quad)`: q_temp,-s(theta) propto pi(theta) prod_{i in train} phi_i(theta)^{lambda/d}
       - `Prior`: Pi = N(mu_0, Sigma_0)
     """
-    if ds is None or pre is None:
-        _, ds, _, pre = make_theoph_model_and_ref(tier="bateman", mode="pointwise")
+    if ds is None or pre is None or ref_full is None:
+        _, ds, ref_full, pre = make_theoph_model_and_ref(tier="bateman", mode="pointwise", grid="gl")
 
     S = int(ds["S"])
     M = int(ds["M"])
@@ -232,20 +234,23 @@ def evaluate_loso_quadrature_references(
     lam_train = math.sqrt(float(n_train))
     sigma_obs = float(ds["sigma_obs"])
 
-    log_w_grid = pre["log_w"]       # (64000,)
-    w_grid = pre["w"]               # (64000,)
-    log_phi_pt = pre["log_Phi_pt"]  # (64000, 120)
-    cdf_pt = pre["Psi_grid"]        # (64000, 120)
+    log_w_grid = pre["log_w"]
+    w_grid = pre["w"]
+    log_phi_pt = pre["log_Phi_pt"]
+    phi_pt = pre["Phi"]
+    cdf_pt = pre["Psi_grid"]
     nls_all = np.asarray(ds["theta_nls_bateman"], dtype=np.float64)  # (12, 3)
+    log_z_star_full = np.asarray(ref_full["log_z_star"], dtype=np.float64)
 
     rows: List[Dict[str, Any]] = []
     for s in range(S):
         cols_s = np.arange(s * M, (s + 1) * M, dtype=np.int64)
         cols_train = np.delete(np.arange(S * M, dtype=np.int64), cols_s)
 
-        lp_train = log_phi_pt[:, cols_train]  # (64000, 110)
-        lp_test = log_phi_pt[:, cols_s]       # (64000, 10)
-        cdf_test = cdf_pt[:, cols_s]          # (64000, 10)
+        lp_train = log_phi_pt[:, cols_train]
+        phi_train = phi_pt[:, cols_train]
+        lp_test = log_phi_pt[:, cols_s]
+        cdf_test = cdf_pt[:, cols_s]
 
         t_s = np.asarray(ds["subject_time"][s], dtype=np.float64)
         y_s = np.asarray(ds["subject_conc"][s], dtype=np.float64)
@@ -255,7 +260,7 @@ def evaluate_loso_quadrature_references(
         sc_prior = score_held_out_from_grid_weights(w_grid, log_w_grid, lp_test, cdf_test)
         rows.append({"fold": s, "method": "Prior", "N": 0, "type": "quadrature", **sc_prior})
 
-        # 2. Tempered Posterior (N=1 exact quadrature)
+        # 2. Tempered Posterior (N=1 exact quadrature on GL grid)
         log_q_temp_unnorm = log_w_grid + (lam_train / float(n_train)) * np.sum(lp_train, axis=1)
         log_q_temp = log_q_temp_unnorm - float(logsumexp(log_q_temp_unnorm))
         q_temp = np.exp(log_q_temp)
@@ -268,15 +273,16 @@ def evaluate_loso_quadrature_references(
         sc_ts = score_held_out_from_particles(ts_nodes, ts_weights, t_s, y_s, dose_s, sigma_obs)
         rows.append({"fold": s, "method": "Two-Stage Gaussian", "N": 0, "type": "quadrature", **sc_ts})
 
-        # 4. Exact PrO Posterior Q*_-s on the 11 training subjects
+        # 4. Exact PrO Posterior Q*_-s on the 11 training subjects (solved on GL grid)
         pre_fold = {
             "w": w_grid,
             "log_w": log_w_grid,
             "log_prior": np.zeros_like(log_w_grid),
             "log_Phi": lp_train,
-            "Phi": np.exp(lp_train),
+            "Phi": phi_train,
         }
-        sol = solve_fixed_point_1d(pre_fold, lam=lam_train, tol=1e-13)
+        u_init_fold = log_z_star_full[cols_train]
+        sol = _solve_theoph_gl_fixed_point(pre_fold, lam=lam_train, u_init=u_init_fold, tol=1e-13)
         q_star = sol["wq_star"]
         log_q_star = np.log(np.maximum(q_star, 1e-300))
         sc_star = score_held_out_from_grid_weights(q_star, log_q_star, lp_test, cdf_test)
@@ -291,17 +297,28 @@ def run_loso_all_methods(
     run_seed: int = 10,
     T: int = 20000,
     ula_h_efp: float = 2.0 ** (-7),
+    ula_h_wgf: float = 2.0 ** (-7),
+    reuse_existing_hmc: bool = True,
 ) -> pd.DataFrame:
-    """Run all 12 LOSO folds on Bateman for every method and N in {1, 2, 8, 32} at seed 10,
-    plus the quadrature references, and save to `results/theoph_loso_results.csv`.
+    """Run all 12 LOSO folds on Bateman for every method and N in {1, 2, 8, 32} at seed 10
+    using the Gauss-Legendre reference for EFP tilts and h = 2^-7 for WGF (theoph_followup_v3.md §4, §5),
+    and save to `results/theoph_loso_results.csv`.
     """
-    _, ds, _, pre = make_theoph_model_and_ref(tier="bateman", mode="pointwise")
-    h_tuning_path = RESULTS_DIR / "exp_theoph_tuning_h.json"
-    if h_tuning_path.exists():
-        with open(h_tuning_path, "r") as f:
-            h_tuning = json.load(f)
-    else:
-        h_tuning = {}
+    _, ds, ref_full, pre = make_theoph_model_and_ref(tier="bateman", mode="pointwise", grid="gl")
+
+    existing_hmc_map: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    loso_csv_path = RESULTS_DIR / "theoph_loso_results.csv"
+    if reuse_existing_hmc and loso_csv_path.exists():
+        df_old = pd.read_csv(loso_csv_path)
+        for _, r in df_old[df_old["method"] == "2026-HMC-MEADS"].iterrows():
+            existing_hmc_map[(int(r["fold"]), int(r["N"]))] = {
+                "fold": int(r["fold"]),
+                "method": "2026-HMC-MEADS",
+                "N": int(r["N"]),
+                "type": "cloud",
+                "lppd": float(r["lppd"]),
+                "cov_90": float(r["cov_90"]),
+            }
 
     S = int(ds["S"])
     M = int(ds["M"])
@@ -311,9 +328,10 @@ def run_loso_all_methods(
 
     log_w_grid = pre["log_w"]
     log_phi_pt = pre["log_Phi_pt"]
+    phi_pt = pre["Phi"]
     cdf_pt = pre["Psi_grid"]
 
-    df_quad = evaluate_loso_quadrature_references(ds=ds, pre=pre)
+    df_quad = evaluate_loso_quadrature_references(ds=ds, pre=pre, ref_full=ref_full)
     all_rows: List[Dict[str, Any]] = df_quad.to_dict("records")
 
     for s in range(S):
@@ -323,22 +341,18 @@ def run_loso_all_methods(
 
         cols_s = np.arange(s * M, (s + 1) * M, dtype=np.int64)
         cols_train = np.delete(np.arange(S * M, dtype=np.int64), cols_s)
-        lp_train_grid = log_phi_pt[:, cols_train]  # (64000, 110)
-        lp_test_grid = log_phi_pt[:, cols_s]       # (64000, 10)
-        cdf_test_grid = cdf_pt[:, cols_s]          # (64000, 10)
+        phi_train_grid = phi_pt[:, cols_train]
+        lp_test_grid = log_phi_pt[:, cols_s]
+        cdf_test_grid = cdf_pt[:, cols_s]
 
         t_s = np.asarray(ds["subject_time"][s], dtype=np.float64)
         y_s = np.asarray(ds["subject_conc"][s], dtype=np.float64)
         dose_s = float(ds["subject_dose"][s])
 
         for N in n_grid:
-            # Use identical cell_seed convention as main grid so RNG streams are reproducible
             cell_seed = 7000 + N
             th_b, lp_b, lz_b, kl_b, init_ev = prepare_seed_batch_inputs_theoph(
                 cell_seed, [run_seed], N, model_fold
-            )
-            wgf_h = float(
-                h_tuning.get(f"bateman_pointwise_N{max(N, 2)}", {}).get("selected_h", 0.03125)
             )
 
             for method in methods:
@@ -347,22 +361,22 @@ def run_loso_all_methods(
                         kernel_type = "ghmc_mix"
                         gain_type = "efp"
                         p_J_val = 0.0 if method == "EFP-local" else 0.2
-                        h_val = wgf_h
+                        h_val = ula_h_wgf
                     elif method == "EFP-MEADS":
                         kernel_type = "ghmc_meads_mix"
                         gain_type = "efp"
                         p_J_val = 0.2
-                        h_val = wgf_h
+                        h_val = ula_h_wgf
                     elif method == "EFP-ULA":
                         kernel_type = "ula"
                         gain_type = "efp"
                         p_J_val = 0.0
                         h_val = ula_h_efp
-                    else:  # WGF
+                    else:  # WGF (h = 2^-7 across all N in {1, 2, 8, 32})
                         kernel_type = "ula"
                         gain_type = "wgf"
                         p_J_val = 0.0
-                        h_val = wgf_h
+                        h_val = ula_h_wgf
 
                     batched_fn = get_batched_recursion_runner_theoph(
                         model_fold, N, T, kernel_type=kernel_type, gain_type=gain_type
@@ -382,26 +396,27 @@ def run_loso_all_methods(
                     )
                     if method in ("EFP", "EFP-MEADS", "EFP-local", "EFP-ULA"):
                         log_z_T = np.asarray(out["log_z_final"][0], dtype=np.float64)  # (110,)
-                        # Tilt weights on the 40^3 grid
-                        ratios = np.exp(lp_train_grid - log_z_T[None, :])
-                        log_q_unnorm = log_w_grid + (lam_train / float(n_train)) * np.sum(ratios, axis=1)
+                        eta_T = (lam_train / float(n_train)) * np.exp(-log_z_T)
+                        log_q_unnorm = log_w_grid + (phi_train_grid @ eta_T)
                         log_q_z = log_q_unnorm - float(logsumexp(log_q_unnorm))
                         q_z = np.exp(log_q_z)
                         sc = score_held_out_from_grid_weights(q_z, log_q_z, lp_test_grid, cdf_test_grid)
                         all_rows.append({"fold": s, "method": method, "N": N, "type": "tilt", **sc})
                     else:
-                        # WGF: pooled tail trajectory iterations 10,001-20,000 thinned by 10
                         th_tail = np.asarray(out["theta_hist"][0, 10000:20000:10, :, :], dtype=np.float64)
                         pts = th_tail.reshape(-1, 3)  # (1000*N, 3)
                         sc = score_held_out_from_particles(pts, None, t_s, y_s, dose_s, sigma_obs)
                         all_rows.append({"fold": s, "method": method, "N": N, "type": "cloud", **sc})
                 elif method == "2026-HMC-MEADS":
-                    batched_mc = get_batched_mc2026_runner_theoph(model_fold, N, T)
-                    out = batched_mc(th_b, kl_b)
-                    th_tail = np.asarray(out["theta_hist"][0, 10000:20000:10, :, :], dtype=np.float64)
-                    pts = th_tail.reshape(-1, 3)  # (1000*N, 3)
-                    sc = score_held_out_from_particles(pts, None, t_s, y_s, dose_s, sigma_obs)
-                    all_rows.append({"fold": s, "method": method, "N": N, "type": "cloud", **sc})
+                    if (s, int(N)) in existing_hmc_map:
+                        all_rows.append(dict(existing_hmc_map[(s, int(N))]))
+                    else:
+                        batched_mc = get_batched_mc2026_runner_theoph(model_fold, N, T)
+                        out = batched_mc(th_b, kl_b)
+                        th_tail = np.asarray(out["theta_hist"][0, 10000:20000:10, :, :], dtype=np.float64)
+                        pts = th_tail.reshape(-1, 3)  # (1000*N, 3)
+                        sc = score_held_out_from_particles(pts, None, t_s, y_s, dose_s, sigma_obs)
+                        all_rows.append({"fold": s, "method": method, "N": N, "type": "cloud", **sc})
 
         print(f"  [LOSO] Fold {s + 1:2d}/12 complete in {time.perf_counter() - t0_fold:.1f}s")
 
@@ -412,19 +427,41 @@ def run_loso_all_methods(
 
 
 def summarize_loso(df_loso: pd.DataFrame) -> List[Dict[str, Any]]:
-    """Aggregate 12-fold LOSO results into mean and SE across the 12 folds per (method, N)."""
+    """Aggregate 12-fold LOSO results into mean and SE across the 12 folds per (method, N),
+    plus paired differences `lppd_method - lppd_Q*(GL)` and number of folds where method > Q* (theoph_followup_v3.md §5).
+    """
+    qstar_sub = df_loso[df_loso["method"] == "Q* (quad)"].sort_values("fold")
+    qstar_lppd_by_fold = {int(r["fold"]): float(r["lppd"]) for _, r in qstar_sub.iterrows()}
+
     rows: List[Dict[str, Any]] = []
     for (method, N), grp in df_loso.groupby(["method", "N"], sort=False):
-        n_f = len(grp)
+        grp_s = grp.sort_values("fold")
+        n_f = len(grp_s)
+        diffs = [
+            float(r["lppd"]) - qstar_lppd_by_fold[int(r["fold"])]
+            for _, r in grp_s.iterrows()
+            if int(r["fold"]) in qstar_lppd_by_fold
+        ]
+        diffs_arr = np.asarray(diffs, dtype=np.float64)
+        diff_mean = float(np.mean(diffs_arr)) if len(diffs_arr) > 0 else float("nan")
+        diff_se = (
+            float(np.std(diffs_arr, ddof=1) / math.sqrt(len(diffs_arr)))
+            if len(diffs_arr) > 1
+            else 0.0
+        )
+        n_better = int(np.sum(diffs_arr > 1e-12))
         rows.append(
             {
                 "method": str(method),
                 "N": int(N),
                 "n_folds": int(n_f),
-                "lppd_mean": float(grp["lppd"].mean()),
-                "lppd_se": float(grp["lppd"].std(ddof=1) / math.sqrt(max(n_f, 1))),
-                "cov_90_mean": float(grp["cov_90"].mean()),
-                "cov_90_se": float(grp["cov_90"].std(ddof=1) / math.sqrt(max(n_f, 1))),
+                "lppd_mean": float(grp_s["lppd"].mean()),
+                "lppd_se": float(grp_s["lppd"].std(ddof=1) / math.sqrt(max(n_f, 1))),
+                "cov_90_mean": float(grp_s["cov_90"].mean()),
+                "cov_90_se": float(grp_s["cov_90"].std(ddof=1) / math.sqrt(max(n_f, 1))),
+                "diff_vs_Qstar_mean": diff_mean,
+                "diff_vs_Qstar_se": diff_se,
+                "folds_better_than_Qstar": n_better,
             }
         )
     return rows

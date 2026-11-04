@@ -189,7 +189,13 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
         "2026-HMC-MEADS": {"color": "#d62728", "marker": "d", "ls": ":", "label": "2026-HMC-MEADS"},
     }
 
-    df_m = df[(df["mode"] == "pointwise") & (df["variant"] == "main")]
+    df_m = df[
+        (df["mode"] == "pointwise")
+        & (
+            ((df["method"] != "WGF") & (df["variant"] == "main"))
+            | ((df["method"] == "WGF") & (df["variant"] == "h_2m7"))
+        )
+    ]
 
     # -----------------------------------------------------------------------
     # Figure 1 (`fig_theoph_main.{pdf,png}`): 4x6 small-multiples grid (1 column per method)
@@ -247,7 +253,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                 ax_v.fill_between(ckpts, grp["q25"], grp["q75"], color=st["color"], alpha=0.22)
             ax_v.set_xscale("log")
             ax_v.set_yscale("log")
-            ax_v.set_ylim(1.5e-5, 3.0e-2)
+            ax_v.set_ylim(2.0e-6, 3.0e-2)
             ax_v.set_xticks([1250, 2500, 5000, 10000, 20000])
             ax_v.get_xaxis().set_major_formatter(
                 matplotlib.ticker.FixedFormatter(["1.25k", "2.5k", "5k", "10k", "20k"])
@@ -292,7 +298,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                 ax_g.fill_between(ns, grp_g["q25"], grp_g["q75"], color=st["color"], alpha=0.22)
             ax_g.set_xscale("log", base=2)
             ax_g.set_yscale("log")
-            ax_g.set_ylim(8.0e-5, 2.0e4)
+            ax_g.set_ylim(2.0e-6, 2.0e4)
             ax_g.set_xticks(list(THEOPH_N_GRID))
             ax_g.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
             ax_g.set_title(f"{tier_short} $\\overline{{\\mathcal{{G}}}}(z_T)$: {method}")
@@ -319,6 +325,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
         sub_t = df_m[df_m["tier"] == tier]
         sub_n8 = sub_t[sub_t["N"] == 8]
         sub_20k = sub_t[sub_t["checkpoint"] == 20000]
+        cov_star = float(stage0[f"{tier}_pointwise"]["cov_90_star"])
         cov_temp = float(stage0[f"{tier}_pointwise"]["cov_90_temp"])
 
         row_cov = t_idx
@@ -352,8 +359,8 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                     color=st["color"],
                     alpha=0.22,
                 )
-            ax_c.axhline(0.90, color="k", ls="--", lw=1.2, label="Target $Q^*$ ($0.90$)")
-            ax_c.axhline(cov_temp, color="gray", ls=":", lw=1.2, label=f"$N=1$ Temp. ({cov_temp:.2f})")
+            ax_c.axhline(cov_star, color="k", ls="--", lw=1.2, label=f"Target $Q^*$ ({cov_star:.3f})")
+            ax_c.axhline(cov_temp, color="gray", ls=":", lw=1.2, label=f"$N=1$ Temp. ({cov_temp:.3f})")
             ax_c.set_xscale("log", base=2)
             ax_c.set_xticks(list(THEOPH_N_GRID))
             ax_c.get_xaxis().set_major_formatter(matplotlib.ticker.ScalarFormatter())
@@ -395,7 +402,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
             ax_w.set_xscale("log")
             ax_w.set_yscale("log")
             ax_w.set_xlim((8.0e-3, 1.5) if tier == "bateman" else (0.5, 140.0))
-            ax_w.set_ylim(1.5e-5, 3.0e-2)
+            ax_w.set_ylim(2.0e-6, 3.0e-2)
             ax_w.get_xaxis().set_minor_formatter(matplotlib.ticker.NullFormatter())
             ax_w.set_title(f"{tier_short} Time ($N=8$): {method}")
             ax_w.set_xlabel("Wall-clock time (s)")
@@ -455,7 +462,7 @@ def generate_theoph_figures(df: pd.DataFrame, stage0: Dict[str, Any]) -> None:
                     ax.fill_between(ckpts, grp["q25"], grp["q75"], color=st["color"], alpha=0.22)
                 ax.set_xscale("log")
                 ax.set_yscale("log")
-                ax.set_ylim(1.0e-5, 3.0e-1)
+                ax.set_ylim(2.0e-6, 1.5)
                 ax.set_xticks([1250, 2500, 5000, 10000, 20000])
                 ax.get_xaxis().set_major_formatter(
                     matplotlib.ticker.FixedFormatter(["1.25k", "2.5k", "5k", "10k", "20k"])
@@ -491,11 +498,13 @@ def write_theoph_summary(
     """Write comprehensive Markdown report `results/exp_theoph_summary.md`."""
     lines = [
         "# Population Pharmacokinetic Inference (`Theoph`) — Experimental Summary (`mean ± sd` across 10 seeds)\n",
-        "## 1. Stage 0 Pre-Check & 3D Gauss–Hermite Quadrature Reference ($M_{\\mathrm{quad}} = 40^3 = 64,000$)\n",
-        "| Tier | Mode | $d$ | $\\lambda$ | $\\|z^* - \\mu(z^*)\\|_\\infty / \\|z^*\\|_\\infty$ | $J(Q^*)$ | $\\mathrm{KL}(Q^* \\parallel \\Pi)$ | $\\lambda \\rho^*$ | $w^*(A)$ ($Q^*$) | $w_{\\mathrm{temp}}(A)$ ($N=1$) | $w_{\\mathrm{TS}}(A)$ (Two-Stage) | Peak $[1,4]\\text{ hr}$ Structural 90% Width ($Q^*$ / Two-Stage / $N=1$) | `cov_90` ($Q^*$ / Two-Stage / $N=1$) |",
+        "## 1. Stage 0 Pre-Check & 3D Gauss–Legendre Quadrature Reference ($240 \\times 80 \\times 80 = 1,536,000$)\n",
+        "| Tier | Mode | $d$ | $\\lambda$ | $\\|z^* - \\mu(z^*)\\|_\\infty / \\|z^*\\|_\\infty$ | $J(Q^*)$ | $\\mathrm{KL}(Q^* \\parallel \\Pi)$ | $\\lambda \\rho^*$ | $w^*(A)$ ($Q^*$, $k_a > 3$) | $w_{\\mathrm{temp}}(A)$ ($N=1$) | $w_{\\mathrm{TS}}(A)$ (Two-Stage) | Peak $[1,4]\\text{ hr}$ Structural 90% Width ($Q^*$ / Two-Stage / $N=1$) | `cov_90` ($Q^*$ / Two-Stage / $N=1$) |",
         "|---|---|---:|---:|---|---|---|---|---|---|---|---|---|",
     ]
-    for k in ("bateman_pointwise", "mm_ode_pointwise", "bateman_windowed", "mm_ode_windowed"):
+    for k in ("bateman_pointwise", "mm_ode_pointwise"):
+        if k not in stage0:
+            continue
         v = stage0[k]
         lines.append(
             f"| `{v['tier']}` | `{v['mode']}` | {v['d']} | `{v['lam']:.4f}` | `{v['rel_residual']:.2e}` | "
@@ -505,19 +514,28 @@ def write_theoph_summary(
             f"**`{v['cov_90_star']:.4f}`** / `{v.get('cov_90_ts', float('nan')):.4f}` / `{v['cov_90_temp']:.4f}` |"
         )
 
+    df_active = df[
+        (df["mode"] == "pointwise")
+        & (
+            ((df["method"] != "WGF") & (df["variant"] == "main"))
+            | ((df["method"] == "WGF") & (df["variant"] == "h_2m7"))
+        )
+        & (df["checkpoint"] == 20000)
+    ]
+
     for sec_idx, (tier, tier_title) in enumerate([
-        ("bateman", "Tier 1: Analytical 1-Compartment Bateman Model (`theoph_bateman`, Mode A $d=120$)"),
-        ("mm_ode", "Tier 2: Nonlinear Michaelis–Menten RK4 ODE Model (`theoph_mm_ode`, Mode A $d=120$)"),
+        ("bateman", "Tier 1: Analytical 1-Compartment Bateman Model (`theoph_bateman`, $d=120$)"),
+        ("mm_ode", "Tier 2: Nonlinear Michaelis–Menten RK4 ODE Model (`theoph_mm_ode`, $d=120$)"),
     ], start=2):
         lines.append(f"\n## {sec_idx}. {tier_title} — Final Checkpoint ($T = 20,000$, `mean ± sd` across 10 seeds)\n")
         lines.append(
-            "> **Note on Metric Evaluation:** For **EFP** rows (`EFP`, `EFP-MEADS`, `EFP-local`, `EFP-ULA`), primal metrics ($W_1$, `subpop_wt_err`, `cov_90`, $\\mathcal{S}$) are evaluated on the dual tilt $Q_{z_t}$ via $40^3$ Gauss–Hermite quadrature, because $z_t$ is the algorithm's output; the $N$-particle bank is an auxiliary Monte Carlo device of fixed size $N$. For **cloud** rows (`WGF`, `2026-HMC-MEADS`), primal metrics are evaluated on the empirical pooled trajectory over the second half of the run (the algorithm's output), and dual metrics ($V$, $\\overline{\\mathcal{G}}$) are evaluated at the ergodic moment average $\\hat{z}_T$; $\\mathcal{S}(z_T)$ is omitted (`—`) for cloud rows since they do not maintain a dual tilt.\n"
+            "> **Note on Metric Evaluation:** All reference quantities are evaluated on the converged $240 \\times 80 \\times 80$ Gauss–Legendre (GL) grid on $[\\mu_{0j}-5\\sigma_{0j}, \\mu_{0j}+5\\sigma_{0j}]$. Both EFP tilts $Q_{z_T}$ and empirical particle clouds (`WGF` with $h=2^{-7}$, `2026-HMC-MEADS`) evaluate $W_1(\\theta_j) = \\int |F_{\\mathrm{est}}(x) - F^*(x)|\\,\\mathrm{d}x$ on the same 2,000-point grid against the GL marginal CDF $F^*$, and evaluate fast-absorber mass on $A = \\{k_a > 3.0\\text{ hr}^{-1}\\}$ ($\\theta_1 > \\log 3$).\n"
         )
         lines.append(
             "| $N$ | Method | Fails | $V(z_T)$ | $\\overline{\\mathcal{G}}(z_T)$ | $\\mathcal{S}(z_T)$ | $W_1(\\theta_1)$ ($k_a$) | $W_1(\\theta_2)$ ($k_e$) | $W_1(\\theta_3)$ ($V$) | `subpop_wt_err` | `cov_90` | `evals_per_iter_part` | `wall_clock_s` (s) |"
         )
         lines.append("|---:|---|---:|---|---|---|---|---|---|---|---|---:|---:|")
-        sub_t = df[(df["tier"] == tier) & (df["mode"] == "pointwise") & (df["variant"] == "main") & (df["checkpoint"] == 20000)]
+        sub_t = df_active[df_active["tier"] == tier]
         for N in THEOPH_N_GRID:
             sub_n = sub_t[sub_t["N"] == N]
             for method in THEOPH_METHODS:
