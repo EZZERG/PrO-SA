@@ -1169,16 +1169,21 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
                 cell_df = df_large[mask_cell] if not df_large.empty else pd.DataFrame()
 
                 already_gl = False
+                already_joint_da = (method != "2026-HMC-MEADS")
                 if len(cell_df) == len(LARGE_N_SEEDS) * 2:
                     try:
                         t0_dict = json.loads(str(cell_df.iloc[0]["tunables"]))
                         already_gl = (t0_dict.get("ref_grid") == REF_GRID_TAG)
+                        if method == "2026-HMC-MEADS":
+                            has_acc = "hmc_accept_rate" in cell_df.columns and cell_df["hmc_accept_rate"].notna().all()
+                            already_joint_da = bool(t0_dict.get("joint_da", False)) or has_acc
                     except Exception:
                         already_gl = False
+                        already_joint_da = False
 
                 snap_10k = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_large_N_N{N}_t10000.npz"
                 snap_20k = SNAPSHOTS_DIR / f"theoph_{tier}_pointwise_{method}_large_N_N{N}_t20000.npz"
-                has_snaps = snap_10k.exists() and snap_20k.exists()
+                has_snaps = snap_10k.exists() and snap_20k.exists() and already_joint_da
 
                 if already_gl and has_snaps:
                     print(f"  [skip cached GL large-N] {tier:7s} N={N:4d} {method:15s}")
@@ -1256,13 +1261,50 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
                 m_W1 = float(np.mean([r["W1_ka"] for r in f_rows])) if f_rows else float("nan")
                 m_sub = float(np.mean([r["subpop_wt_err"] for r in f_rows])) if f_rows else float("nan")
                 m_wall = float(np.mean([r["wall_clock_s"] for r in rows if r["checkpoint"] == 20000]))
+                m_acc = float(np.mean([r.get("hmc_accept_rate", float("nan")) for r in f_rows])) if f_rows else float("nan")
+                m_eps = float(np.mean([r.get("eps", float("nan")) for r in f_rows])) if f_rows else float("nan")
                 print(
                     f"  [large-N] {tier:7s} N={N:4d} {method:15s}: "
                     f"V={m_V:.3e}, W1_ka={m_W1:.4f}, subpop_err={m_sub:.4f}, "
+                    f"eps={m_eps:.4f}, acc={m_acc:.3f}, "
                     f"wall={m_wall:.2f}s/seed (total {time.perf_counter() - t0:.1f}s)"
                 )
 
     df_large.to_csv(large_csv, index=False)
+
+    # Ensure hmc_accept_rate is populated in df_main for 2026-HMC-MEADS on LARGE_N_SEEDS at N in {1..32}
+    if "hmc_accept_rate" not in df_main.columns:
+        df_main["hmc_accept_rate"] = float("nan")
+    main_updated = False
+    for tier in ("bateman", "mm_ode"):
+        model, _, _, _ = make_theoph_model_and_ref(tier=tier, mode="pointwise")
+        tier_id = 0 if model.tier == "bateman" else 1
+        for N in THEOPH_N_GRID:
+            m_mask = (
+                (df_main["tier"] == tier)
+                & (df_main["mode"] == "pointwise")
+                & (df_main["method"] == "2026-HMC-MEADS")
+                & (df_main["variant"] == "main")
+                & (df_main["N"] == int(N))
+                & (df_main["seed"].isin(LARGE_N_SEEDS))
+            )
+            if m_mask.any() and df_main.loc[m_mask, "hmc_accept_rate"].isna().any():
+                cell_seed = 7000 + 1000 * tier_id + int(N)
+                th_b, _, _, kl_b, _ = prepare_seed_batch_inputs_theoph(
+                    cell_seed, LARGE_N_SEEDS, int(N), model
+                )
+                runner = get_batched_mc2026_runner_theoph(model, int(N), 20000)
+                res_acc = runner(th_b, kl_b)
+                hmc_accs = np.asarray(res_acc["hmc_accs_hist"])
+                for s_i, r_seed in enumerate(LARGE_N_SEEDS):
+                    for ckpt in DEFAULT_CHECKPOINTS:
+                        r_mask = m_mask & (df_main["seed"] == int(r_seed)) & (df_main["checkpoint"] == int(ckpt))
+                        if r_mask.any():
+                            df_main.loc[r_mask, "hmc_accept_rate"] = float(hmc_accs[s_i, ckpt - 1]) / float(ckpt)
+                main_updated = True
+                jax.clear_caches()
+    if main_updated:
+        df_main.to_csv(RESULTS_DIR / "exp_theoph_results.csv", index=False)
 
     # Combine N in {1, 2, 4, 8, 16, 32} (seeds 10, 11, 12) from df_main with df_large (N in {64..1024})
     active_small_mask = (
@@ -1280,7 +1322,11 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
         & (df_large["method"].isin(LARGE_N_METHODS))
         & (df_large["seed"].isin(LARGE_N_SEEDS))
     ]
-    df_comb = pd.concat([sub_small, sub_big], ignore_index=True)
+    df_comb = pd.concat([sub_small, sub_big], ignore_index=True).copy()
+    df_comb["eps_val"] = [
+        json.loads(str(t)).get("eps") if pd.notna(t) else float("nan")
+        for t in df_comb["tunables"]
+    ]
 
     # Load old GH40 reference error D_L(z*_GH40, z*_GL) if available
     conv_path = RESULTS_DIR / "theoph_reference_convergence.json"
@@ -1319,6 +1365,10 @@ def step5_large_N_sweep(df_main: pd.DataFrame) -> Dict[str, Any]:
                 subpop_sd=("subpop_wt_err", "std"),
                 evals_mean=("evals", "mean"),
                 wall_mean=("wall_clock_s", "mean"),
+                eps_mean=("eps_val", "mean"),
+                hmc_accept_rate_mean=("hmc_accept_rate", "mean"),
+                stall_frac_gt100_mean=("stall_frac_gt100", "mean"),
+                max_rej_streak_mean=("max_rej_streak", "mean"),
             ).reset_index()
 
             # Fit log-log slope on N >= 64 and on N >= 8

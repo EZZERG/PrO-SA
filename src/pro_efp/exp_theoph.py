@@ -129,9 +129,11 @@ def get_batched_mc2026_runner_theoph(
     model: TheophModel,
     N: int,
     T: int,
+    joint_da: bool | None = None,
 ):
     """Return cached vmap-over-seeds JIT function for 2026-HMC-MEADS on Theta^N (L_f = 10)."""
-    key = (id(model), N, T, "hmc_meads")
+    use_joint_da = (N >= 64) if joint_da is None else bool(joint_da)
+    key = (id(model), N, T, "hmc_meads", use_joint_da)
     if key in _VMAP_MC2026_CACHE_THEOPH:
         return _VMAP_MC2026_CACHE_THEOPH[key]
     scan_fn = make_mc2026_scan_fn(
@@ -142,6 +144,8 @@ def get_batched_mc2026_runner_theoph(
         alpha=1,
         hmc_L_f=10,
         with_single_jump=False,
+        joint_da=use_joint_da,
+        target_accept=0.75,
     )
     batched = jax.jit(jax.vmap(scan_fn, in_axes=(0, 0)))
     _VMAP_MC2026_CACHE_THEOPH[key] = batched
@@ -352,6 +356,7 @@ def run_theoph_cell(
         j_props_hist = np.asarray(out["jump_props_hist"])
         j_accs_hist = np.asarray(out["jump_accs_hist"])
         j_cross_hist = np.asarray(out["jump_crosses_hist"])
+        hmc_accs_hist = None
         max_streak_hist = np.asarray(out["max_streak_hist"])
         gt100_steps_hist = np.asarray(out["gt100_steps_hist"])
         failed_arr = np.asarray(out["failed"])
@@ -376,6 +381,7 @@ def run_theoph_cell(
         j_props_hist = None
         j_accs_hist = None
         j_cross_hist = None
+        hmc_accs_hist = np.asarray(out["hmc_accs_hist"])
         max_streak_hist = np.asarray(out["max_streak_hist"])
         gt100_steps_hist = np.asarray(out["gt100_steps_hist"])
         failed_arr = np.asarray(out["failed"])
@@ -504,6 +510,7 @@ def run_theoph_cell(
                         **m,
                         "jump_accept_rate": j_acc_rate,
                         "jump_basin_cross_frac": j_cross_frac,
+                        "hmc_accept_rate": float("nan"),
                         "max_rej_streak": int(max_streak_hist[s_idx, idx]),
                         "stall_frac_gt100": float(gt100_steps_hist[s_idx, idx]) / float(max(ckpt * N, 1)),
                         "failed": failed_now,
@@ -591,6 +598,7 @@ def run_theoph_cell(
                     "eps": float(meads_eps[s_idx]) if method != "WGF" else None,
                     "rho": float(meads_rho[s_idx]) if method != "WGF" else None,
                     "diag_P": [float(x) for x in meads_diag_P[s_idx]],
+                    "joint_da": bool(N >= 64) if method != "WGF" else False,
                 }
                 rows.append(
                     {
@@ -614,6 +622,11 @@ def run_theoph_cell(
                         **m,
                         "jump_accept_rate": float("nan"),
                         "jump_basin_cross_frac": float("nan"),
+                        "hmc_accept_rate": (
+                            float(hmc_accs_hist[s_idx, idx]) / float(max(ckpt, 1))
+                            if hmc_accs_hist is not None and not failed_now
+                            else float("nan")
+                        ),
                         "max_rej_streak": int(max_streak_hist[s_idx, idx]),
                         "stall_frac_gt100": float(gt100_steps_hist[s_idx, idx]) / float(max(ckpt * N, 1)),
                         "failed": failed_now,

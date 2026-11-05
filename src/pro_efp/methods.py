@@ -962,9 +962,11 @@ def make_mc2026_scan_fn(
     warmup_iters: int = 1000,
     with_single_jump: bool = False,
     semi_conjugate: bool = False,
+    joint_da: bool = False,
+    target_accept: float = 0.75,
 ):
     """Build a JIT-compiled scan runner for McLatchie et al. 2026 on Theta^N (MATH_BLUEPRINT.md §5):
-    sampler_type: 'blocked_gibbs' or 'hmc'
+    sampler_type: 'blocked_gibbs', 'hmc', or 'hmc_meads' (with optional joint dual averaging `joint_da` for large N).
     """
     cache_key = (
         "mc2026",
@@ -978,6 +980,8 @@ def make_mc2026_scan_fn(
         warmup_iters,
         with_single_jump,
         semi_conjugate,
+        joint_da,
+        target_accept,
     )
     if cache_key in _SCAN_CACHE:
         return _SCAN_CACHE[cache_key]
@@ -995,6 +999,8 @@ def make_mc2026_scan_fn(
             u_bank_0 = jax.random.normal(k_mom_init, shape=theta_0.shape, dtype=jnp.float64)
             U_0, gU_0, lp_0, lmu_0 = energy_and_grad_U_N(theta_0, model)
             init_evals = jnp.int64(N)
+            da_init_step = 0.20 * ((float(max(N, 64)) / 64.0) ** (-0.25)) if joint_da else init_step
+            da_0 = init_dual_averaging(da_init_step)
 
             if n_aux_banks > 0:
                 th_aux_0 = jnp.broadcast_to(theta_0[None, :, :], (n_aux_banks, N, d_dim)).copy()
@@ -1029,12 +1035,14 @@ def make_mc2026_scan_fn(
                     gU_aux,
                     lp_aux,
                     lmu_aux,
+                    da_state,
                     meads_eps,
                     meads_gamma,
                     meads_alpha,
                     meads_rho,
                     meads_sigma,
                     cum_evals,
+                    cum_accs,
                     curr_streak,
                     max_streak,
                     gt100_steps,
@@ -1049,10 +1057,11 @@ def make_mc2026_scan_fn(
                 eps_m, gam_m, alp_m, rho_m, sig_m = meads_determine_parameters(
                     th_all, g_all, t + 1
                 )
+                eps_use = current_step_size(da_state, True) if joint_da else eps_m
 
                 step_key = jax.random.fold_in(k_loop, t)
                 k_hmc, k_jmp = jax.random.split(step_key)
-                th_cand, u_cand, U_cand, gU_cand, lp_cand, lmu_cand, _, ev = hmc_theta_N_meads_step(
+                th_cand, u_cand, U_cand, gU_cand, lp_cand, lmu_cand, acc_p, ev = hmc_theta_N_meads_step(
                     k_hmc,
                     th_bank,
                     u_bank,
@@ -1060,11 +1069,14 @@ def make_mc2026_scan_fn(
                     gU_curr,
                     lp_curr,
                     lmu_curr,
-                    eps_m,
+                    eps_use,
                     rho_m,
                     sig_m,
                     model,
                     L_f=hmc_L_f,
+                )
+                da_next = update_dual_averaging(
+                    da_state, acc_p, target_accept=target_accept, active=jnp.bool_(joint_da)
                 )
                 step_evals = ev
                 if with_single_jump:
@@ -1086,7 +1098,7 @@ def make_mc2026_scan_fn(
                         _,
                     ) = jax.vmap(
                         lambda k, th_a, u_a, U_a, gU_a, lp_a, lmu_a: hmc_theta_N_meads_step(
-                            k, th_a, u_a, U_a, gU_a, lp_a, lmu_a, eps_m, rho_m, sig_m, model, L_f=hmc_L_f
+                            k, th_a, u_a, U_a, gU_a, lp_a, lmu_a, eps_use, rho_m, sig_m, model, L_f=hmc_L_f
                         )
                     )(aux_keys, th_aux, u_aux, U_aux, gU_aux, lp_aux, lmu_aux)
                 else:
@@ -1120,6 +1132,8 @@ def make_mc2026_scan_fn(
                 evals_next = cum_evals + step_evals
 
                 unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                accepted_joint = jnp.any(~unchanged_j)
+                accs_next = cum_accs + jnp.where(accepted_joint, jnp.int64(1), jnp.int64(0))
                 curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
                 max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
                 added_gt100 = jnp.sum(
@@ -1130,6 +1144,7 @@ def make_mc2026_scan_fn(
                     )
                 )
                 gt100_steps_next = gt100_steps + added_gt100
+                eps_out = current_step_size(da_next, False) if joint_da else eps_m
 
                 new_carry = (
                     th_next,
@@ -1144,12 +1159,14 @@ def make_mc2026_scan_fn(
                     gU_aux_next,
                     lp_aux_next,
                     lmu_aux_next,
-                    eps_m,
+                    da_next,
+                    eps_out,
                     gam_m,
                     alp_m,
                     rho_m,
                     sig_m,
                     evals_next,
+                    accs_next,
                     curr_streak_next,
                     max_streak_next,
                     gt100_steps_next,
@@ -1157,7 +1174,7 @@ def make_mc2026_scan_fn(
                     diverged_next,
                     first_fail_next,
                 )
-                history_out = (th_next, lmu_next, evals_next, max_streak_next, gt100_steps_next)
+                history_out = (th_next, lmu_next, evals_next, accs_next, max_streak_next, gt100_steps_next)
                 return new_carry, history_out
 
             w_len = min(warmup_iters, T)
@@ -1174,12 +1191,14 @@ def make_mc2026_scan_fn(
                 gU_aux_0,
                 lp_aux_0,
                 lmu_aux_0,
-                jnp.float64(init_step),
+                da_0,
+                jnp.float64(da_init_step),
                 jnp.float64(1.0),
                 jnp.float64(0.1),
                 jnp.float64(0.9),
                 jnp.ones((d_dim,), dtype=jnp.float64),
                 init_evals,
+                jnp.int64(0),
                 jnp.zeros((N,), dtype=jnp.int64),
                 jnp.int64(0),
                 jnp.int64(0),
@@ -1203,12 +1222,14 @@ def make_mc2026_scan_fn(
                 _,
                 _,
                 _,
+                da_w,
                 eps_f,
                 gam_f,
                 alp_f,
                 rho_f,
                 sig_f,
                 evals_w,
+                accs_w,
                 curr_streak_w,
                 max_streak_w,
                 gt100_steps_w,
@@ -1226,6 +1247,7 @@ def make_mc2026_scan_fn(
                     lp_curr,
                     lmu_curr,
                     cum_evals,
+                    cum_accs,
                     curr_streak,
                     max_streak,
                     gt100_steps,
@@ -1272,6 +1294,8 @@ def make_mc2026_scan_fn(
                 evals_next = cum_evals + step_evals
 
                 unchanged_j = jnp.all(th_next == th_bank, axis=-1)
+                accepted_joint = jnp.any(~unchanged_j)
+                accs_next = cum_accs + jnp.where(accepted_joint, jnp.int64(1), jnp.int64(0))
                 curr_streak_next = jnp.where(unchanged_j, curr_streak + 1, jnp.int64(0))
                 max_streak_next = jnp.maximum(max_streak, jnp.max(curr_streak_next))
                 added_gt100 = jnp.sum(
@@ -1291,6 +1315,7 @@ def make_mc2026_scan_fn(
                     lp_next,
                     lmu_next,
                     evals_next,
+                    accs_next,
                     curr_streak_next,
                     max_streak_next,
                     gt100_steps_next,
@@ -1298,7 +1323,7 @@ def make_mc2026_scan_fn(
                     diverged_next,
                     first_fail_next,
                 )
-                history_out = (th_next, lmu_next, evals_next, max_streak_next, gt100_steps_next)
+                history_out = (th_next, lmu_next, evals_next, accs_next, max_streak_next, gt100_steps_next)
                 return new_carry, history_out
 
             if T > w_len:
@@ -1310,6 +1335,7 @@ def make_mc2026_scan_fn(
                     lp_w,
                     lmu_w,
                     evals_w,
+                    accs_w,
                     curr_streak_w,
                     max_streak_w,
                     gt100_steps_w,
@@ -1328,6 +1354,7 @@ def make_mc2026_scan_fn(
                     _,
                     lmu_final,
                     evals_final,
+                    accs_final,
                     _,
                     _,
                     _,
@@ -1342,16 +1369,18 @@ def make_mc2026_scan_fn(
                 th_final = th_w
                 lmu_final = lmu_w
                 evals_final = evals_w
+                accs_final = accs_w
                 failed_final = failed_w
                 diverged_final = diverged_w
                 first_fail_final = first_fail_w
                 history = warm_h
 
-            th_hist, lmu_hist, evals_hist, max_streak_hist, gt100_steps_hist = history
+            th_hist, lmu_hist, evals_hist, accs_hist, max_streak_hist, gt100_steps_hist = history
             return {
                 "theta_hist": th_hist,
                 "log_mu_hist": lmu_hist,
                 "evals_hist": evals_hist,
+                "hmc_accs_hist": accs_hist,
                 "max_streak_hist": max_streak_hist,
                 "gt100_steps_hist": gt100_steps_hist,
                 "theta_final": th_final,
