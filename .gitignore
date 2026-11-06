@@ -8,9 +8,11 @@ __pycache__/
 
 # JAX Compilation Cache
 .jax_cache/
+.jax_cache_det/
 
 # Untracked Plans, Reports, Data, Results, Figures, Snapshots, Logs, and Archives
 markdowns/
+reports/
 data/
 results/
 figures/
