@@ -12,33 +12,68 @@ import pytest
 from pro_efp.nn.architectures import (
     ArchitectureSpec,
     ParamSlice,
+    build_synthetic_mlp,
     build_tier0_fmnist_cnn,
     build_tier1_resnet20_frn,
 )
 from pro_efp.nn.core import (
     block_tracking_update_logz,
+    compute_b_factor,
+    compute_endpoint_log_mean,
     compute_local_gain_beta,
+    compute_tracker_log_target,
     cv_gradient_single,
     data_grad_batch,
     data_grad_microbatched,
     data_loss_mean_scaled,
+    discrete_prior_stationary_variance,
     evaluate_bank_features_chunked,
     evaluate_features_batch,
     joint_pro_sghmc_step,
     plain_gradient_single,
     prepare_batch_images,
+    raw_labelled_log_probs_batch,
+    raw_labelled_log_probs_from_logits,
+    raw_logit_data_descent_force,
+    raw_particle_data_grad_batch,
+    raw_particle_data_loss_from_logits,
+    raw_particle_data_loss_mean_scaled,
+    raw_particle_detached_ce_loss_from_logits,
+    raw_particle_full_grad_batch,
+    raw_particle_weights_from_log_probs,
+    raw_sghmc_step_vector,
     sghmc_step_vector,
     snapshot_reference,
+    tracker_batch_loss_and_grad,
+    tracker_batch_loss_from_logits,
+    tracker_kl_loss_from_log_probs,
+    tracker_logit_gradient_from_logits,
     weighted_ce_grad_batch,
 )
-from pro_efp.nn.data import load_cifar10, load_fashion_mnist
+from pro_efp.nn.data import (
+    FreshStreamBatchSource,
+    HostArrayBatchSource,
+    StatelessGeneratorBatchSource,
+    TwoStreamBatchLoader,
+    load_cifar10,
+    load_fashion_mnist,
+    load_host_fashion_mnist_splits,
+    stratified_fmnist_val_subdivision,
+)
 from pro_efp.nn.methods import (
     EFPCheckpointState,
+    TwoStreamAuditState,
+    TwoStreamCheckpointState,
+    TwoStreamConfig,
     _de_member_loss,
     build_compiled_efp_mover,
+    build_compiled_two_stream_kernels,
     compute_initial_logz0,
     init_efp_state,
+    init_two_stream_audit_state,
+    init_two_stream_state,
     perform_outer_efp_iteration,
+    perform_two_stream_round,
 )
 from pro_efp.nn.metrics import (
     compute_final_certificate,
@@ -629,3 +664,588 @@ def test_check13_deep_ensemble_equivalence_with_noise_off_and_unit_weights(fmnis
         )
 
     np.testing.assert_allclose(th_a, th_b, rtol=1e-4, atol=1e-5)
+
+
+# ===========================================================================
+# Handoff Section 6 & Section 7 Mandatory Mathematical & Commissioning Tests
+# ===========================================================================
+
+def test_handoff_sec6_1_particle_and_tracker_derivatives():
+    """Handoff §6.1:
+      - Hold denominator fixed when perturbing particle logits in a finite-difference check.
+      - At matched true-label log probabilities -120, ratio is 1 and single-example true-logit data descent
+        force before b is about 1, including in production precision (float32).
+      - For p_y = 10^-4, q_y = 0.4, weight is 0.00025.
+      - Multiplying b by ten multiplies only the data force by ten.
+      - For a tracker update with q_t = 0.2, hat_m_t^+ = 0.8, alpha = 0.25: target is 0.35;
+        at old prediction loss is 0.1903842121 and derivative w.r.t. log q is -0.75.
+      - Test endpoints alpha = 0, 1 and both differentiation boundaries.
+    """
+    # 1. Matched true-label log probabilities -120 in production precision (float32) and float64
+    for dt in (jnp.float32, jnp.float64):
+        # Construct 10-class logits where class 0 has logit -120 and class 1 has logit 0, others -1e9
+        # Then log_softmax(logits)[0] == -120.0
+        logits_120 = jnp.array([[-120.0, 0.0, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9, -1e9]], dtype=dt)
+        y_0 = jnp.array([0], dtype=jnp.int32)
+        log_p_120 = raw_labelled_log_probs_from_logits(logits_120, y_0)
+        log_q_120 = jnp.array([-120.0], dtype=dt)
+        np.testing.assert_allclose(np.asarray(log_p_120), -120.0, rtol=1e-6, atol=1e-6)
+
+        w_120 = raw_particle_weights_from_log_probs(log_p_120, log_q_120)
+        np.testing.assert_allclose(float(w_120[0]), 1.0, rtol=1e-6, atol=1e-6)
+
+        # Single-example data descent force in logit space before b
+        force_formula = raw_logit_data_descent_force(logits_120, y_0, log_q_120, b_factor=1.0)
+        force_autodiff = -jax.grad(
+            lambda f: raw_particle_data_loss_from_logits(f, y_0, log_q_120, b_factor=1.0)
+        )(logits_120)
+        force_detached_ce = -jax.grad(
+            lambda f: raw_particle_detached_ce_loss_from_logits(f, y_0, log_q_120, b_factor=1.0)
+        )(logits_120)
+
+        np.testing.assert_allclose(float(force_formula[0, 0]), 1.0, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(float(force_autodiff[0, 0]), 1.0, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(float(force_detached_ce[0, 0]), 1.0, rtol=1e-6, atol=1e-6)
+
+    # 2. For p_y = 10^-4, q_y = 0.4, weight is 0.00025
+    for dt in (jnp.float32, jnp.float64):
+        lp = jnp.log(jnp.array([1e-4], dtype=dt))
+        lq = jnp.log(jnp.array([0.4], dtype=dt))
+        w_val = float(raw_particle_weights_from_log_probs(lp, lq)[0])
+        np.testing.assert_allclose(w_val, 0.00025, rtol=1e-6, atol=1e-9)
+
+    # 3. Finite-difference check on particle logits with denominator held fixed + float32 vs float64 comparison
+    arch_syn = build_synthetic_mlp(input_shape=(4, 4, 1), hidden_dim=8, num_classes=4)
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(6101), 3)
+    th_f32 = arch_syn.sample_prior(k1, 1, dtype=jnp.float32)[0]
+    th_f64 = th_f32.astype(jnp.float64)
+    x_b32 = jax.random.normal(k2, shape=(16, 4, 4, 1), dtype=jnp.float32)
+    x_b64 = x_b32.astype(jnp.float64)
+    y_b = jax.random.randint(k3, shape=(16,), minval=0, maxval=4, dtype=jnp.int32)
+    lq_b64 = jnp.linspace(-2.5, -0.3, 16, dtype=jnp.float64)
+    lq_b32 = lq_b64.astype(jnp.float32)
+
+    g_f32 = np.asarray(raw_particle_data_grad_batch(arch_syn, th_f32, x_b32, y_b, lq_b32, b_factor=10.0))
+    g_f64 = np.asarray(raw_particle_data_grad_batch(arch_syn, th_f64, x_b64, y_b, lq_b64, b_factor=10.0))
+    np.testing.assert_allclose(g_f32, g_f64, rtol=1e-4, atol=1e-6)
+
+    # Finite difference on particle logits holding log_q fixed
+    logits64 = arch_syn.apply(th_f64, x_b64)
+    grad_logits_ad = np.asarray(
+        jax.grad(lambda f: raw_particle_data_loss_from_logits(f, y_b, lq_b64, b_factor=10.0))(logits64)
+    )
+    eps_fd = 1e-6
+    grad_logits_fd = np.zeros_like(grad_logits_ad)
+    for i in range(4):
+        for c in range(4):
+            e_ic = jnp.zeros_like(logits64).at[i, c].set(eps_fd)
+            lp_plus = float(raw_particle_data_loss_from_logits(logits64 + e_ic, y_b, lq_b64, b_factor=10.0))
+            lp_minus = float(raw_particle_data_loss_from_logits(logits64 - e_ic, y_b, lq_b64, b_factor=10.0))
+            grad_logits_fd[i, c] = (lp_plus - lp_minus) / (2.0 * eps_fd)
+    np.testing.assert_allclose(grad_logits_ad[:4], grad_logits_fd[:4], rtol=1e-7, atol=1e-8)
+
+    # 4. Multiplying b by ten multiplies only the data force by ten (prior force unchanged)
+    n_tr = 55_000
+    g_prior = np.asarray(arch_syn.prior_grad(th_f64) / float(n_tr))
+    g_tot_b1 = np.asarray(raw_particle_full_grad_batch(arch_syn, th_f64, x_b64, y_b, lq_b64, n_tr, b_factor=1.0))
+    g_tot_b10 = np.asarray(raw_particle_full_grad_batch(arch_syn, th_f64, x_b64, y_b, lq_b64, n_tr, b_factor=10.0))
+    data_b1 = g_tot_b1 - g_prior
+    data_b10 = g_tot_b10 - g_prior
+    np.testing.assert_allclose(data_b10, 10.0 * data_b1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(g_tot_b10 - 10.0 * data_b1, g_prior, rtol=1e-12, atol=1e-12)
+
+    # 5. Tracker update fixture: q_t = 0.2, hat_m_t^+ = 0.8, alpha = 0.25 -> T = 0.35,
+    #    loss at old prediction = 0.1903842121, derivative w.r.t. log q = -0.75
+    for dt, tol in ((jnp.float64, 1e-10), (jnp.float32, 1e-6)):
+        lq_old = jnp.log(jnp.array([0.2], dtype=dt))
+        lm_end = jnp.log(jnp.array([0.8], dtype=dt))
+        log_T = compute_tracker_log_target(lq_old, lm_end, 0.25)
+        T_val = float(jnp.exp(log_T)[0])
+        np.testing.assert_allclose(T_val, 0.35, rtol=tol, atol=tol)
+
+        loss_at_old = float(tracker_kl_loss_from_log_probs(log_T, lq_old)[0])
+        np.testing.assert_allclose(loss_at_old, 0.1903842121, rtol=tol, atol=tol)
+
+        d_loss_d_logq = float(jax.grad(lambda v: jnp.sum(tracker_kl_loss_from_log_probs(log_T, v)))(lq_old)[0])
+        np.testing.assert_allclose(d_loss_d_logq, -0.75, rtol=tol, atol=tol)
+
+        # Also check near-zero d = log T - log q accuracy (e.g. d = 1e-7)
+        lq_near = log_T - jnp.array([1e-5], dtype=dt)
+        loss_near = float(tracker_kl_loss_from_log_probs(log_T, lq_near)[0])
+        np.testing.assert_allclose(loss_near, 0.5e-10, rtol=1e-2 if dt == jnp.float32 else 1e-6, atol=1e-12)
+
+    # 6. Endpoints alpha = 0 and alpha = 1
+    lq_0 = compute_tracker_log_target(jnp.log(jnp.array([0.2])), jnp.log(jnp.array([0.8])), 0.0)
+    lq_1 = compute_tracker_log_target(jnp.log(jnp.array([0.2])), jnp.log(jnp.array([0.8])), 1.0)
+    np.testing.assert_allclose(float(jnp.exp(lq_0)[0]), 0.2, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(float(jnp.exp(lq_1)[0]), 0.8, rtol=1e-12, atol=1e-12)
+
+    # 7. Differentiation boundaries:
+    #    (a) Particle loss differentiated w.r.t. tracker parameters psi is identically zero
+    psi_f64 = arch_syn.sample_prior(jax.random.PRNGKey(6109), 1, dtype=jnp.float64)[0]
+
+    def particle_loss_as_fn_of_Both(th, psi):
+        lq_from_psi = raw_labelled_log_probs_batch(arch_syn, psi, x_b64, y_b)
+        return raw_particle_data_loss_mean_scaled(arch_syn, th, x_b64, y_b, lq_from_psi, b_factor=10.0)
+
+    g_part_wrt_psi = np.asarray(jax.grad(particle_loss_as_fn_of_Both, argnums=1)(th_f64, psi_f64))
+    np.testing.assert_array_equal(g_part_wrt_psi, np.zeros_like(g_part_wrt_psi))
+
+    #    (b) Tracker loss differentiated w.r.t. particle parameters th is identically zero
+    def tracker_loss_as_fn_of_both(th, psi):
+        lq_old_b = raw_labelled_log_probs_batch(arch_syn, psi, x_b64, y_b)
+        lp_mem_b = raw_labelled_log_probs_batch(arch_syn, th, x_b64, y_b)[None, :]
+        lm_b = compute_endpoint_log_mean(lp_mem_b)
+        lT_b = compute_tracker_log_target(lq_old_b, lm_b, 0.25)
+        logits_q = arch_syn.apply(psi, x_b64)
+        return tracker_batch_loss_from_logits(logits_q, y_b, lT_b)
+
+    g_trk_wrt_th = np.asarray(jax.grad(tracker_loss_as_fn_of_both, argnums=0)(th_f64, psi_f64))
+    np.testing.assert_array_equal(g_trk_wrt_th, np.zeros_like(g_trk_wrt_th))
+
+
+def test_handoff_sec6_2_two_batch_causality():
+    """Handoff §6.2:
+      - Repeat a round from identical state, particle data and noise, changing only B_z.
+        Current particle parameters and momenta must match on a deterministic backend.
+        On a nondegenerate fixture the published tracker and next particle force should differ.
+      - Second fixture: start two examples at the same probability and let a move raise only its
+        uniformly chosen example by delta. The full endpoint mean rises by delta/2.
+        Reusing the move's example reports a rise of delta; an independent uniform draw reports delta/2 in expectation.
+    """
+    # Part 1: Full two-stream round causality test
+    arch = build_synthetic_mlp(input_shape=(4, 4, 1), hidden_dim=8, num_classes=4)
+    stream_src = FreshStreamBatchSource(n_rows_nominal=1000, image_shape=(4, 4, 1), num_classes=4, seed=6200)
+    cfg = TwoStreamConfig(
+        n_particles=4,
+        n_train=1000,
+        c_d=100.0,
+        eta=0.01,
+        gamma=0.1,
+        b_theta=16,
+        b_z=16,
+        r_moves=2,
+        s_fit_steps=1,
+        alpha=0.25,
+        tracker_lr=0.1,
+        seed=62,
+    )
+    init_bank = arch.sample_prior(jax.random.PRNGKey(6201), 4)
+    init_psi = arch.sample_cold_tracker_params(jax.random.PRNGKey(6202))
+    kernels = build_compiled_two_stream_kernels(arch, arch, cfg.n_train, cfg.c_d, cfg.gamma)
+
+    loader_A = TwoStreamBatchLoader(stream_src, n_particles=4, seed=62)
+    loader_B = TwoStreamBatchLoader(stream_src, n_particles=4, seed=62)
+    # Change ONLY B_z's RNG key in loader_B while keeping particle data & noise identical!
+    loader_B.tracker_data_key = np.array(jax.random.PRNGKey(999_999), dtype=np.uint32, copy=True)
+
+    st_A = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_A)
+    st_B = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_B)
+    # Ensure noise keys match identically
+    st_B.rng_particle_noise_keys = st_A.rng_particle_noise_keys.copy()
+
+    perform_two_stream_round(arch, arch, st_A, loader_A, kernels, run_audit=False)
+    perform_two_stream_round(arch, arch, st_B, loader_B, kernels, run_audit=False)
+
+    # Current round particle parameters and momenta MUST match bit-for-bit
+    np.testing.assert_array_equal(np.asarray(st_A.bank), np.asarray(st_B.bank))
+    np.testing.assert_array_equal(np.asarray(st_A.velocities), np.asarray(st_B.velocities))
+    # Published tracker parameters MUST differ
+    assert not np.allclose(np.asarray(st_A.tracker_params), np.asarray(st_B.tracker_params))
+
+    # Next round particle force on a test batch MUST differ under published tracker A vs B
+    x_probe, y_probe = stream_src.sample_fresh_batch(np.asarray(jax.random.PRNGKey(1234)), 16)
+    x_p_j = jnp.asarray(x_probe, dtype=jnp.float32)
+    y_p_j = jnp.asarray(y_probe, dtype=jnp.int32)
+    lq_next_A = raw_labelled_log_probs_batch(arch, st_A.tracker_params, x_p_j, y_p_j)
+    lq_next_B = raw_labelled_log_probs_batch(arch, st_B.tracker_params, x_p_j, y_p_j)
+    g_next_A = np.asarray(raw_particle_full_grad_batch(arch, st_A.bank[0], x_p_j, y_p_j, lq_next_A, cfg.n_train, cfg.b_factor))
+    g_next_B = np.asarray(raw_particle_full_grad_batch(arch, st_B.bank[0], x_p_j, y_p_j, lq_next_B, cfg.n_train, cfg.b_factor))
+    assert not np.allclose(g_next_A, g_next_B)
+
+    # Part 2: Two-example selection bias fixture
+    p0 = 0.30
+    delta = 0.16
+    probs_init = np.array([p0, p0], dtype=np.float64)
+
+    # Exact expectation over the 2 uniform particle choices i_theta in {0, 1}
+    # and 2 independent uniform tracker choices i_z in {0, 1}:
+    reused_rises = []
+    indep_rises = []
+    full_endpoint_rises = []
+    for i_theta in (0, 1):
+        probs_after = probs_init.copy()
+        probs_after[i_theta] += delta
+        full_endpoint_rises.append(float(np.mean(probs_after) - p0))
+        reused_rises.append(float(probs_after[i_theta] - p0))
+        for i_z in (0, 1):
+            indep_rises.append(float(probs_after[i_z] - p0))
+
+    np.testing.assert_allclose(np.mean(full_endpoint_rises), delta / 2.0, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.mean(reused_rises), delta, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(np.mean(indep_rises), delta / 2.0, rtol=1e-14, atol=1e-14)
+
+
+def test_handoff_sec6_3_prior_only_sampler_discrete_stationary_variance():
+    """Handoff §6.3:
+      Use a scalar Gaussian prior of variance sigma^2, scalar preconditioner D > 0, and zero data gradient.
+      Put k = eta * D / (n * sigma^2). Its discrete stationary variance is
+        sigma^2 / [1 - k / (4 - 2 * gamma)]
+      when 0 < gamma < 2 and 0 < k < 4 - 2 * gamma.
+      Check this value with Monte Carlo uncertainty and verify approach to sigma^2 under step refinement.
+    """
+    sigma_sq = 1.6
+    gamma = 0.2
+    d_val = 2.0
+    n_val = 100
+    d_vec = jnp.array([d_val], dtype=jnp.float64)
+
+    # Refine eta across 3 levels: k in {0.72, 0.36, 0.09} (where 4 - 2*gamma = 3.6)
+    # At k = 0.72, exact discrete stationary variance is sigma^2 / (1 - 0.2) = 1.25 * sigma^2 = 2.0
+    # (a 25% shift from sigma^2 that clearly distinguishes discrete stationary variance from exact sigma^2!)
+    etas = [57.6, 28.8, 7.2]
+    deviations_from_sigma_sq = []
+
+    for idx, eta_val in enumerate(etas):
+        exact_disc_var = discrete_prior_stationary_variance(
+            sigma_sq=sigma_sq, eta=eta_val, gamma=gamma, precond_D=d_val, n_train=n_val
+        )
+        n_chains = 8192
+        n_steps = 400
+        key = jax.random.PRNGKey(6300 + idx)
+        k_init, k_loop = jax.random.split(key)
+        th_init = jax.random.normal(k_init, shape=(n_chains, 1), dtype=jnp.float64) * math.sqrt(exact_disc_var)
+        v_init = jnp.zeros_like(th_init)
+
+        @jax.jit
+        def _run(th0, v0, kr):
+            def _step(carry, t):
+                th_c, v_c = carry
+                kt = jax.random.fold_in(kr, t)
+                rks = jax.random.split(kt, n_chains)
+                g_c = th_c / float(n_val * sigma_sq)
+                th_n, v_n, _ = jax.vmap(
+                    lambda th, v, g, rk: raw_sghmc_step_vector(
+                        th, v, g, eta=eta_val, gamma=gamma, n_train=n_val, precond_D=d_vec, rng_key=rk
+                    )
+                )(th_c, v_c, g_c, rks)
+                return (th_n, v_n), None
+
+            (th_f, _), _ = jax.lax.scan(_step, (th0, v0), jnp.arange(n_steps))
+            return th_f
+
+        th_out = np.asarray(_run(th_init, v_init, k_loop))[:, 0]
+        emp_var = float(np.var(th_out, ddof=1))
+        mc_se = exact_disc_var * math.sqrt(2.0 / float(n_chains - 1))
+
+        # Must agree with exact_disc_var within 3.5 Monte Carlo standard errors
+        assert abs(emp_var - exact_disc_var) <= 3.5 * mc_se, (
+            f"emp_var={emp_var:.5f} vs exact_disc_var={exact_disc_var:.5f} (SE={mc_se:.5f})"
+        )
+        # At the coarsest step (idx == 0, k = 0.72), verify exact_disc_var differs significantly from sigma^2
+        if idx == 0:
+            assert abs(emp_var - sigma_sq) > 5.0 * mc_se
+        deviations_from_sigma_sq.append(abs(exact_disc_var - sigma_sq))
+
+    # Verify strict monotonic approach to sigma^2 under step refinement
+    assert deviations_from_sigma_sq[0] > deviations_from_sigma_sq[1] > deviations_from_sigma_sq[2]
+
+
+def test_handoff_sec6_4_known_efp_fixed_point():
+    """Handoff §6.4:
+      n=100, c_d=10 => b=1, equal prior mass on model states A and B, 50 data points in each of 2 groups.
+      A assigns (0.9, 0.1) and B assigns (0.1, 0.9).
+      For frozen group denominators (q_1, q_2), A's response mass is w = sigmoid[40*(1/q_1 - 1/q_2)],
+      response group means are (0.1 + 0.8*w, 0.9 - 0.8*w), fixed point is (0.5, 0.5).
+      Linearizing exact arithmetic update at (0.5, 0.5) gives multipliers 1 - alpha (common)
+      and 1 - 65*alpha (contrast). At alpha = 0.012 these are 0.988 and 0.22.
+      From (0.501, 0.499) the first coordinate after three rounds is about 0.500011.
+      Check with unrestricted oracle first, then give fitted tracker two learnable group probabilities
+      and measure its deviations.
+    """
+    alpha = 0.012
+    mult_common = 1.0 - alpha
+    mult_contrast = 1.0 - 65.0 * alpha
+    np.testing.assert_allclose(mult_common, 0.988, rtol=1e-14, atol=1e-14)
+    np.testing.assert_allclose(mult_contrast, 0.22, rtol=1e-14, atol=1e-14)
+
+    def oracle_response_means(q1: float, q2: float) -> Tuple[float, float]:
+        arg = 40.0 * ((1.0 / q1) - (1.0 / q2))
+        w = 1.0 / (1.0 + math.exp(-arg))
+        return 0.1 + 0.8 * w, 0.9 - 0.8 * w
+
+    # Fixed point check at (0.5, 0.5)
+    m1_fp, m2_fp = oracle_response_means(0.5, 0.5)
+    np.testing.assert_allclose([m1_fp, m2_fp], [0.5, 0.5], rtol=1e-14, atol=1e-14)
+
+    # 3 rounds from (0.501, 0.499) with unrestricted oracle
+    q1, q2 = 0.501, 0.499
+    for _ in range(3):
+        m1, m2 = oracle_response_means(q1, q2)
+        q1 = (1.0 - alpha) * q1 + alpha * m1
+        q2 = (1.0 - alpha) * q2 + alpha * m2
+    np.testing.assert_allclose(q1, 0.500010648, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(round(q1, 6), 0.500011, rtol=1e-7, atol=1e-7)
+
+    # Numerical Jacobian of exact arithmetic update at (0.5, 0.5)
+    eps = 1e-8
+    m1_c, m2_c = oracle_response_means(0.5 + eps, 0.5 - eps)
+    q1_c = (1.0 - alpha) * (0.5 + eps) + alpha * m1_c
+    q2_c = (1.0 - alpha) * (0.5 - eps) + alpha * m2_c
+    emp_mult_contrast = (q1_c - q2_c) / (2.0 * eps)
+    np.testing.assert_allclose(emp_mult_contrast, 0.22, rtol=1e-6, atol=1e-6)
+
+    m1_s, m2_s = oracle_response_means(0.5 + eps, 0.5 + eps)
+    q1_s = (1.0 - alpha) * (0.5 + eps) + alpha * m1_s
+    q2_s = (1.0 - alpha) * (0.5 + eps) + alpha * m2_s
+    emp_mult_common = ((q1_s + q2_s) - 1.0) / (2.0 * eps)
+    np.testing.assert_allclose(emp_mult_common, 0.988, rtol=1e-6, atol=1e-6)
+
+    # Fitted tracker with two learnable group log-probabilities v = (log q_1, log q_2) minimized via ell_z(T, q)
+    v = jnp.log(jnp.array([0.501, 0.499], dtype=jnp.float64))
+    for _ in range(3):
+        q_curr = np.exp(np.asarray(v))
+        m1, m2 = oracle_response_means(float(q_curr[0]), float(q_curr[1]))
+        log_m = jnp.log(jnp.array([m1, m2], dtype=jnp.float64))
+        log_T = compute_tracker_log_target(v, log_m, alpha)
+        # Fit v by gradient steps on tracker_kl_loss_from_log_probs(log_T, v)
+        for _ in range(25):
+            g_v = jax.grad(lambda lv: jnp.sum(tracker_kl_loss_from_log_probs(log_T, lv)))(v)
+            v = v - 0.4 * g_v
+    q_fitted = np.exp(np.asarray(v))
+    deviation = float(np.max(np.abs(q_fitted - np.array([q1, q2]))))
+    assert deviation < 1e-7
+
+
+def test_handoff_sec7_offline_end_to_end_and_restart_and_chunking(tmp_path: Path):
+    """Handoff §7 Gates 1, 2, 3 & §8 chunking:
+      - Run synthetic classification stream with known generating logits, independent uniform particle/tracker draws,
+        and unseen validation set through production two-stream entry point (both cold and warm starts).
+      - Verify 12-round uninterrupted run matches 5 rounds + checkpoint save + restart + 7 rounds bit for bit,
+        including the 256-point audit recursion.
+      - Verify diagnostics on/off yield identical learner state.
+      - Verify legacy dense-tracker checkpoints are rejected by schema check.
+      - Verify chunked/microbatched updates match unchunked updates.
+    """
+    arch = build_synthetic_mlp(input_shape=(4, 4, 1), hidden_dim=8, num_classes=4)
+    stream_src = FreshStreamBatchSource(n_rows_nominal=2000, image_shape=(4, 4, 1), num_classes=4, seed=7100)
+    x_256, y_256 = stream_src.sample_fresh_batch(np.asarray(jax.random.PRNGKey(7101)), 256)
+
+    for start_type in ("cold", "warm"):
+        cfg = TwoStreamConfig(
+            n_particles=4,
+            n_train=2000,
+            c_d=50.0,
+            eta=0.002,
+            gamma=0.1,
+            b_theta=32,
+            b_z=32,
+            r_moves=2,
+            s_fit_steps=1,
+            alpha=0.05,
+            tracker_lr=0.05,
+            seed=71,
+            start_type=start_type,
+            experiment_id=f"syn_{start_type}",
+            split_checksum="syn_checksum_71",
+        )
+        init_bank = arch.sample_prior(jax.random.PRNGKey(7102), 4)
+        if start_type == "cold":
+            init_psi = arch.sample_cold_tracker_params(jax.random.PRNGKey(7103))
+        else:
+            init_psi = jnp.array(init_bank[0], copy=True)
+
+        kernels = build_compiled_two_stream_kernels(arch, arch, cfg.n_train, cfg.c_d, cfg.gamma)
+
+        # 1. Uninterrupted 12-round run with diagnostics ON
+        loader_12 = TwoStreamBatchLoader(stream_src, n_particles=4, seed=71)
+        st_12 = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_12)
+        aud_12 = init_two_stream_audit_state(arch, arch, init_bank, init_psi, x_256, y_256, start_type=start_type)
+        for _ in range(12):
+            perform_two_stream_round(arch, arch, st_12, loader_12, kernels, audit_state=aud_12, x_256=x_256, y_256=y_256, run_audit=True)
+
+        # 2. 5 rounds + checkpoint save + restart + 7 rounds
+        loader_5_7 = TwoStreamBatchLoader(stream_src, n_particles=4, seed=71)
+        st_5 = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_5_7)
+        aud_5 = init_two_stream_audit_state(arch, arch, init_bank, init_psi, x_256, y_256, start_type=start_type)
+        for _ in range(5):
+            perform_two_stream_round(arch, arch, st_5, loader_5_7, kernels, audit_state=aud_5, x_256=x_256, y_256=y_256, run_audit=True)
+
+        ckpt_file = tmp_path / f"state_{start_type}.npz"
+        aud_file = tmp_path / f"audit_{start_type}.npz"
+        st_5.save_atomic(ckpt_file)
+        aud_5.save_atomic(aud_file)
+
+        st_resumed = TwoStreamCheckpointState.load(
+            ckpt_file, expected_config_hash=cfg.config_hash(), expected_split_checksum=cfg.split_checksum
+        )
+        aud_resumed = TwoStreamAuditState.load(aud_file)
+        loader_resumed = TwoStreamBatchLoader(
+            stream_src,
+            n_particles=4,
+            seed=71,
+            particle_data_keys=st_resumed.rng_particle_data_keys,
+            particle_positions=st_resumed.particle_loader_positions,
+            tracker_data_key=st_resumed.rng_tracker_data_key,
+            tracker_position=st_resumed.tracker_loader_position,
+        )
+        for _ in range(7):
+            perform_two_stream_round(
+                arch, arch, st_resumed, loader_resumed, kernels, audit_state=aud_resumed, x_256=x_256, y_256=y_256, run_audit=True
+            )
+
+        np.testing.assert_array_equal(np.asarray(st_12.bank), np.asarray(st_resumed.bank))
+        np.testing.assert_array_equal(np.asarray(st_12.velocities), np.asarray(st_resumed.velocities))
+        np.testing.assert_array_equal(np.asarray(st_12.tracker_params), np.asarray(st_resumed.tracker_params))
+        np.testing.assert_array_equal(st_12.rng_particle_data_keys, st_resumed.rng_particle_data_keys)
+        np.testing.assert_array_equal(st_12.rng_tracker_data_key, st_resumed.rng_tracker_data_key)
+        np.testing.assert_array_equal(aud_12.log_z_audit_256, aud_resumed.log_z_audit_256)
+
+        # 3. Diagnostics OFF for 12 rounds yields bit-for-bit identical learner state
+        loader_off = TwoStreamBatchLoader(stream_src, n_particles=4, seed=71)
+        st_off = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_off)
+        for _ in range(12):
+            perform_two_stream_round(arch, arch, st_off, loader_off, kernels, run_audit=False)
+        np.testing.assert_array_equal(np.asarray(st_12.bank), np.asarray(st_off.bank))
+        np.testing.assert_array_equal(np.asarray(st_12.velocities), np.asarray(st_off.velocities))
+        np.testing.assert_array_equal(np.asarray(st_12.tracker_params), np.asarray(st_off.tracker_params))
+
+    # 4. Prevent cross-loading legacy dense-tracker checkpoints
+    legacy_path = tmp_path / "legacy_dense.npz"
+    np.savez(legacy_path, logz=np.zeros(100), bank=np.zeros((4, arch.dim)))
+    with pytest.raises(ValueError, match="legacy dense-tracker"):
+        TwoStreamCheckpointState.load(legacy_path)
+
+    # 5. Microbatch / chunked vs unchunked equivalence on a round
+    kernels_mb = build_compiled_two_stream_kernels(
+        arch, arch, cfg.n_train, cfg.c_d, cfg.gamma, microbatch_size=8
+    )
+    loader_u = TwoStreamBatchLoader(stream_src, n_particles=4, seed=79)
+    loader_m = TwoStreamBatchLoader(stream_src, n_particles=4, seed=79)
+    st_u = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_u)
+    st_m = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader_m)
+    perform_two_stream_round(arch, arch, st_u, loader_u, kernels, run_audit=False)
+    perform_two_stream_round(arch, arch, st_m, loader_m, kernels_mb, run_audit=False)
+    np.testing.assert_allclose(np.asarray(st_u.bank), np.asarray(st_m.bank), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(st_u.tracker_params), np.asarray(st_m.tracker_params), rtol=1e-5, atol=1e-6)
+
+
+def test_handoff_sec7_data_size_independence_and_jit_closure_audit(tmp_path: Path):
+    """Handoff §7 Gate 2:
+      Run stateless finite generator at 55,000 and 1,000,000 rows, plus fresh observations without IDs.
+      Verify identical persistent array shapes, near-constant checkpoint byte size, and no length-n
+      arrays in learner state, loader, or JIT closures.
+    """
+    arch = build_synthetic_mlp(input_shape=(4, 4, 1), hidden_dim=8, num_classes=4)
+    init_bank = arch.sample_prior(jax.random.PRNGKey(7201), 4)
+    init_psi = arch.sample_cold_tracker_params(jax.random.PRNGKey(7202))
+    x_256 = np.zeros((256, 4, 4, 1), dtype=np.float32)
+    y_256 = np.zeros((256,), dtype=np.int32)
+
+    inventories = {}
+    ckpt_sizes = {}
+    for label, src, n_rows in [
+        ("n55k", StatelessGeneratorBatchSource(55_000, image_shape=(4, 4, 1), num_classes=4), 55_000),
+        ("n1m", StatelessGeneratorBatchSource(1_000_000, image_shape=(4, 4, 1), num_classes=4), 1_000_000),
+        ("id_free", FreshStreamBatchSource(1_000_000, image_shape=(4, 4, 1), num_classes=4), 1_000_000),
+    ]:
+        cfg = TwoStreamConfig(
+            n_particles=4,
+            n_train=n_rows,
+            c_d=100.0,
+            eta=0.001,
+            gamma=0.1,
+            b_theta=16,
+            b_z=16,
+            r_moves=2,
+            s_fit_steps=1,
+            alpha=0.05,
+            tracker_lr=0.05,
+            seed=72,
+            experiment_id=f"size_check_{label}",
+            split_checksum="stateless",
+        )
+        loader = TwoStreamBatchLoader(src, n_particles=4, seed=72)
+        st = init_two_stream_state(arch, arch, cfg, init_bank, init_psi, loader)
+        aud = init_two_stream_audit_state(arch, arch, init_bank, init_psi, x_256, y_256)
+        kernels = build_compiled_two_stream_kernels(arch, arch, cfg.n_train, cfg.c_d, cfg.gamma)
+
+        # Audit JIT closures: no closed-over array may have size >= 55,000
+        for fn_name in ("move_particles_step", "tracker_target_and_fit_step"):
+            fn = kernels[fn_name]
+            closure_cells = getattr(fn._fun, "__closure__", None) or ()
+            for cell in closure_cells:
+                val = cell.cell_contents
+                if isinstance(val, (np.ndarray, jnp.ndarray)):
+                    assert val.size < 55_000, f"JIT closure {fn_name} captured length-n array of size {val.size}"
+
+        perform_two_stream_round(arch, arch, st, loader, kernels, audit_state=aud, x_256=x_256, y_256=y_256, run_audit=True)
+        ckpt_p = tmp_path / f"ckpt_{label}.npz"
+        st.save_atomic(ckpt_p, keep_previous=False)
+        inventories[label] = st.inventory_arrays()
+        ckpt_sizes[label] = ckpt_p.stat().st_size
+
+    # Persistent array shapes must be identical across 55k, 1M, and ID-free
+    for k, info_55k in inventories["n55k"]["arrays"].items():
+        if k in ("config_json", "experiment_id"):
+            continue
+        assert info_55k["shape"] == inventories["n1m"]["arrays"][k]["shape"], f"Shape mismatch on {k}"
+        assert info_55k["shape"] == inventories["id_free"]["arrays"][k]["shape"], f"Shape mismatch on {k}"
+
+    # Checkpoint payload difference between n=55,000 and n=1,000,000 must be < 64 bytes (only string metadata)
+    assert abs(ckpt_sizes["n55k"] - ckpt_sizes["n1m"]) < 64
+    assert abs(ckpt_sizes["n1m"] - ckpt_sizes["id_free"]) < 64
+
+
+
+def test_final_de_experiment_per_lineage_history_invariants():
+    """Verify Section 4 per-lineage 8-network EFP history predictor invariants on a tiny synthetic MLP."""
+    from pro_efp.nn.architectures import build_prior_variance_preconditioner
+    from pro_efp.nn.final_de_experiment import (
+        ALPHA_TWO_PASS,
+        build_per_lineage_efp_kernels,
+        perform_per_lineage_outer_round,
+    )
+
+    arch = build_synthetic_mlp(input_shape=(4, 4, 1), hidden_dim=8, num_classes=4)
+    precond = build_prior_variance_preconditioner(arch)
+    n_syn = 256
+    src = StatelessGeneratorBatchSource(n_rows=n_syn, image_shape=(4, 4, 1), num_classes=4, seed=515)
+    warm_bank = arch.sample_prior(jax.random.PRNGKey(5151), 8, dtype=jnp.float32)
+
+    theta0 = jnp.array(warm_bank, copy=True)
+    phi0 = jnp.array(warm_bank, copy=True)
+    vel0 = jnp.zeros_like(theta0)
+    kern = build_per_lineage_efp_kernels(arch, n_train=n_syn, c_d=10.0, gamma=0.1)
+
+    # 1. Zero-drift / equal-weights preservation
+    x_np, y_np = src.get_batch_by_indices(np.arange(16, dtype=np.int64))
+    phi_bar_eq, phi_corr_eq, _ = kern["propose_and_correct_lineage_bank"](
+        phi0, phi0, jnp.asarray(x_np, dtype=jnp.float32), jnp.asarray(y_np, dtype=jnp.int32), ALPHA_TWO_PASS
+    )
+    assert float(jnp.max(jnp.abs(phi_bar_eq - phi0))) == 0.0
+    assert float(jnp.max(jnp.abs(phi_corr_eq - phi0))) == 0.0
+
+    # 2. B_z causality & next-round publication
+    ldr1 = TwoStreamBatchLoader(src, n_particles=8, seed=11)
+    ldr2 = TwoStreamBatchLoader(src, n_particles=8, seed=11)
+    ldr2.tracker_data_key = np.asarray(jax.random.fold_in(jax.random.PRNGKey(99999), 17), dtype=np.uint32)
+    nk = jnp.asarray(jax.random.split(jax.random.PRNGKey(777), 8), dtype=jnp.uint32)
+
+    th1, v1, ph1, nk1, _ = perform_per_lineage_outer_round(
+        kern, theta0, vel0, phi0, precond, ldr1, nk, eta=0.01, alpha=ALPHA_TWO_PASS, b_theta=16, b_z=16
+    )
+    th2, v2, ph2, nk2, _ = perform_per_lineage_outer_round(
+        kern, theta0, vel0, phi0, precond, ldr2, nk, eta=0.01, alpha=ALPHA_TWO_PASS, b_theta=16, b_z=16
+    )
+    assert float(jnp.max(jnp.abs(th1 - th2))) == 0.0
+    assert float(jnp.max(jnp.abs(v1 - v2))) == 0.0
+    assert float(jnp.max(jnp.abs(ph1 - ph2))) > 0.0
+
+    th1_next, _, _, _, _ = perform_per_lineage_outer_round(
+        kern, th1, v1, ph1, precond, ldr1, nk1, eta=0.01, alpha=ALPHA_TWO_PASS, b_theta=16, b_z=16
+    )
+    th2_next, _, _, _, _ = perform_per_lineage_outer_round(
+        kern, th2, v2, ph2, precond, ldr2, nk2, eta=0.01, alpha=ALPHA_TWO_PASS, b_theta=16, b_z=16
+    )
+    assert float(jnp.max(jnp.abs(th1_next - th2_next))) > 0.0

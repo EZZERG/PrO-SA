@@ -489,3 +489,584 @@ def compute_probe_disagreement_and_movement(
         d_pred = 0.0
 
     return {"pairwise_jsd": pairwise_jsd, "d_pred": d_pred}, mem_probs
+
+
+# ---------------------------------------------------------------------------
+# Handoff §4, §5, §7, §8, §9: Streamed Raw Log-Score & Bounded Audit Metrics
+# ---------------------------------------------------------------------------
+
+def stream_evaluate_bank_raw_log_score(
+    arch: ArchitectureSpec,
+    models: jnp.ndarray,
+    images: np.ndarray | jnp.ndarray,
+    labels: np.ndarray | jnp.ndarray,
+    chunk_size: int = 512,
+    hard_mask: Optional[np.ndarray] = None,
+    return_per_example: bool = False,
+) -> Dict[str, Any]:
+    """Streamed evaluation of raw log-score mixture NLL and accuracy (§5, §9):
+      NLL = -mean_i log[ M^{-1} sum_j p_i(theta_j) ]
+    using labelled log-softmax and log-sum-exp over members without clipping or flooring probabilities,
+    and without collecting the whole split's member predictions in memory.
+    """
+    if models.ndim == 3:
+        models = models.reshape(-1, models.shape[-1])
+    m_nets = int(models.shape[0])
+    n_ex = int(images.shape[0])
+    log_m_nets = math.log(float(m_nets))
+
+    cache_key = ("stream_raw_log_probs_map",)
+    if cache_key not in arch._compiled_cache:
+        @jax.jit
+        def _log_probs_map(th_bank: jnp.ndarray, x_c: jnp.ndarray) -> jnp.ndarray:
+            logits = jax.vmap(lambda th: arch.apply(th, x_c))(th_bank)  # (M, B, K)
+            return jax.nn.log_softmax(logits.astype(jnp.float64), axis=-1)
+
+        arch._compiled_cache[cache_key] = _log_probs_map
+    _log_probs_map = arch._compiled_cache[cache_key]
+
+    log_m_true_chunks: List[np.ndarray] = []
+    log_m_all_chunks: List[np.ndarray] = [] if return_per_example else []
+    pred_mix_correct_sum = 0
+    mem_nll_sums = np.zeros((m_nets,), dtype=np.float64)
+    mem_correct_sums = np.zeros((m_nets,), dtype=np.int64)
+
+    for start in range(0, n_ex, chunk_size):
+        end = min(start + chunk_size, n_ex)
+        x_c = jnp.asarray(images[start:end], dtype=jnp.float32)
+        y_c = np.asarray(labels[start:end], dtype=np.int64)
+        bsz = end - start
+        idx_b = np.arange(bsz)
+
+        # (M, B, K) in float64
+        log_p_all = np.asarray(_log_probs_map(models, x_c), dtype=np.float64)
+        log_p_true = log_p_all[:, idx_b, y_c]  # (M, B)
+
+        # Log-sum-exp across members for true label
+        max_lp_true = np.max(log_p_true, axis=0, keepdims=True)
+        log_m_true_c = (
+            np.squeeze(max_lp_true, axis=0)
+            + np.log(np.sum(np.exp(log_p_true - max_lp_true), axis=0))
+            - log_m_nets
+        )  # (B,)
+        log_m_true_chunks.append(log_m_true_c)
+
+        # Log-sum-exp across members for all K classes (for mixture argmax accuracy and TV)
+        max_lp_all = np.max(log_p_all, axis=0, keepdims=True)
+        log_m_all_c = (
+            np.squeeze(max_lp_all, axis=0)
+            + np.log(np.sum(np.exp(log_p_all - max_lp_all), axis=0))
+            - log_m_nets
+        )  # (B, K)
+        pred_mix_c = np.argmax(log_m_all_c, axis=-1)
+        pred_mix_correct_sum += int(np.sum(pred_mix_c == y_c))
+        if return_per_example:
+            log_m_all_chunks.append(log_m_all_c)
+
+        # Individual member sums
+        mem_nll_sums += np.sum(-log_p_true, axis=1)
+        mem_preds = np.argmax(log_p_all, axis=-1)  # (M, B)
+        mem_correct_sums += np.sum(mem_preds == y_c[None, :], axis=1)
+
+    log_m_true_all = np.concatenate(log_m_true_chunks, axis=0)  # (n_ex,)
+    mixture_nll = float(np.mean(-log_m_true_all))
+    mixture_acc = float(pred_mix_correct_sum) / float(n_ex)
+    member_nlls = (mem_nll_sums / float(n_ex)).tolist()
+    member_accs = (mem_correct_sums.astype(np.float64) / float(n_ex)).tolist()
+
+    out: Dict[str, Any] = {
+        "mixture_nll": mixture_nll,
+        "mixture_acc": mixture_acc,
+        "mean_member_nll": float(np.mean(member_nlls)),
+        "mean_member_acc": float(np.mean(member_accs)),
+        "min_member_acc": float(np.min(member_accs)),
+        "max_member_acc": float(np.max(member_accs)),
+        "member_nlls": member_nlls,
+        "member_accs": member_accs,
+        "ensemble_nll_gain": float(np.mean(member_nlls) - mixture_nll),
+        "ensemble_acc_gain": float(mixture_acc - np.mean(member_accs)),
+    }
+    if hard_mask is not None:
+        hm = np.asarray(hard_mask, dtype=bool)
+        if np.any(hm):
+            out["hard_cohort_nll"] = float(np.mean(-log_m_true_all[hm]))
+            out["ordinary_cohort_nll"] = float(np.mean(-log_m_true_all[~hm])) if np.any(~hm) else mixture_nll
+    if return_per_example:
+        out["per_example_log_m_true"] = log_m_true_all
+        out["per_example_log_m_all"] = np.concatenate(log_m_all_chunks, axis=0)
+    return out
+
+
+def stream_evaluate_tracker_raw_log_score(
+    tracker_arch: ArchitectureSpec,
+    psi: jnp.ndarray,
+    images: np.ndarray | jnp.ndarray,
+    labels: np.ndarray | jnp.ndarray,
+    chunk_size: int = 512,
+    hard_mask: Optional[np.ndarray] = None,
+    return_per_example: bool = False,
+) -> Dict[str, Any]:
+    """Streamed evaluation of the separate deterministic tracker network q_psi(. | x) without clipping (§5, §9)."""
+    n_ex = int(images.shape[0])
+
+    cache_key = ("stream_tracker_log_probs",)
+    if cache_key not in tracker_arch._compiled_cache:
+        @jax.jit
+        def _trk_log_probs(p_vec: jnp.ndarray, x_c: jnp.ndarray) -> jnp.ndarray:
+            logits = tracker_arch.apply(p_vec, x_c)
+            return jax.nn.log_softmax(logits.astype(jnp.float64), axis=-1)
+
+        tracker_arch._compiled_cache[cache_key] = _trk_log_probs
+    _trk_log_probs = tracker_arch._compiled_cache[cache_key]
+
+    log_q_true_chunks: List[np.ndarray] = []
+    log_q_all_chunks: List[np.ndarray] = [] if return_per_example else []
+    correct_sum = 0
+
+    for start in range(0, n_ex, chunk_size):
+        end = min(start + chunk_size, n_ex)
+        x_c = jnp.asarray(images[start:end], dtype=jnp.float32)
+        y_c = np.asarray(labels[start:end], dtype=np.int64)
+        bsz = end - start
+
+        log_q_all_c = np.asarray(_trk_log_probs(psi, x_c), dtype=np.float64)
+        log_q_true_c = log_q_all_c[np.arange(bsz), y_c]
+        log_q_true_chunks.append(log_q_true_c)
+        correct_sum += int(np.sum(np.argmax(log_q_all_c, axis=-1) == y_c))
+        if return_per_example:
+            log_q_all_chunks.append(log_q_all_c)
+
+    log_q_true_all = np.concatenate(log_q_true_chunks, axis=0)
+    tracker_nll = float(np.mean(-log_q_true_all))
+    tracker_acc = float(correct_sum) / float(n_ex)
+
+    out: Dict[str, Any] = {
+        "tracker_nll": tracker_nll,
+        "tracker_acc": tracker_acc,
+    }
+    if hard_mask is not None:
+        hm = np.asarray(hard_mask, dtype=bool)
+        if np.any(hm):
+            out["hard_cohort_tracker_nll"] = float(np.mean(-log_q_true_all[hm]))
+            out["ordinary_cohort_tracker_nll"] = (
+                float(np.mean(-log_q_true_all[~hm])) if np.any(~hm) else tracker_nll
+            )
+    if return_per_example:
+        out["per_example_log_q_true"] = log_q_true_all
+        out["per_example_log_q_all"] = np.concatenate(log_q_all_chunks, axis=0)
+    return out
+
+
+def compute_labelled_log_probs_bank_and_tracker(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    bank: jnp.ndarray,
+    psi: jnp.ndarray,
+    images: np.ndarray | jnp.ndarray,
+    labels: np.ndarray | jnp.ndarray,
+    chunk_size: int = 512,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stream over images/labels and return (log_p_members, log_m, log_q) of shapes (N, M), (M,), (M,) in float64."""
+    n_particles = int(bank.shape[0])
+    n_ex = int(images.shape[0])
+    log_n = math.log(float(n_particles))
+
+    cache_key = ("labelled_lp_bank_and_trk",)
+    if cache_key not in arch._compiled_cache:
+        @jax.jit
+        def _eval_chunk(th_bank: jnp.ndarray, p_vec: jnp.ndarray, x_c: jnp.ndarray, y_c: jnp.ndarray):
+            bsz = x_c.shape[0]
+            idx = jnp.arange(bsz)
+            logits_b = jax.vmap(lambda th: arch.apply(th, x_c))(th_bank)  # (N, B, K)
+            lp_b = jax.nn.log_softmax(logits_b.astype(jnp.float64), axis=-1)[:, idx, y_c]  # (N, B)
+            logits_q = tracker_arch.apply(p_vec, x_c)
+            lq = jax.nn.log_softmax(logits_q.astype(jnp.float64), axis=-1)[idx, y_c]  # (B,)
+            return lp_b, lq
+
+        arch._compiled_cache[cache_key] = _eval_chunk
+    _eval_chunk = arch._compiled_cache[cache_key]
+
+    lp_list = []
+    lq_list = []
+    for start in range(0, n_ex, chunk_size):
+        end = min(start + chunk_size, n_ex)
+        x_c = jnp.asarray(images[start:end], dtype=jnp.float32)
+        y_c = jnp.asarray(labels[start:end], dtype=jnp.int32)
+        lp_c, lq_c = _eval_chunk(bank, psi, x_c, y_c)
+        lp_list.append(np.asarray(lp_c, dtype=np.float64))
+        lq_list.append(np.asarray(lq_c, dtype=np.float64))
+
+    log_p_members = np.concatenate(lp_list, axis=1)  # (N, M)
+    log_q = np.concatenate(lq_list, axis=0)          # (M,)
+    max_lp = np.max(log_p_members, axis=0, keepdims=True)
+    log_m = np.squeeze(max_lp, axis=0) + np.log(np.sum(np.exp(log_p_members - max_lp), axis=0)) - log_n
+    return log_p_members, log_m, log_q
+
+
+def _logaddexp_np(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    return np.logaddexp(a, b)
+
+
+def _quantiles_dict(arr: np.ndarray) -> Dict[str, float]:
+    if arr.size == 0:
+        return {"mean": float("nan"), "p10": float("nan"), "p50": float("nan"), "p90": float("nan")}
+    return {
+        "mean": float(np.mean(arr)),
+        "p10": float(np.quantile(arr, 0.10)),
+        "p50": float(np.quantile(arr, 0.50)),
+        "p90": float(np.quantile(arr, 0.90)),
+    }
+
+
+def evaluate_audit_subset_256(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    bank_endpoint: jnp.ndarray,
+    psi_old: jnp.ndarray,
+    psi_new: jnp.ndarray,
+    x_256: np.ndarray,
+    y_256: np.ndarray,
+    log_z_audit_old: np.ndarray,
+    prev_support_256: Optional[np.ndarray],
+    prev_log_m_256: Optional[np.ndarray],
+    alpha_t: float,
+    hard_mask_256: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Bounded 256-example audit separating three effects plus specialization vs. tracker lag (§4, §7):
+      1. Error in fitting one update: a = log T_t - log q_t, h = log q_{t+1} - log q_t,
+         progress <h, a>/<a, a>, relative residual ||h - a||/||a||.
+      2. Accumulated projection error: E_t = q_t - z^a_t, e_{t+1} = q_{t+1} - T_t, E_{t+1} = (1 - alpha_t) E_t + e_{t+1}.
+      3. Timing and force error (before updating z^a): hat_m_t^+ / q_t = (hat_m_t^+ / z^a_t) * (z^a_t / q_t).
+      4. Specialization vs. tracker lag: A = sum_j s_j (1 - p_j), force (m / q_t) * A, A / (1 - m) on m <= 0.5
+         and hard cohort, gained/lost coverage (p_j > 0.5), and corresponding change in raw mixture NLL.
+    """
+    log_p_members, log_m, log_q_old = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, bank_endpoint, psi_old, x_256, y_256, chunk_size=256
+    )
+    _, _, log_q_new = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, bank_endpoint, psi_new, x_256, y_256, chunk_size=256
+    )
+
+    af = float(alpha_t)
+    if af <= 0.0:
+        log_T = log_q_old.copy()
+        log_z_audit_new = log_z_audit_old.copy()
+    elif af >= 1.0:
+        log_T = log_m.copy()
+        log_z_audit_new = log_m.copy()
+    else:
+        c1 = math.log1p(-af)
+        c2 = math.log(af)
+        log_T = _logaddexp_np(c1 + log_q_old, c2 + log_m)
+        log_z_audit_new = _logaddexp_np(c1 + log_z_audit_old, c2 + log_m)
+
+    # 1. Error in fitting one update
+    a_vec = log_T - log_q_old
+    h_vec = log_q_new - log_q_old
+    diff_vec = h_vec - a_vec
+    dot_ha = float(np.dot(h_vec, a_vec))
+    dot_aa = float(np.dot(a_vec, a_vec))
+    dot_hh = float(np.dot(h_vec, h_vec))
+    dot_diff = float(np.dot(diff_vec, diff_vec))
+    intended_rms = float(math.sqrt(dot_aa / float(a_vec.size)))
+    abs_residual_rms = float(math.sqrt(dot_diff / float(a_vec.size)))
+    is_informative = bool(intended_rms > 1e-6)
+    if dot_aa > 1e-24:
+        progress = dot_ha / dot_aa
+        rel_residual_sq = dot_diff / dot_aa
+        rel_residual = math.sqrt(max(rel_residual_sq, 0.0))
+    else:
+        progress = 0.0
+        rel_residual_sq = 0.0
+        rel_residual = 0.0
+
+    # 2. Accumulated projection error in probability units
+    q_old = np.exp(log_q_old)
+    q_new = np.exp(log_q_new)
+    T_prob = np.exp(log_T)
+    z_old = np.exp(log_z_audit_old)
+    z_new = np.exp(log_z_audit_new)
+    E_t = q_old - z_old
+    e_next = q_new - T_prob
+    E_next = q_new - z_new
+    recursion_discrepancy = float(np.max(np.abs(((1.0 - af) * E_t + e_next) - E_next)))
+
+    # 3. Timing and force error BEFORE updating z^a_t -> z^a_{t+1}
+    log_m_over_q = log_m - log_q_old
+    log_m_over_za = log_m - log_z_audit_old
+    log_za_over_q = log_z_audit_old - log_q_old
+    ratio_za_over_q = np.exp(log_za_over_q)
+    ratio_m_over_za = np.exp(log_m_over_za)
+    ratio_m_over_q = np.exp(log_m_over_q)
+    in_band_all = (ratio_za_over_q >= 0.8) & (ratio_za_over_q <= 1.25)
+
+    # Low reference-probability decile under current z^a_t
+    decile_cutoff = float(np.quantile(log_z_audit_old, 0.10))
+    low_ref_decile_mask = log_z_audit_old <= decile_cutoff
+
+    if hard_mask_256 is not None:
+        hm = np.asarray(hard_mask_256, dtype=bool)
+    else:
+        hm = low_ref_decile_mask
+    om = ~hm
+
+    # 4. Specialization vs. tracker lag
+    p_members = np.exp(log_p_members)  # (N, 256)
+    m_prob = np.exp(log_m)             # (256,)
+    # Responsibilities s_j = p_j / sum_k p_k = exp(log p_j - logsumexp_k log p_k)
+    max_lp = np.max(log_p_members, axis=0, keepdims=True)
+    lse_lp = np.squeeze(max_lp, axis=0) + np.log(np.sum(np.exp(log_p_members - max_lp), axis=0))
+    s_members = np.exp(log_p_members - lse_lp[None, :])  # (N, 256)
+    A_vec = np.sum(s_members * (1.0 - p_members), axis=0)  # (256,)
+    upward_logit_force = ratio_m_over_q * A_vec
+
+    denom_1m = np.maximum(1.0 - m_prob, 1e-12)
+    sat_ratio = A_vec / denom_1m
+    diff_mask = m_prob <= 0.5
+    sat_difficult_mean = float(np.mean(sat_ratio[diff_mask])) if np.any(diff_mask) else float(np.mean(sat_ratio))
+    sat_hard_mean = float(np.mean(sat_ratio[hm])) if np.any(hm) else sat_difficult_mean
+    sat_ordinary_mean = float(np.mean(sat_ratio[om])) if np.any(om) else float(np.mean(sat_ratio))
+
+    # Coverage (number of members with true-label probability > 0.5)
+    curr_support = p_members > 0.5  # (N, 256)
+    curr_cov_count = np.sum(curr_support, axis=0)  # (256,)
+    curr_any_cov = curr_cov_count > 0
+
+    if prev_support_256 is not None:
+        prev_sup = np.asarray(prev_support_256, dtype=bool)
+        prev_cov_count = np.sum(prev_sup, axis=0)
+        prev_any_cov = prev_cov_count > 0
+        member_gained_cov = int(np.sum(curr_support & (~prev_sup)))
+        member_lost_cov = int(np.sum((~curr_support) & prev_sup))
+        example_gained_cov = int(np.sum(curr_any_cov & (~prev_any_cov)))
+        example_lost_cov = int(np.sum((~curr_any_cov) & prev_any_cov))
+    else:
+        member_gained_cov = 0
+        member_lost_cov = 0
+        example_gained_cov = 0
+        example_lost_cov = 0
+
+    curr_nll_vec = -log_m
+    curr_nll_mean = float(np.mean(curr_nll_vec))
+    curr_hard_nll = float(np.mean(curr_nll_vec[hm])) if np.any(hm) else curr_nll_mean
+    curr_ord_nll = float(np.mean(curr_nll_vec[om])) if np.any(om) else curr_nll_mean
+    delta_nll_mean = (
+        float(np.mean(curr_nll_vec - (-np.asarray(prev_log_m_256, dtype=np.float64))))
+        if prev_log_m_256 is not None
+        else 0.0
+    )
+
+    # Instantaneous low-probability bins
+    bins_info = {}
+    for b_label, lo, hi in [("0.0_0.1", 0.0, 0.1), ("0.1_0.2", 0.1, 0.2), ("0.2_0.5", 0.2, 0.5), ("0.5_1.0", 0.5, 1.0)]:
+        b_mask = (m_prob <= hi) if lo == 0.0 else ((m_prob > lo) & (m_prob <= hi))
+        cnt = int(np.sum(b_mask))
+        bins_info[b_label] = {
+            "count": cnt,
+            "mean_log_m_over_q": float(np.mean(log_m_over_q[b_mask])) if cnt > 0 else float("nan"),
+            "mean_log_m_over_za": float(np.mean(log_m_over_za[b_mask])) if cnt > 0 else float("nan"),
+            "mean_log_za_over_q": float(np.mean(log_za_over_q[b_mask])) if cnt > 0 else float("nan"),
+            "mean_A_over_1m": float(np.mean(sat_ratio[b_mask])) if cnt > 0 else float("nan"),
+            "mean_upward_force_m_over_q_times_A": float(np.mean(upward_logit_force[b_mask])) if cnt > 0 else float("nan"),
+        }
+
+    summary = {
+        "is_informative": is_informative,
+        "progress": progress,
+        "rel_residual": rel_residual,
+        "rel_residual_sq": rel_residual_sq,
+        "intended_rms": intended_rms,
+        "abs_residual_rms": abs_residual_rms,
+        "dot_ha": dot_ha,
+        "dot_aa": dot_aa,
+        "dot_hh": dot_hh,
+        "dot_diff": dot_diff,
+        "E_next_rms": float(np.sqrt(np.mean(E_next * E_next))),
+        "e_next_rms": float(np.sqrt(np.mean(e_next * e_next))),
+        "recursion_discrepancy": recursion_discrepancy,
+        "frac_za_over_q_in_band_all": float(np.mean(in_band_all)),
+        "frac_za_over_q_in_band_low_decile": float(np.mean(in_band_all[low_ref_decile_mask])),
+        "frac_za_over_q_in_band_hard": float(np.mean(in_band_all[hm])) if np.any(hm) else float(np.mean(in_band_all)),
+        "frac_za_over_q_in_band_ordinary": float(np.mean(in_band_all[om])) if np.any(om) else float(np.mean(in_band_all)),
+        "za_over_q_all": _quantiles_dict(ratio_za_over_q),
+        "za_over_q_hard": _quantiles_dict(ratio_za_over_q[hm]),
+        "za_over_q_ordinary": _quantiles_dict(ratio_za_over_q[om]),
+        "log_za_over_q_all": _quantiles_dict(log_za_over_q),
+        "log_za_over_q_hard": _quantiles_dict(log_za_over_q[hm]),
+        "m_over_za_all": _quantiles_dict(ratio_m_over_za),
+        "m_over_za_hard": _quantiles_dict(ratio_m_over_za[hm]),
+        "log_m_over_za_all": _quantiles_dict(log_m_over_za),
+        "log_m_over_za_hard": _quantiles_dict(log_m_over_za[hm]),
+        "log_m_over_q_all": _quantiles_dict(log_m_over_q),
+        "log_m_over_q_hard": _quantiles_dict(log_m_over_q[hm]),
+        "upward_force_mean_all": float(np.mean(upward_logit_force)),
+        "upward_force_mean_hard": float(np.mean(upward_logit_force[hm])) if np.any(hm) else float(np.mean(upward_logit_force)),
+        "A_over_1m_difficult": sat_difficult_mean,
+        "A_over_1m_hard": sat_hard_mean,
+        "A_over_1m_ordinary": sat_ordinary_mean,
+        "difficult_count": int(np.sum(diff_mask)),
+        "covered_examples_count": int(np.sum(curr_any_cov)),
+        "mean_covering_members": float(np.mean(curr_cov_count)),
+        "member_gained_coverage": member_gained_cov,
+        "member_lost_coverage": member_lost_cov,
+        "example_gained_coverage": example_gained_cov,
+        "example_lost_coverage": example_lost_cov,
+        "audit_mixture_nll": curr_nll_mean,
+        "audit_hard_nll": curr_hard_nll,
+        "audit_ordinary_nll": curr_ord_nll,
+        "audit_delta_nll": delta_nll_mean,
+        "instantaneous_bins": bins_info,
+    }
+
+    return {
+        "summary": summary,
+        "log_z_audit_new": log_z_audit_new,
+        "curr_support_256": curr_support,
+        "curr_log_m_256": log_m,
+    }
+
+
+def evaluate_heldout_ratio_gate(
+    log_z_ref: np.ndarray,
+    log_q_pred: np.ndarray,
+    band_lo: float = 0.8,
+    band_hi: float = 1.25,
+    required_frac: float = 0.90,
+) -> Dict[str, Any]:
+    """Evaluate Section 7 Projection and tail gate ratio criterion z^a / q in [0.8, 1.25]
+    overall and in the lowest reference-probability decile.
+    """
+    lz = np.asarray(log_z_ref, dtype=np.float64)
+    lq = np.asarray(log_q_pred, dtype=np.float64)
+    ratios = np.exp(lz - lq)
+    in_band = (ratios >= band_lo) & (ratios <= band_hi)
+    frac_all = float(np.mean(in_band))
+
+    decile_cut = float(np.quantile(lz, 0.10))
+    low_decile_mask = lz <= decile_cut
+    frac_low_decile = float(np.mean(in_band[low_decile_mask]))
+
+    passed = (frac_all >= required_frac) and (frac_low_decile >= required_frac)
+    return {
+        "passed": bool(passed),
+        "frac_in_band_all": frac_all,
+        "frac_in_band_low_decile": frac_low_decile,
+        "required_frac": float(required_frac),
+        "ratio_quantiles_all": _quantiles_dict(ratios),
+        "ratio_quantiles_low_decile": _quantiles_dict(ratios[low_decile_mask]),
+    }
+
+
+def evaluate_frozen_response_self_consistency(
+    block_log_means: np.ndarray,
+    log_q_frozen: np.ndarray,
+    hard_mask: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Estimate E_{R_q}[p_i / q_i - 1] from fresh frozen-target blocks and report by probability cohort
+    with block jackknife uncertainty (§9.4).
+    block_log_means has shape (n_blocks, n_examples), log_q_frozen has shape (n_examples,).
+    """
+    blm = np.asarray(block_log_means, dtype=np.float64)
+    lq = np.asarray(log_q_frozen, dtype=np.float64)
+    n_blocks, n_ex = blm.shape
+
+    # Per-block ratio p_{b, i} / q_i - 1
+    block_residuals = np.exp(blm - lq[None, :]) - 1.0  # (n_blocks, n_ex)
+    mean_res_per_ex = np.mean(block_residuals, axis=0)  # (n_ex,)
+    q_prob = np.exp(lq)
+
+    cohorts: Dict[str, np.ndarray] = {
+        "overall": np.ones(n_ex, dtype=bool),
+        "q_le_0.2": q_prob <= 0.2,
+        "q_0.2_to_0.5": (q_prob > 0.2) & (q_prob <= 0.5),
+        "q_gt_0.5": q_prob > 0.5,
+        "lowest_q_decile": lq <= float(np.quantile(lq, 0.10)),
+    }
+    if hard_mask is not None:
+        hm = np.asarray(hard_mask, dtype=bool)
+        cohorts["hard_cohort"] = hm
+        cohorts["ordinary_cohort"] = ~hm
+
+    cohort_reports: Dict[str, Any] = {}
+    for c_name, mask in cohorts.items():
+        cnt = int(np.sum(mask))
+        if cnt == 0:
+            cohort_reports[c_name] = {
+                "count": 0,
+                "mean_residual": float("nan"),
+                "mean_abs_residual": float("nan"),
+                "block_se": float("nan"),
+                "example_se": float("nan"),
+            }
+            continue
+        block_means_c = np.mean(block_residuals[:, mask], axis=1)  # (n_blocks,)
+        overall_c = float(np.mean(block_means_c))
+        abs_c = float(np.mean(np.abs(mean_res_per_ex[mask])))
+        if n_blocks > 1:
+            block_se = float(np.std(block_means_c, ddof=1) / math.sqrt(float(n_blocks)))
+        else:
+            block_se = float("nan")
+        ex_se = float(np.std(mean_res_per_ex[mask], ddof=1) / math.sqrt(float(cnt))) if cnt > 1 else 0.0
+        cohort_reports[c_name] = {
+            "count": cnt,
+            "mean_residual": overall_c,
+            "mean_abs_residual": abs_c,
+            "block_se": block_se,
+            "example_se": ex_se,
+            "block_means": block_means_c.tolist(),
+        }
+
+    return {
+        "n_blocks": n_blocks,
+        "n_examples": n_ex,
+        "resolved": bool(n_blocks >= 2),
+        "cohorts": cohort_reports,
+    }
+
+
+def evaluate_cold_warm_validation_equivalence(
+    cold_eval: Dict[str, Any],
+    warm_eval: Dict[str, Any],
+    nll_tol: float = 0.01,
+    tv_upper_tol: float = 0.02,
+) -> Dict[str, Any]:
+    """Evaluate cold/warm validation equivalence (§9.4):
+      - Paired 95% interval for signed NLL difference (cold - warm) inside [-0.01, 0.01] nat/example
+      - 95% upper bound below 0.02 for mean predictive total variation (half the classwise L^1 distance).
+    Reports sampling uncertainty across examples separately.
+    """
+    log_m_true_cold = np.asarray(cold_eval["per_example_log_m_true"], dtype=np.float64)
+    log_m_true_warm = np.asarray(warm_eval["per_example_log_m_true"], dtype=np.float64)
+    log_m_all_cold = np.asarray(cold_eval["per_example_log_m_all"], dtype=np.float64)
+    log_m_all_warm = np.asarray(warm_eval["per_example_log_m_all"], dtype=np.float64)
+
+    n_ex = int(log_m_true_cold.shape[0])
+    nll_diff_vec = (-log_m_true_cold) - (-log_m_true_warm)  # signed NLL_cold - NLL_warm
+    mean_nll_diff = float(np.mean(nll_diff_vec))
+    se_nll_diff = float(np.std(nll_diff_vec, ddof=1) / math.sqrt(float(n_ex))) if n_ex > 1 else 0.0
+    ci95_lo = mean_nll_diff - 1.96 * se_nll_diff
+    ci95_hi = mean_nll_diff + 1.96 * se_nll_diff
+    nll_equiv = (ci95_lo >= -nll_tol) and (ci95_hi <= nll_tol)
+
+    p_all_cold = np.exp(log_m_all_cold)
+    p_all_warm = np.exp(log_m_all_warm)
+    tv_vec = 0.5 * np.sum(np.abs(p_all_cold - p_all_warm), axis=-1)  # (n_ex,)
+    mean_tv = float(np.mean(tv_vec))
+    se_tv = float(np.std(tv_vec, ddof=1) / math.sqrt(float(n_ex))) if n_ex > 1 else 0.0
+    tv_upper_95_one_sided = mean_tv + 1.6448536 * se_tv
+    tv_upper_95_two_sided = mean_tv + 1.96 * se_tv
+    tv_equiv = tv_upper_95_two_sided < tv_upper_tol
+
+    return {
+        "n_examples": n_ex,
+        "mean_signed_nll_diff": mean_nll_diff,
+        "se_signed_nll_diff_examples": se_nll_diff,
+        "ci95_signed_nll_diff": [ci95_lo, ci95_hi],
+        "nll_within_tolerance": bool(nll_equiv),
+        "mean_predictive_tv": mean_tv,
+        "se_predictive_tv_examples": se_tv,
+        "tv_upper_95_one_sided": tv_upper_95_one_sided,
+        "tv_upper_95_two_sided": tv_upper_95_two_sided,
+        "tv_within_tolerance": bool(tv_equiv),
+        "equivalent_both": bool(nll_equiv and tv_equiv),
+    }

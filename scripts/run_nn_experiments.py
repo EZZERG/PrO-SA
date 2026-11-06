@@ -563,7 +563,19 @@ def run_single_tier_seed(
 
 def main():
     parser = argparse.ArgumentParser(description="Run NN PrO-EFP experiments.")
-    parser.add_argument("--step", type=str, required=True, choices=["step1", "tier0", "tier1", "tier2"])
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="two_stream",
+        choices=["two_stream", "legacy"],
+        help="Execution mode: 'two_stream' (EFP-log-score-minibatch-handoff.md) or 'legacy' (efp_nn_plan.md).",
+    )
+    parser.add_argument("--job", type=str, default="all", help="For two_stream mode: 'all' or comma-separated job IDs (0..7).")
+    parser.add_argument("--coupled-passes", type=int, default=24)
+    parser.add_argument("--wall-limit-sec", type=float, default=28_800.0)
+    parser.add_argument("--reporting-reserve-sec", type=float, default=600.0)
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--step", type=str, default=None, choices=["step1", "tier0", "tier1", "tier2"])
     parser.add_argument("--seeds", type=int, nargs="+", default=[11])
     parser.add_argument("--particles", type=int, default=8)
     parser.add_argument("--include-raw-pilot", action="store_true")
@@ -572,6 +584,32 @@ def main():
     parser.add_argument("--no-cv", action="store_true")
     parser.add_argument("--tau", type=float, default=1.0)
     args = parser.parse_args()
+
+    # If user passed --step without explicitly asking for two_stream, preserve legacy CLI behavior
+    if args.step is not None and args.mode == "legacy":
+        mode_eff = "legacy"
+    elif args.step is not None and args.job == "all":
+        mode_eff = args.mode
+    else:
+        mode_eff = args.mode
+
+    if mode_eff == "two_stream":
+        from pro_efp.nn.two_stream_runner import run_overnight_queue
+
+        job_list = [0, 1, 2, 3, 4, 5, 6, 7] if args.job.strip().lower() == "all" else [int(x) for x in args.job.split(",") if x.strip()]
+        for s in args.seeds:
+            run_overnight_queue(
+                seed=s,
+                coupled_passes=args.coupled_passes,
+                wall_limit_sec=args.wall_limit_sec,
+                reporting_reserve_sec=args.reporting_reserve_sec,
+                jobs=job_list,
+                force=args.force,
+            )
+        return
+
+    if args.step is None:
+        parser.error("--step is required when running in --mode legacy.")
 
     if args.step == "step1":
         run_step1_smoke_and_memory_check(n_particles=args.particles)

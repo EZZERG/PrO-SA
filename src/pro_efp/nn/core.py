@@ -340,12 +340,12 @@ def sghmc_step_vector(
     gamma: float | jnp.ndarray,
     n_train: int,
     precond_D: jnp.ndarray,
-    clip_thresh: float | jnp.ndarray,
-    rng_key: jax.Array,
+    clip_thresh: Optional[float | jnp.ndarray] = None,
+    rng_key: Optional[jax.Array] = None,
     noise_on: bool = True,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Discretised underdamped Langevin / SGHMC update in mean-energy units (§4.2 eq. 147, §4.7):
-      dg = clip_global_norm(D * g, clip_thresh)
+    """Discretised underdamped Langevin / SGHMC update in mean-energy units (§2, §4.2 eq. 147, §4.7):
+      dg = D * g (or clip_global_norm(D * g, clip_thresh) if clip_thresh is provided)
       v <- (1 - gamma) * v - eta * dg + sqrt(2 * gamma * eta / n) * sqrt(D) * xi
       theta <- theta + v
     Returns (theta_next, v_next, was_clipped, dg_norm).
@@ -355,9 +355,17 @@ def sghmc_step_vector(
     gamma_f = jnp.asarray(gamma, dtype=dtype)
     d_vec = precond_D.astype(dtype)
 
-    dg, was_clipped, dg_norm = clip_global_norm(d_vec * g, clip_thresh)
+    raw_dg = d_vec * g
+    if clip_thresh is None:
+        dg = raw_dg
+        dg_norm = jnp.linalg.norm(raw_dg)
+        was_clipped = jnp.asarray(False)
+    else:
+        dg, was_clipped, dg_norm = clip_global_norm(raw_dg, clip_thresh)
 
     if noise_on:
+        if rng_key is None:
+            raise ValueError("rng_key is required when noise_on=True")
         xi = jax.random.normal(rng_key, shape=theta.shape, dtype=dtype)
         noise_scale = jnp.sqrt(jnp.asarray(2.0, dtype=dtype) * gamma_f * eta_f / jnp.asarray(float(n_train), dtype=dtype))
         noise = noise_scale * jnp.sqrt(d_vec) * xi
@@ -537,3 +545,334 @@ def joint_pro_sghmc_step(
         norm_vec,
         log_mu_hat_c,
     )
+
+
+# ---------------------------------------------------------------------------
+# Raw Log-Score Two-Stream Numerical Core (Handoff §1–4, §6)
+# ---------------------------------------------------------------------------
+
+def compute_b_factor(c_d: float, n_train: int) -> float:
+    """Compute b = lambda_n / n = c_d / sqrt(n) (§1, §2).
+    Uses dataset size n_train even when minibatch size changes.
+    """
+    return float(c_d) / math.sqrt(float(n_train))
+
+
+def raw_labelled_log_probs_from_logits(logits: jnp.ndarray, labels: jnp.ndarray) -> jnp.ndarray:
+    """Return unfloored, unsmoothed labelled log-softmax values log p(y_i | x_i) directly (§2)."""
+    bsz = logits.shape[0]
+    log_probs_all = jax.nn.log_softmax(logits, axis=-1)
+    return log_probs_all[jnp.arange(bsz), labels]
+
+
+def raw_labelled_log_probs_batch(
+    arch: ArchitectureSpec,
+    theta: jnp.ndarray,
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+) -> jnp.ndarray:
+    """Evaluate raw labelled log-softmax log p_theta(y_i | x_i) on batch (x, y) (§2)."""
+    logits = arch.apply(theta, x)
+    return raw_labelled_log_probs_from_logits(logits, y)
+
+
+def raw_particle_weights_from_log_probs(
+    log_p_batch: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+) -> jnp.ndarray:
+    """Compute unfloored, uncapped ratio w_i(theta) = p_i(theta) / q_i = exp(log p_i - log q_i) directly from log-probs (§2)."""
+    log_q_det = jax.lax.stop_gradient(log_q_batch).astype(log_p_batch.dtype)
+    return jnp.exp(log_p_batch - log_q_det)
+
+
+def raw_particle_data_loss_from_logits(
+    logits: jnp.ndarray,
+    labels: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    b_factor: float | jnp.ndarray,
+) -> jnp.ndarray:
+    """Mean-scaled data energy term -b * mean_{i in B_theta} exp(log p_i(theta) - log q_i) with q_i frozen (§2)."""
+    log_p = raw_labelled_log_probs_from_logits(logits, labels)
+    log_q_det = jax.lax.stop_gradient(log_q_batch).astype(log_p.dtype)
+    ratios = jnp.exp(log_p - log_q_det)
+    return -jnp.asarray(b_factor, dtype=log_p.dtype) * jnp.mean(ratios)
+
+
+def raw_particle_detached_ce_loss_from_logits(
+    logits: jnp.ndarray,
+    labels: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    b_factor: float | jnp.ndarray,
+) -> jnp.ndarray:
+    """Equivalent detached-weight cross-entropy form (§2):
+    b * mean_{i in B_theta} stop_gradient(exp(log p_i - log q_i)) * (-log p_i).
+    """
+    log_p = raw_labelled_log_probs_from_logits(logits, labels)
+    log_q_det = jax.lax.stop_gradient(log_q_batch).astype(log_p.dtype)
+    w_det = jax.lax.stop_gradient(jnp.exp(log_p - log_q_det))
+    return jnp.asarray(b_factor, dtype=log_p.dtype) * jnp.mean(w_det * (-log_p))
+
+
+def raw_logit_data_descent_force(
+    logits: jnp.ndarray,
+    labels: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    b_factor: float | jnp.ndarray = 1.0,
+) -> jnp.ndarray:
+    """Per-example data descent direction in logit space before the batch average (§2, §6.1):
+      b * (p_y / q_y) * (e_y - p),
+    evaluated directly from labelled log-softmax so matched log-probabilities -120 work in float32.
+    """
+    log_p_all = jax.nn.log_softmax(logits, axis=-1)
+    bsz, num_classes = logits.shape
+    log_p_y = log_p_all[jnp.arange(bsz), labels]
+    log_q_det = jax.lax.stop_gradient(log_q_batch).astype(logits.dtype)
+    w = jnp.exp(log_p_y - log_q_det)  # (B,)
+    p_vec = jnp.exp(log_p_all)
+    e_y = jax.nn.one_hot(labels, num_classes, dtype=logits.dtype)
+    return jnp.asarray(b_factor, dtype=logits.dtype) * w[:, None] * (e_y - p_vec)
+
+
+def raw_particle_data_loss_mean_scaled(
+    arch: ArchitectureSpec,
+    theta: jnp.ndarray,
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    b_factor: float | jnp.ndarray,
+) -> jnp.ndarray:
+    """Mean-scaled particle data energy on batch (x, y) given frozen log-denominators log_q_batch (§2)."""
+    logits = arch.apply(theta, x)
+    return raw_particle_data_loss_from_logits(logits, y, log_q_batch, b_factor)
+
+
+def raw_particle_data_grad_batch(
+    arch: ArchitectureSpec,
+    theta: jnp.ndarray,
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    b_factor: float | jnp.ndarray,
+    microbatch_size: Optional[int] = None,
+) -> jnp.ndarray:
+    """Gradient of mean-scaled data energy -(b / |B_theta|) sum_{i in B_theta} (p_i(theta)/q_i) grad log p_i(theta) (§2).
+    Supports optional microbatching while preserving exact logical batch averaging.
+    """
+    total_b = x.shape[0]
+    if microbatch_size is None or microbatch_size >= total_b:
+        return jax.grad(raw_particle_data_loss_mean_scaled, argnums=1)(
+            arch, theta, x, y, log_q_batch, b_factor
+        )
+    acc = jnp.zeros_like(theta, dtype=jnp.float64)
+    for start in range(0, total_b, microbatch_size):
+        end = min(start + microbatch_size, total_b)
+        weight = float(end - start) / float(total_b)
+        g_mb = jax.grad(raw_particle_data_loss_mean_scaled, argnums=1)(
+            arch, theta, x[start:end], y[start:end], log_q_batch[start:end], b_factor
+        )
+        acc = acc + weight * g_mb.astype(jnp.float64)
+    return acc.astype(theta.dtype)
+
+
+def raw_particle_full_grad_batch(
+    arch: ArchitectureSpec,
+    theta: jnp.ndarray,
+    x: jnp.ndarray,
+    y: jnp.ndarray,
+    log_q_batch: jnp.ndarray,
+    n_train: int,
+    b_factor: float | jnp.ndarray,
+    microbatch_size: Optional[int] = None,
+) -> jnp.ndarray:
+    """Full conditionally unbiased particle gradient estimator (§2):
+      g(theta; q, B_theta) = nabla V(theta) / n - (b / |B_theta|) sum_{i in B_theta} (p_i(theta)/q_i) nabla_theta log p_i(theta).
+    The prior enters once; b uses dataset size n_train regardless of batch size |B_theta|.
+    """
+    g_prior = arch.prior_grad(theta) / jnp.asarray(float(n_train), dtype=theta.dtype)
+    g_data = raw_particle_data_grad_batch(
+        arch, theta, x, y, log_q_batch, b_factor=b_factor, microbatch_size=microbatch_size
+    )
+    return g_prior + g_data
+
+
+def raw_sghmc_step_vector(
+    theta: jnp.ndarray,
+    v: jnp.ndarray,
+    g: jnp.ndarray,
+    eta: float | jnp.ndarray,
+    gamma: float | jnp.ndarray,
+    n_train: int,
+    precond_D: jnp.ndarray,
+    rng_key: Optional[jax.Array] = None,
+    noise_on: bool = True,
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Uncapped velocity discretization (§2):
+      v^+ = (1 - gamma) * v - eta * D * g + sqrt(2 * gamma * eta / n) * D^{1/2} * xi
+      theta^+ = theta + v^+
+    Returns (theta_next, v_next, dg_norm).
+    """
+    th_next, v_next, _, dg_norm = sghmc_step_vector(
+        theta=theta,
+        v=v,
+        g=g,
+        eta=eta,
+        gamma=gamma,
+        n_train=n_train,
+        precond_D=precond_D,
+        clip_thresh=None,
+        rng_key=rng_key,
+        noise_on=noise_on,
+    )
+    return th_next, v_next, dg_norm
+
+
+def compute_endpoint_log_mean(member_log_probs: jnp.ndarray) -> jnp.ndarray:
+    """Compute arithmetic mean of endpoint probabilities in log space (§3 step 3):
+      log hat_m_t^+(x, y) = logsumexp_j log p_{theta_j^+}(y | x) - log N.
+    member_log_probs has shape (N, ...).
+    """
+    n_particles = member_log_probs.shape[0]
+    return jax.scipy.special.logsumexp(member_log_probs, axis=0) - jnp.asarray(
+        math.log(float(n_particles)), dtype=member_log_probs.dtype
+    )
+
+
+def compute_tracker_log_target(
+    log_q_old: jnp.ndarray,
+    log_m_endpoint: jnp.ndarray,
+    alpha_t: float | jnp.ndarray,
+) -> jnp.ndarray:
+    """Compute detached log target log T_t(x, y) = log((1 - alpha_t) * q_t(y|x) + alpha_t * hat_m_t^+(x, y))
+    in log space via logaddexp (§3 step 3). Handles endpoints alpha_t = 0 and alpha_t = 1 exactly.
+    """
+    dtype = jnp.result_type(log_q_old.dtype, log_m_endpoint.dtype)
+    lq = jax.lax.stop_gradient(log_q_old).astype(dtype)
+    lm = jax.lax.stop_gradient(log_m_endpoint).astype(dtype)
+
+    if isinstance(alpha_t, (int, float, np.floating)):
+        af = float(alpha_t)
+        if af <= 0.0:
+            return lq
+        if af >= 1.0:
+            return lm
+        c1 = jnp.asarray(math.log1p(-af), dtype=dtype)
+        c2 = jnp.asarray(math.log(af), dtype=dtype)
+        return jax.lax.stop_gradient(jnp.logaddexp(c1 + lq, c2 + lm))
+
+    a = jnp.asarray(alpha_t, dtype=dtype)
+    eps_hi = 1e-7 if dtype == jnp.float32 else 1e-16
+    a_safe = jnp.clip(a, jnp.asarray(1e-30, dtype=dtype), jnp.asarray(1.0 - eps_hi, dtype=dtype))
+    interp = jnp.logaddexp(jnp.log1p(-a_safe) + lq, jnp.log(a_safe) + lm)
+    out = jnp.where(a <= 0.0, lq, jnp.where(a >= 1.0, lm, interp))
+    return jax.lax.stop_gradient(out)
+
+
+@jax.custom_jvp
+def tracker_kl_loss_from_log_diff(d: jnp.ndarray) -> jnp.ndarray:
+    """Compute ell_z = exp(d) - 1 - d accurately near d = 0 using expm1(d) - d (§4)."""
+    return jnp.expm1(d) - d
+
+
+@tracker_kl_loss_from_log_diff.defjvp
+def _tracker_kl_loss_jvp(primals, tangents):
+    (d,) = primals
+    (d_dot,) = tangents
+    return jnp.expm1(d) - d, jnp.expm1(d) * d_dot
+
+
+def tracker_kl_loss_from_log_probs(log_T: jnp.ndarray, log_q: jnp.ndarray) -> jnp.ndarray:
+    """Pointwise tracker loss ell_z(T, q) = T/q - 1 - log(T/q) = exp(d) - 1 - d with d = log T - log q (§4).
+    T is detached so no tracker gradient propagates into particles or old predictor.
+    For v = log q, partial_v ell_z = 1 - T/q = -expm1(d) and partial_v^2 ell_z = T/q = exp(d) > 0.
+    """
+    log_T_det = jax.lax.stop_gradient(log_T).astype(log_q.dtype)
+    d = log_T_det - log_q
+    return tracker_kl_loss_from_log_diff(d)
+
+
+def tracker_batch_loss_from_logits(
+    logits_q: jnp.ndarray,
+    labels: jnp.ndarray,
+    log_T_batch: jnp.ndarray,
+) -> jnp.ndarray:
+    """Batch-averaged tracker regression loss mean_{i in B_z} ell_z(T_i, q_psi(y_i | x_i)) (§4)."""
+    log_q = raw_labelled_log_probs_from_logits(logits_q, labels)
+    return jnp.mean(tracker_kl_loss_from_log_probs(log_T_batch, log_q))
+
+
+def tracker_logit_gradient_from_logits(
+    logits_q: jnp.ndarray,
+    labels: jnp.ndarray,
+    log_T_batch: jnp.ndarray,
+) -> jnp.ndarray:
+    """Per-example derivative of ell_z(T, q) with respect to tracker logits (§4):
+      (1 - T / q_y) * (e_y - q_vec) = -expm1(log T - log q_y) * (e_y - q_vec).
+    """
+    bsz, num_classes = logits_q.shape
+    log_q_all = jax.nn.log_softmax(logits_q, axis=-1)
+    log_q_y = log_q_all[jnp.arange(bsz), labels]
+    log_T_det = jax.lax.stop_gradient(log_T_batch).astype(logits_q.dtype)
+    d = log_T_det - log_q_y
+    scalar_deriv = -jnp.expm1(d)  # 1 - T / q_y
+    q_vec = jnp.exp(log_q_all)
+    e_y = jax.nn.one_hot(labels, num_classes, dtype=logits_q.dtype)
+    return scalar_deriv[:, None] * (e_y - q_vec)
+
+
+def tracker_batch_loss_mean_scaled(
+    tracker_arch: ArchitectureSpec,
+    psi: jnp.ndarray,
+    x_z: jnp.ndarray,
+    y_z: jnp.ndarray,
+    log_T_batch: jnp.ndarray,
+) -> jnp.ndarray:
+    """Evaluate tracker batch loss on (x_z, y_z) with detached targets log_T_batch (§4)."""
+    logits_q = tracker_arch.apply(psi, x_z)
+    return tracker_batch_loss_from_logits(logits_q, y_z, log_T_batch)
+
+
+def tracker_batch_loss_and_grad(
+    tracker_arch: ArchitectureSpec,
+    psi: jnp.ndarray,
+    x_z: jnp.ndarray,
+    y_z: jnp.ndarray,
+    log_T_batch: jnp.ndarray,
+    microbatch_size: Optional[int] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Compute tracker batch loss and gradient w.r.t. psi on B_z, supporting optional microbatching (§4)."""
+    total_b = x_z.shape[0]
+    val_and_grad_fn = jax.value_and_grad(tracker_batch_loss_mean_scaled, argnums=1)
+    if microbatch_size is None or microbatch_size >= total_b:
+        return val_and_grad_fn(tracker_arch, psi, x_z, y_z, log_T_batch)
+    loss_acc = jnp.asarray(0.0, dtype=jnp.float64)
+    grad_acc = jnp.zeros_like(psi, dtype=jnp.float64)
+    for start in range(0, total_b, microbatch_size):
+        end = min(start + microbatch_size, total_b)
+        weight = float(end - start) / float(total_b)
+        l_mb, g_mb = val_and_grad_fn(
+            tracker_arch, psi, x_z[start:end], y_z[start:end], log_T_batch[start:end]
+        )
+        loss_acc = loss_acc + weight * l_mb.astype(jnp.float64)
+        grad_acc = grad_acc + weight * g_mb.astype(jnp.float64)
+    return loss_acc.astype(psi.dtype), grad_acc.astype(psi.dtype)
+
+
+def discrete_prior_stationary_variance(
+    sigma_sq: float,
+    eta: float,
+    gamma: float,
+    precond_D: float,
+    n_train: int,
+) -> float:
+    """Exact discrete stationary variance for the velocity recursion in §2 under a scalar Gaussian prior
+    of variance sigma^2 with zero data gradient (§6.3):
+      k = eta * D / (n * sigma^2),
+      Var_stat = sigma^2 / [1 - k / (4 - 2 * gamma)]  for 0 < gamma < 2 and 0 < k < 4 - 2 * gamma.
+    """
+    if not (0.0 < gamma < 2.0):
+        raise ValueError(f"gamma must be in (0, 2), got {gamma}")
+    k = (float(eta) * float(precond_D)) / (float(n_train) * float(sigma_sq))
+    denom_limit = 4.0 - 2.0 * float(gamma)
+    if not (0.0 < k < denom_limit):
+        raise ValueError(f"k = {k} must be in (0, 4 - 2*gamma = {denom_limit})")
+    return float(sigma_sq) / (1.0 - (k / denom_limit))

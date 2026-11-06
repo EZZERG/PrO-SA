@@ -97,6 +97,26 @@ class ArchitectureSpec:
         d_np = np.clip(d_np / max(typical, 1e-12), 0.1, 10.0)
         return jnp.asarray(d_np, dtype=jnp.float32)
 
+    def build_prior_variance_preconditioner(self, dtype=jnp.float32) -> jnp.ndarray:
+        """Build fixed diagonal preconditioner D_kk = sigma_k^2 / median(sigma^2) (handoff §5)."""
+        sigma_sq = np.asarray(self.sigma, dtype=np.float64) ** 2
+        med = float(np.median(sigma_sq))
+        d_np = sigma_sq / max(med, 1e-30)
+        return jnp.asarray(d_np, dtype=dtype)
+
+    def sample_cold_tracker_params(self, key: jax.Array, dtype=jnp.float32) -> jnp.ndarray:
+        """Initialize a random tracker feature extractor from the prior with zero final weights and biases (§5).
+        This gives exact initial prediction q_0(y|x) = 1/K = 0.1 everywhere while breaking hidden-unit symmetry.
+        """
+        psi = self.sample_prior(key, n_particles=1, dtype=dtype)[0]
+        if not self.slices:
+            return psi
+        final_group = self.slices[-1].layer_group
+        for s in self.slices:
+            if s.layer_group == final_group:
+                psi = psi.at[s.start : s.end].set(jnp.asarray(0.0, dtype=dtype))
+        return psi
+
 
 class _ParamBuilder:
     """Helper to register parameters and compute fan-in Gaussian prior stds (§7.2)."""
@@ -290,6 +310,33 @@ def build_tier0_fmnist_cnn(num_classes: int = 10) -> ArchitectureSpec:
     return spec
 
 
+def build_synthetic_mlp(
+    input_shape: Tuple[int, ...] = (4, 4, 1),
+    hidden_dim: int = 16,
+    num_classes: int = 4,
+    input_dim: int | None = None,
+) -> ArchitectureSpec:
+    """Small synthetic classification architecture for offline commissioning and causality checks (§6, §7)."""
+    d_in = int(input_dim) if input_dim is not None else int(np.prod(input_shape))
+    pb = _ParamBuilder()
+    pb.add_dense("fc1", d_in, hidden_dim, is_output=False)
+    pb.add_dense("fc2", hidden_dim, num_classes, is_output=True)
+    slices_map = {s.name: s for s in pb.slices}
+
+    def get(theta: jnp.ndarray, name: str) -> jnp.ndarray:
+        s = slices_map[name]
+        return jax.lax.slice_in_dim(theta, s.start, s.end).reshape(s.shape)
+
+    def forward(theta: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+        bsz = x.shape[0]
+        flat = x.reshape(bsz, d_in)
+        h = jax.nn.silu(flat @ get(theta, "fc1.w") + get(theta, "fc1.b")[None, :])
+        logits = h @ get(theta, "fc2.w") + get(theta, "fc2.b")[None, :]
+        return logits
+
+    return ArchitectureSpec("synthetic_mlp", pb.slices, forward, num_classes=num_classes)
+
+
 # ---------------------------------------------------------------------------
 # Tier 1: CIFAR-10 ResNet-20 with FRN + SiLU (~0.27M parameters)
 # ---------------------------------------------------------------------------
@@ -440,3 +487,15 @@ def build_tier2_resnet18_gn(num_classes: int = 10) -> ArchitectureSpec:
         return logits
 
     return ArchitectureSpec("resnet18_gn", pb.slices, forward, num_classes=num_classes)
+
+
+def build_prior_variance_preconditioner(arch: ArchitectureSpec, dtype=jnp.float32) -> jnp.ndarray:
+    """Top-level helper forwarding to arch.build_prior_variance_preconditioner(dtype)."""
+    return arch.build_prior_variance_preconditioner(dtype=dtype)
+
+
+def sample_cold_tracker_params(arch: ArchitectureSpec, key: jax.Array, dtype=jnp.float32) -> jnp.ndarray:
+    """Top-level helper forwarding to arch.sample_cold_tracker_params(key, dtype)."""
+    return arch.sample_cold_tracker_params(key=key, dtype=dtype)
+
+

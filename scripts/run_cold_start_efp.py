@@ -276,6 +276,18 @@ def run_cold_start_pro_efp(
 
 def main():
     parser = argparse.ArgumentParser(description="Run Cold-Start PrO-EFP vs Cold-Start Deep Ensemble.")
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="two_stream",
+        choices=["two_stream", "legacy"],
+        help="Execution mode: 'two_stream' (shared two-stream raw log-score trainer) or 'legacy'.",
+    )
+    parser.add_argument("--job", type=str, default="all", help="For two_stream mode: 'all' or comma-separated job IDs (0..7).")
+    parser.add_argument("--coupled-passes", type=int, default=24)
+    parser.add_argument("--wall-limit-sec", type=float, default=28_800.0)
+    parser.add_argument("--reporting-reserve-sec", type=float, default=600.0)
+    parser.add_argument("--force", action="store_true")
     parser.add_argument("--tier", type=str, default="tier0", choices=["tier0", "tier1"])
     parser.add_argument("--seed", type=int, default=11)
     parser.add_argument("--particles", type=int, default=8)
@@ -283,6 +295,20 @@ def main():
     parser.add_argument("--final-passes", type=int, default=10)
     parser.add_argument("--tau", type=float, default=0.1)
     args = parser.parse_args()
+
+    if args.mode == "two_stream":
+        from pro_efp.nn.two_stream_runner import run_overnight_queue
+
+        job_list = [0, 1, 2, 3, 4, 5, 6, 7] if args.job.strip().lower() == "all" else [int(x) for x in args.job.split(",") if x.strip()]
+        run_overnight_queue(
+            seed=args.seed,
+            coupled_passes=args.coupled_passes,
+            wall_limit_sec=args.wall_limit_sec,
+            reporting_reserve_sec=args.reporting_reserve_sec,
+            jobs=job_list,
+            force=args.force,
+        )
+        return
 
     if args.tier == "tier0":
         dataset = load_fashion_mnist()

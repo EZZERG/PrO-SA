@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,7 +19,10 @@ from pro_efp.nn.architectures import ArchitectureSpec
 from pro_efp.nn.core import (
     adaptive_data_grad_batch,
     block_tracking_update_logz,
+    compute_b_factor,
+    compute_endpoint_log_mean,
     compute_local_gain_beta,
+    compute_tracker_log_target,
     cv_gradient_single,
     data_grad_batch,
     evaluate_bank_features_chunked,
@@ -25,15 +31,31 @@ from pro_efp.nn.core import (
     joint_pro_sghmc_step,
     plain_gradient_single,
     prepare_batch_images,
+    raw_labelled_log_probs_batch,
+    raw_particle_data_grad_batch,
+    raw_particle_full_grad_batch,
+    raw_sghmc_step_vector,
     ReferenceState,
     sghmc_step_vector,
     snapshot_reference,
+    tracker_batch_loss_and_grad,
 )
-from pro_efp.nn.data import NNDataset
+from pro_efp.nn.data import (
+    FreshStreamBatchSource,
+    HostArrayBatchSource,
+    NNDataset,
+    StatelessGeneratorBatchSource,
+    TwoStreamBatchLoader,
+)
 from pro_efp.nn.metrics import (
+    compute_labelled_log_probs_bank_and_tracker,
     compute_probe_disagreement_and_movement,
     estimate_noise_ratio_rho,
+    evaluate_audit_subset_256,
+    evaluate_heldout_ratio_gate,
     evaluate_predictor_on_split,
+    stream_evaluate_bank_raw_log_score,
+    stream_evaluate_tracker_raw_log_score,
 )
 
 
@@ -1481,3 +1503,1822 @@ def run_pro_joint_sghmc(
             "wall_time_sec": wall_time,
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Handoff §1–8: Two-Stream Raw Log-Score PrO-EFP Trainer, State & Checkpointing
+# ---------------------------------------------------------------------------
+
+SCHEMA_VERSION_TWO_STREAM = "two_stream_raw_log_score_v1"
+
+
+class NonFiniteUpdateError(RuntimeError):
+    """Raised when a particle or tracker update produces nonfinite values (§8 Recoverable failures)."""
+
+    def __init__(self, message: str, diagnostic_info: Dict[str, Any]):
+        super().__init__(message)
+        self.diagnostic_info = diagnostic_info
+
+
+def sample_saved_cold_prior_bank(
+    arch: ArchitectureSpec,
+    n_particles: int = 8,
+    seed: int = 11,
+    save_path: Optional[Path] = None,
+) -> Tuple[jnp.ndarray, str]:
+    """Draw N independent prior particles once from Pi for seed and optionally persist/load them (§5 Cold).
+    Returns (prior_bank, sha256_hex).
+    """
+    if save_path is not None and save_path.exists():
+        d = np.load(save_path, allow_pickle=False)
+        arr = np.asarray(d["prior_bank"], dtype=np.float32)
+        if arr.shape != (n_particles, arch.dim) or not np.all(np.isfinite(arr)):
+            raise ValueError(f"Invalid cached prior bank at {save_path}: shape={arr.shape}")
+        h = hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
+        return jnp.asarray(arr, dtype=jnp.float32), h
+
+    member_list = []
+    for m in range(n_particles):
+        k_m = jax.random.PRNGKey(10_000 * int(seed) + int(m) + 1)
+        member_list.append(arch.sample_prior(k_m, 1, dtype=jnp.float32)[0])
+    bank_jnp = jnp.stack(member_list, axis=0)
+    arr = np.asarray(bank_jnp, dtype=np.float32)
+    h = hashlib.sha256(np.ascontiguousarray(arr).tobytes()).hexdigest()
+    if save_path is not None:
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = save_path.with_suffix(".tmp.npz")
+        np.savez(tmp, prior_bank=arr, seed=np.int64(seed), sha256=np.array(h))
+        os.replace(tmp, save_path)
+    return bank_jnp, h
+
+
+def train_deep_ensemble_host(
+    arch: ArchitectureSpec,
+    train_source: HostArrayBatchSource,
+    cal_x: np.ndarray,
+    cal_y: np.ndarray,
+    n_particles: int = 8,
+    epochs: int = 30,
+    seed: int = 11,
+    lr0: float = 0.05,
+    lr_min: float = 0.0005,
+    batch_size: int = 128,
+    momentum: float = 0.9,
+    init_members: Optional[jnp.ndarray] = None,
+    init_velocities: Optional[jnp.ndarray] = None,
+    cal_split_name: str = "cal_1024",
+    cal_split_hash: str = "",
+) -> Dict[str, Any]:
+    """Train N independent Deep Ensemble members from saved initial tensors using host batches (§5 Warm).
+    Selects per-member checkpoints on the 1,024-example calibration split (cal_1024), preserving
+    curve_1928 and heldout_2048 completely untouched by checkpoint selection.
+    """
+    t0 = time.perf_counter()
+    n_train = int(train_source.n_rows)
+    steps_per_epoch = n_train // int(batch_size)
+    total_steps = max(1, int(epochs) * steps_per_epoch)
+    lr_min_ratio = float(lr_min) / float(lr0)
+
+    if init_members is None:
+        thetas, init_hash = sample_saved_cold_prior_bank(arch, n_particles=n_particles, seed=seed)
+    else:
+        thetas = jnp.array(init_members, copy=True, dtype=jnp.float32)
+        init_hash = hashlib.sha256(np.ascontiguousarray(np.asarray(thetas)).tobytes()).hexdigest()
+
+    if init_velocities is None:
+        velocities = jnp.zeros_like(thetas)
+    else:
+        velocities = jnp.array(init_velocities, copy=True, dtype=jnp.float32)
+
+    @jax.jit
+    def _step_all_members(th_bank, vel_bank, x_bank_b, y_bank_b, step_idx):
+        cosine_frac = 0.5 * (1.0 + jnp.cos(jnp.pi * step_idx.astype(jnp.float32) / float(total_steps)))
+        lr_t = jnp.float32(lr0) * (jnp.float32(lr_min_ratio) + jnp.float32(1.0 - lr_min_ratio) * cosine_frac)
+
+        def _one_member(th, vel, xb, yb):
+            g = jax.grad(_de_member_loss, argnums=1)(arch, th, xb, yb, n_train, 0.0)
+            vel_next = jnp.float32(momentum) * vel + g
+            th_next = th - lr_t * vel_next
+            return th_next, vel_next
+
+        return jax.vmap(_one_member)(th_bank, vel_bank, x_bank_b, y_bank_b)
+
+    best_thetas = np.asarray(thetas, dtype=np.float32).copy()
+    best_cal_nlls = np.full((n_particles,), np.inf, dtype=np.float64)
+    best_cal_accs = np.zeros((n_particles,), dtype=np.float64)
+    selected_epochs = np.zeros((n_particles,), dtype=np.int32)
+    history: List[Dict[str, Any]] = []
+
+    rngs = [np.random.default_rng(100_000 * int(seed) + 1_000 * int(m) + 7) for m in range(n_particles)]
+    global_step = 0
+
+    for epoch in range(1, int(epochs) + 1):
+        perms = np.stack(
+            [
+                rngs[m].permutation(n_train)[: steps_per_epoch * batch_size].astype(np.int64)
+                for m in range(n_particles)
+            ],
+            axis=0,
+        ).reshape(n_particles, steps_per_epoch, batch_size)
+
+        for s_idx in range(steps_per_epoch):
+            idx_step = perms[:, s_idx, :].reshape(-1)
+            x_flat, y_flat = train_source.get_batch_by_indices(idx_step)
+            x_b = jnp.asarray(
+                x_flat.reshape((n_particles, batch_size) + train_source.image_shape), dtype=jnp.float32
+            )
+            y_b = jnp.asarray(y_flat.reshape((n_particles, batch_size)), dtype=jnp.int32)
+            thetas, velocities = _step_all_members(
+                thetas, velocities, x_b, y_b, jnp.int32(global_step)
+            )
+            global_step += 1
+
+        cal_ev = stream_evaluate_bank_raw_log_score(arch, thetas, cal_x, cal_y, chunk_size=512)
+        mem_nlls = np.asarray(cal_ev["member_nlls"], dtype=np.float64)
+        mem_accs = np.asarray(cal_ev["member_accs"], dtype=np.float64)
+
+        for m in range(n_particles):
+            if mem_nlls[m] < best_cal_nlls[m]:
+                best_cal_nlls[m] = float(mem_nlls[m])
+                best_cal_accs[m] = float(mem_accs[m])
+                best_thetas[m] = np.asarray(thetas[m], dtype=np.float32)
+                selected_epochs[m] = int(epoch)
+
+        history.append(
+            {
+                "epoch": int(epoch),
+                "cal_mixture_nll": float(cal_ev["mixture_nll"]),
+                "cal_mixture_acc": float(cal_ev["mixture_acc"]),
+                "mean_member_cal_nll": float(np.mean(mem_nlls)),
+                "mean_member_cal_acc": float(np.mean(mem_accs)),
+                "best_mean_member_cal_nll": float(np.mean(best_cal_nlls)),
+            }
+        )
+
+    jax.block_until_ready(thetas)
+    wall_sec = time.perf_counter() - t0
+    selected_jnp = jnp.asarray(best_thetas, dtype=jnp.float32)
+    selected_hash = hashlib.sha256(np.ascontiguousarray(best_thetas).tobytes()).hexdigest()
+
+    return {
+        "selected_members": selected_jnp,
+        "selected_members_sha256": selected_hash,
+        "init_members_sha256": init_hash,
+        "selected_epochs": selected_epochs.tolist(),
+        "best_cal_nlls": best_cal_nlls.tolist(),
+        "best_cal_accs": best_cal_accs.tolist(),
+        "final_epoch_members": thetas,
+        "final_velocities": velocities,
+        "selection_split": cal_split_name,
+        "selection_split_hash": cal_split_hash,
+        "config": {
+            "epochs": int(epochs),
+            "batch_size": int(batch_size),
+            "lr0": float(lr0),
+            "lr_min": float(lr_min),
+            "momentum": float(momentum),
+            "seed": int(seed),
+            "n_particles": int(n_particles),
+            "n_train": n_train,
+        },
+        "compute_accounting": {
+            "epochs": int(epochs),
+            "steps_per_epoch": int(steps_per_epoch),
+            "updates_per_particle": int(global_step),
+            "total_optimizer_updates": int(global_step * n_particles),
+            "examples_processed_per_particle": int(global_step * batch_size),
+            "examples_processed_total": int(global_step * batch_size * n_particles),
+            "live_backward_passes": int(global_step * n_particles),
+            "selection_eval_forwards": int(epochs * n_particles * cal_x.shape[0]),
+            "gradient_pass_equivalents_per_particle": float(global_step * batch_size) / float(n_train),
+            "wall_time_sec": wall_sec,
+        },
+        "history": history,
+    }
+
+
+@dataclass
+class TwoStreamConfig:
+    """Configuration for the two-stream raw log-score PrO-EFP trainer (§1–5)."""
+
+    schema_version: str = SCHEMA_VERSION_TWO_STREAM
+    n_particles: int = 8
+    n_train: int = 55_000
+    c_d: float = 2345.21
+    eta: float = 0.0003
+    gamma: float = 0.1
+    b_theta: int = 512
+    b_z: int = 512
+    r_moves: int = 2
+    s_fit_steps: int = 1
+    alpha: float = 1.0 - (2.0 ** (-1.0 / 108.0))
+    tracker_lr: float = 0.1
+    tracker_opt_type: str = "sgd"
+    microbatch_size: Optional[int] = None
+    noise_on: bool = True
+    seed: int = 11
+    start_type: str = "cold"
+    stage_id: str = "coupled"
+    experiment_id: str = "fmnist_seed11_cold"
+    parent_checkpoint_id: str = "none"
+    split_checksum: str = ""
+
+    @property
+    def b_factor(self) -> float:
+        return compute_b_factor(self.c_d, self.n_train)
+
+    @property
+    def moves_per_pass(self) -> int:
+        return max(1, math.ceil(float(self.n_train) / float(self.b_theta)))
+
+    @property
+    def rounds_per_pass(self) -> int:
+        return max(1, math.ceil(float(self.moves_per_pass) / float(self.r_moves)))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def config_hash(self) -> str:
+        # Hash core mathematical & algorithmic settings so incompatible configs cannot cross-load
+        core = {
+            "schema_version": self.schema_version,
+            "n_particles": self.n_particles,
+            "n_train": self.n_train,
+            "c_d": round(float(self.c_d), 8),
+            "gamma": round(float(self.gamma), 8),
+            "b_theta": self.b_theta,
+            "b_z": self.b_z,
+            "r_moves": self.r_moves,
+            "tracker_opt_type": self.tracker_opt_type,
+        }
+        payload = json.dumps(core, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()
+
+
+@dataclass
+class TwoStreamCheckpointState:
+    """Dataset-size-independent persistent learner state for two-stream raw log-score PrO-EFP (§5, §7).
+    Contains ZERO length-n arrays. Prevents cross-loading old dense-tracker caches by schema and config hash.
+    """
+
+    schema_version: str
+    bank: jnp.ndarray                     # (N, dim) float32
+    velocities: jnp.ndarray               # (N, dim) float32
+    tracker_params: jnp.ndarray           # (tracker_dim,) float32
+    tracker_opt_state: jnp.ndarray        # (0,) or (tracker_dim,) float32
+    precond_D: jnp.ndarray                # (dim,) float32
+    rng_particle_data_keys: np.ndarray    # (N, 2) uint32
+    rng_particle_noise_keys: np.ndarray   # (N, 2) uint32
+    rng_tracker_data_key: np.ndarray      # (2,) uint32
+    rng_init_key: np.ndarray              # (2,) uint32
+    rng_audit_key: np.ndarray             # (2,) uint32
+    particle_loader_positions: np.ndarray # (N,) int64
+    tracker_loader_position: int
+    round_t: int
+    total_moves_per_particle: int
+    tracker_updates: int
+    examples_processed_particles: int
+    examples_processed_tracker: int
+    live_backward_passes: int
+    tracker_backward_passes: int
+    extra_tracker_forwards: int
+    diagnostic_forwards: int
+    eta: float
+    gamma: float
+    alpha: float
+    tracker_lr: float
+    c_d: float
+    n_train: int
+    b_theta: int
+    b_z: int
+    r_moves: int
+    s_fit_steps: int
+    config_json: str
+    config_hash: str
+    split_checksum: str
+    stage_id: str
+    experiment_id: str
+    parent_checkpoint_id: str
+
+    def validate(
+        self,
+        expected_config_hash: Optional[str] = None,
+        expected_split_checksum: Optional[str] = None,
+    ) -> None:
+        if self.schema_version != SCHEMA_VERSION_TWO_STREAM:
+            raise ValueError(
+                f"Incompatible checkpoint schema '{self.schema_version}'; expected '{SCHEMA_VERSION_TWO_STREAM}'"
+            )
+        if expected_config_hash is not None and self.config_hash != expected_config_hash:
+            raise ValueError(
+                f"Config hash mismatch: checkpoint has {self.config_hash}, expected {expected_config_hash}"
+            )
+        if expected_split_checksum is not None and self.split_checksum != expected_split_checksum:
+            raise ValueError(
+                f"Split checksum mismatch: checkpoint has {self.split_checksum}, expected {expected_split_checksum}"
+            )
+        for name, arr in [
+            ("bank", self.bank),
+            ("velocities", self.velocities),
+            ("tracker_params", self.tracker_params),
+            ("precond_D", self.precond_D),
+        ]:
+            a_np = np.asarray(arr)
+            if not np.all(np.isfinite(a_np)):
+                raise ValueError(f"Non-finite values in checkpoint array '{name}'")
+
+    def _to_npz_dict(self) -> Dict[str, Any]:
+        return {
+            "schema_version": np.array(self.schema_version),
+            "bank": np.asarray(self.bank, dtype=np.float32),
+            "velocities": np.asarray(self.velocities, dtype=np.float32),
+            "tracker_params": np.asarray(self.tracker_params, dtype=np.float32),
+            "tracker_opt_state": np.asarray(self.tracker_opt_state, dtype=np.float32),
+            "precond_D": np.asarray(self.precond_D, dtype=np.float32),
+            "rng_particle_data_keys": np.asarray(self.rng_particle_data_keys, dtype=np.uint32),
+            "rng_particle_noise_keys": np.asarray(self.rng_particle_noise_keys, dtype=np.uint32),
+            "rng_tracker_data_key": np.asarray(self.rng_tracker_data_key, dtype=np.uint32),
+            "rng_init_key": np.asarray(self.rng_init_key, dtype=np.uint32),
+            "rng_audit_key": np.asarray(self.rng_audit_key, dtype=np.uint32),
+            "particle_loader_positions": np.asarray(self.particle_loader_positions, dtype=np.int64),
+            "tracker_loader_position": np.int64(self.tracker_loader_position),
+            "round_t": np.int64(self.round_t),
+            "total_moves_per_particle": np.int64(self.total_moves_per_particle),
+            "tracker_updates": np.int64(self.tracker_updates),
+            "examples_processed_particles": np.int64(self.examples_processed_particles),
+            "examples_processed_tracker": np.int64(self.examples_processed_tracker),
+            "live_backward_passes": np.int64(self.live_backward_passes),
+            "tracker_backward_passes": np.int64(self.tracker_backward_passes),
+            "extra_tracker_forwards": np.int64(self.extra_tracker_forwards),
+            "diagnostic_forwards": np.int64(self.diagnostic_forwards),
+            "eta": np.float64(self.eta),
+            "gamma": np.float64(self.gamma),
+            "alpha": np.float64(self.alpha),
+            "tracker_lr": np.float64(self.tracker_lr),
+            "c_d": np.float64(self.c_d),
+            "n_train": np.int64(self.n_train),
+            "b_theta": np.int64(self.b_theta),
+            "b_z": np.int64(self.b_z),
+            "r_moves": np.int64(self.r_moves),
+            "s_fit_steps": np.int64(self.s_fit_steps),
+            "config_json": np.array(self.config_json),
+            "config_hash": np.array(self.config_hash),
+            "split_checksum": np.array(self.split_checksum),
+            "stage_id": np.array(self.stage_id),
+            "experiment_id": np.array(self.experiment_id),
+            "parent_checkpoint_id": np.array(self.parent_checkpoint_id),
+        }
+
+    def save_atomic(self, path: Path, keep_previous: bool = True) -> Path:
+        """Write temporary checkpoint, validate it by loading back, rotate previous valid checkpoint,
+        and atomically publish (§5 Run state).
+        """
+        self.validate()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.stem + ".tmp.npz")
+        np.savez(tmp_path, **self._to_npz_dict())
+
+        # Validate written temporary checkpoint before publishing
+        loaded = self.__class__.load(
+            tmp_path,
+            expected_config_hash=self.config_hash,
+            expected_split_checksum=self.split_checksum,
+        )
+        loaded.validate()
+
+        if keep_previous and path.exists():
+            prev_path = path.with_name(path.stem + "_prev.npz")
+            try:
+                os.replace(path, prev_path)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        return path
+
+    @classmethod
+    def load(
+        cls,
+        path: Path,
+        expected_config_hash: Optional[str] = None,
+        expected_split_checksum: Optional[str] = None,
+    ) -> "TwoStreamCheckpointState":
+        d = np.load(Path(path), allow_pickle=False)
+        if "logz" in d or "ref_logz" in d or "z_update_counts" in d:
+            raise ValueError(
+                f"Refusing to cross-load legacy dense-tracker checkpoint '{path}' into TwoStreamCheckpointState (§5)"
+            )
+        if "schema_version" not in d:
+            raise ValueError(f"Missing schema_version in checkpoint '{path}'")
+
+        st = cls(
+            schema_version=str(d["schema_version"]),
+            bank=jnp.asarray(d["bank"], dtype=jnp.float32),
+            velocities=jnp.asarray(d["velocities"], dtype=jnp.float32),
+            tracker_params=jnp.asarray(d["tracker_params"], dtype=jnp.float32),
+            tracker_opt_state=jnp.asarray(d["tracker_opt_state"], dtype=jnp.float32),
+            precond_D=jnp.asarray(d["precond_D"], dtype=jnp.float32),
+            rng_particle_data_keys=np.array(d["rng_particle_data_keys"], dtype=np.uint32, copy=True),
+            rng_particle_noise_keys=np.array(d["rng_particle_noise_keys"], dtype=np.uint32, copy=True),
+            rng_tracker_data_key=np.array(d["rng_tracker_data_key"], dtype=np.uint32, copy=True),
+            rng_init_key=np.array(d["rng_init_key"], dtype=np.uint32, copy=True),
+            rng_audit_key=np.array(d["rng_audit_key"], dtype=np.uint32, copy=True),
+            particle_loader_positions=np.array(d["particle_loader_positions"], dtype=np.int64, copy=True),
+            tracker_loader_position=int(d["tracker_loader_position"]),
+            round_t=int(d["round_t"]),
+            total_moves_per_particle=int(d["total_moves_per_particle"]),
+            tracker_updates=int(d["tracker_updates"]),
+            examples_processed_particles=int(d["examples_processed_particles"]),
+            examples_processed_tracker=int(d["examples_processed_tracker"]),
+            live_backward_passes=int(d["live_backward_passes"]),
+            tracker_backward_passes=int(d["tracker_backward_passes"]),
+            extra_tracker_forwards=int(d["extra_tracker_forwards"]),
+            diagnostic_forwards=int(d["diagnostic_forwards"]),
+            eta=float(d["eta"]),
+            gamma=float(d["gamma"]),
+            alpha=float(d["alpha"]),
+            tracker_lr=float(d["tracker_lr"]),
+            c_d=float(d["c_d"]),
+            n_train=int(d["n_train"]),
+            b_theta=int(d["b_theta"]),
+            b_z=int(d["b_z"]),
+            r_moves=int(d["r_moves"]),
+            s_fit_steps=int(d["s_fit_steps"]),
+            config_json=str(d["config_json"]),
+            config_hash=str(d["config_hash"]),
+            split_checksum=str(d["split_checksum"]),
+            stage_id=str(d["stage_id"]),
+            experiment_id=str(d["experiment_id"]),
+            parent_checkpoint_id=str(d["parent_checkpoint_id"]),
+        )
+        st.validate(
+            expected_config_hash=expected_config_hash,
+            expected_split_checksum=expected_split_checksum,
+        )
+        return st
+
+    def inventory_arrays(self) -> Dict[str, Any]:
+        """Inventory persistent learner arrays, shapes, dtypes, and byte counts (§7 Gate 2)."""
+        d = self._to_npz_dict()
+        items = {}
+        total_bytes = 0
+        for k, v in d.items():
+            arr = np.asarray(v)
+            b = int(arr.nbytes)
+            total_bytes += b
+            items[k] = {"shape": list(arr.shape), "dtype": str(arr.dtype), "nbytes": b}
+        return {"total_nbytes": total_bytes, "arrays": items}
+
+
+@dataclass
+class TwoStreamAuditState:
+    """Bounded 256-point diagnostic audit state persisted separately for exact continuation (§4, §5, §7)."""
+
+    log_z_audit_256: np.ndarray        # (256,) float64
+    prev_support_256: np.ndarray       # (N, 256) bool
+    prev_log_m_256: np.ndarray         # (256,) float64
+    hard_mask_256: np.ndarray          # (256,) bool
+    hard_cohort_defined: bool
+    round_t: int
+    informative_rounds: int
+    pooled_dot_ha: float
+    pooled_dot_aa: float
+    pooled_dot_diff: float
+    history: List[Dict[str, Any]]
+
+    def save_atomic(self, path: Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(path.stem + ".tmp.npz")
+        np.savez(
+            tmp_path,
+            log_z_audit_256=np.asarray(self.log_z_audit_256, dtype=np.float64),
+            prev_support_256=np.asarray(self.prev_support_256, dtype=np.bool_),
+            prev_log_m_256=np.asarray(self.prev_log_m_256, dtype=np.float64),
+            hard_mask_256=np.asarray(self.hard_mask_256, dtype=np.bool_),
+            hard_cohort_defined=np.bool_(self.hard_cohort_defined),
+            round_t=np.int64(self.round_t),
+            informative_rounds=np.int64(self.informative_rounds),
+            pooled_dot_ha=np.float64(self.pooled_dot_ha),
+            pooled_dot_aa=np.float64(self.pooled_dot_aa),
+            pooled_dot_diff=np.float64(self.pooled_dot_diff),
+            history_json=np.array(json.dumps(self.history)),
+        )
+        _ = self.__class__.load(tmp_path)
+        if path.exists():
+            prev_path = path.with_name(path.stem + "_prev.npz")
+            try:
+                os.replace(path, prev_path)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        return path
+
+    @classmethod
+    def load(cls, path: Path) -> "TwoStreamAuditState":
+        d = np.load(Path(path), allow_pickle=False)
+        return cls(
+            log_z_audit_256=np.array(d["log_z_audit_256"], dtype=np.float64, copy=True),
+            prev_support_256=np.array(d["prev_support_256"], dtype=np.bool_, copy=True),
+            prev_log_m_256=np.array(d["prev_log_m_256"], dtype=np.float64, copy=True),
+            hard_mask_256=np.array(d["hard_mask_256"], dtype=np.bool_, copy=True),
+            hard_cohort_defined=bool(d["hard_cohort_defined"]),
+            round_t=int(d["round_t"]),
+            informative_rounds=int(d["informative_rounds"]),
+            pooled_dot_ha=float(d["pooled_dot_ha"]),
+            pooled_dot_aa=float(d["pooled_dot_aa"]),
+            pooled_dot_diff=float(d["pooled_dot_diff"]),
+            history=json.loads(str(d["history_json"])),
+        )
+
+    def pooled_projection_metrics(self) -> Dict[str, Any]:
+        if self.pooled_dot_aa <= 1e-24:
+            return {
+                "informative_rounds": self.informative_rounds,
+                "resolved": False,
+                "pooled_progress": 0.0,
+                "pooled_rel_residual_sq": 0.0,
+                "pooled_rel_residual": 0.0,
+                "passed": False,
+            }
+        prog = self.pooled_dot_ha / self.pooled_dot_aa
+        rel_sq = self.pooled_dot_diff / self.pooled_dot_aa
+        rel = math.sqrt(max(rel_sq, 0.0))
+        passed = (0.5 <= prog <= 1.5) and (rel_sq < 1.0)
+        return {
+            "informative_rounds": self.informative_rounds,
+            "resolved": True,
+            "pooled_progress": float(prog),
+            "pooled_rel_residual_sq": float(rel_sq),
+            "pooled_rel_residual": float(rel),
+            "passed": bool(passed),
+        }
+
+
+def init_two_stream_state(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    config: TwoStreamConfig,
+    init_bank: jnp.ndarray,
+    init_tracker_params: jnp.ndarray,
+    loader: TwoStreamBatchLoader,
+    precond_D: Optional[jnp.ndarray] = None,
+) -> TwoStreamCheckpointState:
+    """Initialize dataset-size-independent TwoStreamCheckpointState and synchronize with loader (§3, §5)."""
+    n_particles = int(init_bank.shape[0])
+    if precond_D is None:
+        precond_D = arch.build_prior_variance_preconditioner(dtype=jnp.float32)
+
+    root = jax.random.PRNGKey(4_000_000 * int(config.seed) + 31)
+    k_noise_root, k_init, k_audit = jax.random.split(root, 3)
+    noise_keys = np.array(jax.random.split(k_noise_root, n_particles), dtype=np.uint32, copy=True)
+
+    l_state = loader.get_state()
+    return TwoStreamCheckpointState(
+        schema_version=config.schema_version,
+        bank=jnp.array(init_bank, copy=True, dtype=jnp.float32),
+        velocities=jnp.zeros_like(init_bank, dtype=jnp.float32),
+        tracker_params=jnp.array(init_tracker_params, copy=True, dtype=jnp.float32),
+        tracker_opt_state=jnp.zeros((0,), dtype=jnp.float32),
+        precond_D=jnp.array(precond_D, copy=True, dtype=jnp.float32),
+        rng_particle_data_keys=l_state["particle_data_keys"],
+        rng_particle_noise_keys=noise_keys,
+        rng_tracker_data_key=l_state["tracker_data_key"],
+        rng_init_key=np.array(k_init, dtype=np.uint32, copy=True),
+        rng_audit_key=np.array(k_audit, dtype=np.uint32, copy=True),
+        particle_loader_positions=l_state["particle_positions"],
+        tracker_loader_position=int(l_state["tracker_position"]),
+        round_t=0,
+        total_moves_per_particle=0,
+        tracker_updates=0,
+        examples_processed_particles=0,
+        examples_processed_tracker=0,
+        live_backward_passes=0,
+        tracker_backward_passes=0,
+        extra_tracker_forwards=0,
+        diagnostic_forwards=0,
+        eta=float(config.eta),
+        gamma=float(config.gamma),
+        alpha=float(config.alpha),
+        tracker_lr=float(config.tracker_lr),
+        c_d=float(config.c_d),
+        n_train=int(config.n_train),
+        b_theta=int(config.b_theta),
+        b_z=int(config.b_z),
+        r_moves=int(config.r_moves),
+        s_fit_steps=int(config.s_fit_steps),
+        config_json=json.dumps(config.to_dict(), sort_keys=True),
+        config_hash=config.config_hash(),
+        split_checksum=config.split_checksum,
+        stage_id=config.stage_id,
+        experiment_id=config.experiment_id,
+        parent_checkpoint_id=config.parent_checkpoint_id,
+    )
+
+
+def init_two_stream_audit_state(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    bank0: jnp.ndarray,
+    psi0: jnp.ndarray,
+    x_256: np.ndarray,
+    y_256: np.ndarray,
+    start_type: str = "cold",
+) -> TwoStreamAuditState:
+    """Initialize the bounded 256-point audit reference z^a_0 (§4, §5, §7).
+    - For cold start: population prior predictive q_0 = 1/K = 0.1 ties all examples;
+      the fixed cold hard cohort is defined at the end of the first coupled pass.
+    - For warm start: z^a_0 is the initial warm ensemble's exact arithmetic predictive mean,
+      and warm hard IDs are the lowest decile under the initial warm ensemble.
+    """
+    log_p_members, log_m0, _ = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, bank0, psi0, x_256, y_256, chunk_size=256
+    )
+    p_members0 = np.exp(log_p_members)
+    support0 = p_members0 > 0.5
+
+    if start_type == "cold":
+        log_z0 = np.full((x_256.shape[0],), -math.log(float(arch.num_classes)), dtype=np.float64)
+        decile = float(np.quantile(log_m0, 0.10))
+        hard_mask = log_m0 <= decile
+        hard_defined = False
+    else:
+        log_z0 = log_m0.copy()
+        decile = float(np.quantile(log_z0, 0.10))
+        hard_mask = log_z0 <= decile
+        hard_defined = True
+
+    return TwoStreamAuditState(
+        log_z_audit_256=log_z0,
+        prev_support_256=support0,
+        prev_log_m_256=log_m0,
+        hard_mask_256=hard_mask,
+        hard_cohort_defined=hard_defined,
+        round_t=0,
+        informative_rounds=0,
+        pooled_dot_ha=0.0,
+        pooled_dot_aa=0.0,
+        pooled_dot_diff=0.0,
+        history=[],
+    )
+
+
+def build_compiled_two_stream_kernels(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    n_train: int,
+    c_d: float,
+    gamma: float = 0.1,
+    noise_on: bool = True,
+    microbatch_size: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Compile pure two-stream particle-move and tracker-fit kernels (§2, §3, §4, §7).
+    These JIT functions take batch tensors (x, y) explicitly and NEVER close over any dataset
+    or length-n array.
+    """
+    b_factor = compute_b_factor(c_d, n_train)
+
+    @jax.jit
+    def move_particles_step(
+        bank: jnp.ndarray,
+        velocities: jnp.ndarray,
+        psi_frozen: jnp.ndarray,
+        precond_D: jnp.ndarray,
+        x_particles: jnp.ndarray,
+        y_particles: jnp.ndarray,
+        noise_keys: jnp.ndarray,
+        eta: float | jnp.ndarray,
+    ):
+        """Advance all N particles by one move using frozen tracker psi_frozen and per-particle batches."""
+        eta_f = jnp.asarray(eta, dtype=bank.dtype)
+
+        def _one_particle(th_j, v_j, x_j, y_j, nk_j):
+            k_use, k_next = jax.random.split(nk_j)
+            log_q_j = jax.lax.stop_gradient(
+                raw_labelled_log_probs_batch(tracker_arch, psi_frozen, x_j, y_j)
+            )
+            log_p_j = raw_labelled_log_probs_batch(arch, th_j, x_j, y_j)
+            g_prior = arch.prior_grad(th_j) / jnp.asarray(float(n_train), dtype=th_j.dtype)
+            g_data = raw_particle_data_grad_batch(
+                arch, th_j, x_j, y_j, log_q_j, b_factor=b_factor, microbatch_size=microbatch_size
+            )
+            g_total = g_prior + g_data
+            th_next, v_next, dg_norm = raw_sghmc_step_vector(
+                th_j,
+                v_j,
+                g_total,
+                eta=eta_f,
+                gamma=gamma,
+                n_train=n_train,
+                precond_D=precond_D,
+                rng_key=k_use,
+                noise_on=noise_on,
+            )
+            d_vec = precond_D.astype(th_j.dtype)
+            prior_drift_norm = jnp.linalg.norm(eta_f * d_vec * g_prior)
+            data_drift_norm = jnp.linalg.norm(eta_f * d_vec * g_data)
+            log_range = jnp.array(
+                [jnp.min(log_p_j), jnp.max(log_p_j), jnp.min(log_q_j), jnp.max(log_q_j)],
+                dtype=jnp.float32,
+            )
+            return th_next, v_next, k_next, dg_norm, prior_drift_norm, data_drift_norm, log_range
+
+        if microbatch_size is not None:
+            def _scan_body(_, inp):
+                th_j, v_j, x_j, y_j, nk_j = inp
+                return None, _one_particle(th_j, v_j, x_j, y_j, nk_j)
+            _, outs = jax.lax.scan(_scan_body, None, (bank, velocities, x_particles, y_particles, noise_keys))
+            return outs
+        return jax.vmap(_one_particle)(bank, velocities, x_particles, y_particles, noise_keys)
+
+    @jax.jit
+    def tracker_target_and_fit_step(
+        bank_endpoint: jnp.ndarray,
+        psi_frozen: jnp.ndarray,
+        psi_cand: jnp.ndarray,
+        opt_state: jnp.ndarray,
+        x_z: jnp.ndarray,
+        y_z: jnp.ndarray,
+        alpha_t: float | jnp.ndarray,
+        tracker_lr: float | jnp.ndarray,
+    ):
+        """Evaluate frozen target T_t from (psi_frozen, bank_endpoint) on B_z and take one tracker SGD step."""
+        log_q_old = jax.lax.stop_gradient(raw_labelled_log_probs_batch(tracker_arch, psi_frozen, x_z, y_z))
+        log_p_members = jax.lax.stop_gradient(
+            jax.vmap(lambda th: raw_labelled_log_probs_batch(arch, th, x_z, y_z))(bank_endpoint)
+        )
+        log_m_endpoint = compute_endpoint_log_mean(log_p_members)
+        log_T = compute_tracker_log_target(log_q_old, log_m_endpoint, alpha_t)
+
+        loss_val, grad_psi = tracker_batch_loss_and_grad(
+            tracker_arch, psi_cand, x_z, y_z, log_T, microbatch_size=microbatch_size
+        )
+        lr_f = jnp.asarray(tracker_lr, dtype=psi_cand.dtype)
+        psi_next = psi_cand - lr_f * grad_psi
+        grad_norm = jnp.linalg.norm(grad_psi)
+        return psi_next, opt_state, loss_val, grad_norm, log_T, log_q_old, log_m_endpoint
+
+    return {
+        "move_particles_step": move_particles_step,
+        "tracker_target_and_fit_step": tracker_target_and_fit_step,
+        "b_factor": b_factor,
+    }
+
+
+def _replay_particle_move_float64(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    bank: jnp.ndarray,
+    velocities: jnp.ndarray,
+    psi_frozen: jnp.ndarray,
+    precond_D: jnp.ndarray,
+    x_particles: jnp.ndarray,
+    y_particles: jnp.ndarray,
+    noise_keys: jnp.ndarray,
+    eta: float,
+    gamma: float,
+    n_train: int,
+    c_d: float,
+    noise_on: bool = True,
+) -> Dict[str, Any]:
+    """Replay a failing particle move in float64 to distinguish genuine float32 overflow from a bug (§2, §8)."""
+    b_factor = compute_b_factor(c_d, n_train)
+    bank64 = bank.astype(jnp.float64)
+    vel64 = velocities.astype(jnp.float64)
+    psi64 = psi_frozen.astype(jnp.float64)
+    d64 = precond_D.astype(jnp.float64)
+    x64 = x_particles.astype(jnp.float64)
+
+    n_particles = int(bank.shape[0])
+    finite_in_f64 = True
+    max_ratio_f64 = 0.0
+    min_log_p_f64 = 0.0
+    min_log_q_f64 = 0.0
+
+    for j in range(n_particles):
+        k_use, _ = jax.random.split(noise_keys[j])
+        lq = raw_labelled_log_probs_batch(tracker_arch, psi64, x64[j], y_particles[j])
+        lp = raw_labelled_log_probs_batch(arch, bank64[j], x64[j], y_particles[j])
+        min_log_p_f64 = min(min_log_p_f64, float(jnp.min(lp)))
+        min_log_q_f64 = min(min_log_q_f64, float(jnp.min(lq)))
+        max_ratio_f64 = max(max_ratio_f64, float(jnp.max(jnp.exp(lp - lq))))
+        g_j = raw_particle_full_grad_batch(arch, bank64[j], x64[j], y_particles[j], lq, n_train, b_factor)
+        th_next, v_next, _ = raw_sghmc_step_vector(
+            bank64[j], vel64[j], g_j, eta=eta, gamma=gamma, n_train=n_train, precond_D=d64, rng_key=k_use, noise_on=noise_on
+        )
+        if not (bool(jnp.all(jnp.isfinite(th_next))) and bool(jnp.all(jnp.isfinite(v_next)))):
+            finite_in_f64 = False
+
+    return {
+        "finite_in_float64": finite_in_f64,
+        "classification": "float32_ratio_overflow" if finite_in_f64 else "nonfinite_in_float64",
+        "max_ratio_float64": max_ratio_f64,
+        "min_log_p_float64": min_log_p_f64,
+        "min_log_q_float64": min_log_q_f64,
+    }
+
+
+def perform_two_stream_round(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    state: TwoStreamCheckpointState,
+    loader: TwoStreamBatchLoader,
+    kernels: Dict[str, Any],
+    audit_state: Optional[TwoStreamAuditState] = None,
+    x_256: Optional[np.ndarray] = None,
+    y_256: Optional[np.ndarray] = None,
+    run_audit: bool = True,
+    failure_dump_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Execute one complete two-minibatch outer round (§3 steps 1–5):
+      1. Freeze old predictor q_t = q_{psi_t}.
+      2. Move each live particle r times with fresh B_theta per move, keeping q_t fixed.
+      3. Draw fresh B_z after the moves, evaluate q_t and endpoint bank, form T_t.
+      4. Fit only the tracker for s steps (drawing fresh B_z per step against the same q_t & endpoint bank;
+         skip entirely if alpha_t == 0).
+      5. Publish q_{t+1} = q_{psi_{t+1}} after the round completes.
+      6. Optionally evaluate bounded 256-point audit diagnostics without mutating learner state.
+    """
+    n_particles = int(state.bank.shape[0])
+    move_fn = kernels["move_particles_step"]
+    fit_fn = kernels["tracker_target_and_fit_step"]
+
+    # Step 1: Freeze old predictor q_t = q_{psi_t}
+    psi_frozen = jnp.array(state.tracker_params, copy=True)
+
+    prior_drift_norms = []
+    data_drift_norms = []
+    total_dg_norms = []
+    min_log_p = 0.0
+    max_log_p = -1e9
+    min_log_q = 0.0
+    max_log_q = -1e9
+
+    # Step 2: Move the particles r times with q_t fixed throughout
+    for move_idx in range(state.r_moves):
+        x_p_np, y_p_np = loader.sample_particle_batches(state.b_theta)
+        x_p = jnp.asarray(x_p_np, dtype=jnp.float32)
+        y_p = jnp.asarray(y_p_np, dtype=jnp.int32)
+        nk_jnp = jnp.asarray(state.rng_particle_noise_keys, dtype=jnp.uint32)
+
+        bank_next, vel_next, nk_next, dg_norm, p_norm, d_norm, log_range = move_fn(
+            state.bank,
+            state.velocities,
+            psi_frozen,
+            state.precond_D,
+            x_p,
+            y_p,
+            nk_jnp,
+            state.eta,
+        )
+
+        lr_np = np.asarray(log_range, dtype=np.float64)  # (N, 4)
+        min_log_p = min(min_log_p, float(np.min(lr_np[:, 0])))
+        max_log_p = max(max_log_p, float(np.max(lr_np[:, 1])))
+        min_log_q = min(min_log_q, float(np.min(lr_np[:, 2])))
+        max_log_q = max(max_log_q, float(np.max(lr_np[:, 3])))
+
+        if not (bool(jnp.all(jnp.isfinite(bank_next))) and bool(jnp.all(jnp.isfinite(vel_next)))):
+            replay_info = _replay_particle_move_float64(
+                arch,
+                tracker_arch,
+                state.bank,
+                state.velocities,
+                psi_frozen,
+                state.precond_D,
+                x_p,
+                y_p,
+                nk_jnp,
+                eta=state.eta,
+                gamma=state.gamma,
+                n_train=state.n_train,
+                c_d=state.c_d,
+            )
+            diag_err = {
+                "round_t": state.round_t,
+                "move_in_round": move_idx,
+                "log_p_range": [min_log_p, max_log_p],
+                "log_q_range": [min_log_q, max_log_q],
+                "replay_float64": replay_info,
+            }
+            if failure_dump_dir is not None:
+                failure_dump_dir.mkdir(parents=True, exist_ok=True)
+                state.save_atomic(failure_dump_dir / f"pre_step_fail_round{state.round_t}.npz", keep_previous=False)
+                with open(failure_dump_dir / f"fail_diag_round{state.round_t}.json", "w", encoding="utf-8") as f:
+                    json.dump(diag_err, f, indent=2)
+            raise NonFiniteUpdateError(
+                f"Non-finite particle update at round {state.round_t}, move {move_idx}: {diag_err}",
+                diag_err,
+            )
+
+        state.bank = bank_next
+        state.velocities = vel_next
+        state.rng_particle_noise_keys = np.array(nk_next, dtype=np.uint32, copy=True)
+        state.total_moves_per_particle += 1
+        state.examples_processed_particles += n_particles * state.b_theta
+        state.live_backward_passes += n_particles
+        state.extra_tracker_forwards += n_particles * state.b_theta
+
+        prior_drift_norms.append(float(jnp.mean(p_norm)))
+        data_drift_norms.append(float(jnp.mean(d_norm)))
+        total_dg_norms.append(float(jnp.mean(dg_norm)))
+
+    # Freeze endpoint bank theta^+_1, ..., theta^+_N
+    bank_endpoint = state.bank
+
+    # Steps 3 & 4: Draw tracker data AFTER the moves and fit only the tracker
+    tracker_losses = []
+    tracker_grad_norms = []
+    if state.alpha <= 0.0 or state.s_fit_steps <= 0:
+        # §3 step 4: "At alpha_t = 0 skip the tracker optimizer entirely"
+        psi_published = psi_frozen
+    else:
+        psi_cand = psi_frozen
+        opt_state = state.tracker_opt_state
+        for fit_idx in range(state.s_fit_steps):
+            x_z_np, y_z_np = loader.sample_tracker_batch(state.b_z)
+            x_z = jnp.asarray(x_z_np, dtype=jnp.float32)
+            y_z = jnp.asarray(y_z_np, dtype=jnp.int32)
+
+            psi_next, opt_state, loss_val, grad_norm, _, lq_z, lm_z = fit_fn(
+                bank_endpoint,
+                psi_frozen,
+                psi_cand,
+                opt_state,
+                x_z,
+                y_z,
+                state.alpha,
+                state.tracker_lr,
+            )
+            if not bool(jnp.all(jnp.isfinite(psi_next))):
+                diag_err = {
+                    "round_t": state.round_t,
+                    "fit_step": fit_idx,
+                    "log_q_z_range": [float(jnp.min(lq_z)), float(jnp.max(lq_z))],
+                    "log_m_z_range": [float(jnp.min(lm_z)), float(jnp.max(lm_z))],
+                }
+                if failure_dump_dir is not None:
+                    failure_dump_dir.mkdir(parents=True, exist_ok=True)
+                    state.save_atomic(failure_dump_dir / f"pre_tracker_fail_round{state.round_t}.npz", keep_previous=False)
+                raise NonFiniteUpdateError(
+                    f"Non-finite tracker update at round {state.round_t}: {diag_err}",
+                    diag_err,
+                )
+            psi_cand = psi_next
+            state.tracker_opt_state = opt_state
+            state.tracker_updates += 1
+            state.examples_processed_tracker += state.b_z
+            state.tracker_backward_passes += 1
+            state.extra_tracker_forwards += (n_particles + 1) * state.b_z
+            tracker_losses.append(float(loss_val))
+            tracker_grad_norms.append(float(grad_norm))
+        psi_published = psi_cand
+
+    # Step 5: Publish the new predictor q_{t+1}
+    state.tracker_params = psi_published
+    l_st = loader.get_state()
+    state.rng_particle_data_keys = l_st["particle_data_keys"]
+    state.particle_loader_positions = l_st["particle_positions"]
+    state.rng_tracker_data_key = l_st["tracker_data_key"]
+    state.tracker_loader_position = int(l_st["tracker_position"])
+    state.round_t += 1
+
+    # Step 6: Optional bounded 256-point audit evaluation (never mutates learner state)
+    audit_summary = None
+    if run_audit and audit_state is not None and x_256 is not None and y_256 is not None:
+        audit_out = evaluate_audit_subset_256(
+            arch=arch,
+            tracker_arch=tracker_arch,
+            bank_endpoint=bank_endpoint,
+            psi_old=psi_frozen,
+            psi_new=psi_published,
+            x_256=x_256,
+            y_256=y_256,
+            log_z_audit_old=audit_state.log_z_audit_256,
+            prev_support_256=audit_state.prev_support_256,
+            prev_log_m_256=audit_state.prev_log_m_256,
+            alpha_t=state.alpha,
+            hard_mask_256=audit_state.hard_mask_256,
+        )
+        audit_state.log_z_audit_256 = audit_out["log_z_audit_new"]
+        audit_state.prev_support_256 = audit_out["curr_support_256"]
+        audit_state.prev_log_m_256 = audit_out["curr_log_m_256"]
+        audit_state.round_t = state.round_t
+
+        rounds_per_pass = max(1, math.ceil(math.ceil(float(state.n_train) / float(state.b_theta)) / float(state.r_moves)))
+        if (not audit_state.hard_cohort_defined) and state.round_t >= rounds_per_pass:
+            # §7: "define the fixed cold hard cohort at the end of the first coupled pass using its live-bank mean, then follow it prospectively"
+            curr_lm = audit_out["curr_log_m_256"]
+            dec = float(np.quantile(curr_lm, 0.10))
+            audit_state.hard_mask_256 = curr_lm <= dec
+            audit_state.hard_cohort_defined = True
+
+        s_dict = audit_out["summary"]
+        s_dict["round_t"] = state.round_t
+        s_dict["total_moves_per_particle"] = state.total_moves_per_particle
+        s_dict["prior_drift_norm"] = float(np.mean(prior_drift_norms))
+        s_dict["data_drift_norm"] = float(np.mean(data_drift_norms))
+        s_dict["tracker_loss"] = float(np.mean(tracker_losses)) if tracker_losses else 0.0
+        if s_dict["is_informative"] and state.alpha > 0.0:
+            audit_state.informative_rounds += 1
+            audit_state.pooled_dot_ha += s_dict["dot_ha"]
+            audit_state.pooled_dot_aa += s_dict["dot_aa"]
+            audit_state.pooled_dot_diff += s_dict["dot_diff"]
+        audit_state.history.append(s_dict)
+        audit_summary = s_dict
+        # Count diagnostic forwards separately on audit_state / return dict, leaving learner state untouched!
+
+    return {
+        "round_t": state.round_t,
+        "total_moves_per_particle": state.total_moves_per_particle,
+        "prior_drift_norm": float(np.mean(prior_drift_norms)),
+        "data_drift_norm": float(np.mean(data_drift_norms)),
+        "total_dg_norm": float(np.mean(total_dg_norms)),
+        "tracker_loss": float(np.mean(tracker_losses)) if tracker_losses else 0.0,
+        "tracker_grad_norm": float(np.mean(tracker_grad_norms)) if tracker_grad_norms else 0.0,
+        "log_p_range": [min_log_p, max_log_p],
+        "log_q_range": [min_log_q, max_log_q],
+        "audit_summary": audit_summary,
+    }
+
+
+def initialize_warm_tracker(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    warm_bank: jnp.ndarray,
+    train_source: HostArrayBatchSource,
+    cal_x: np.ndarray,
+    cal_y: np.ndarray,
+    heldout_x: np.ndarray,
+    heldout_y: np.ndarray,
+    tracker_lr: float = 0.05,
+    b_z: int = 512,
+    max_passes: int = 4,
+    seed: int = 11,
+) -> Dict[str, Any]:
+    """Warm tracker initialization (§5):
+      - Copy prespecified warm member 0 into the separate tracker as starting guess.
+      - Freeze the entire ensemble and use its arithmetic predictive mean as regression target
+        on independent training batches (alpha = 1).
+      - Evaluate relative denominator error on disjoint calibration examples (cal_1024), including hard tail.
+      - Start with up to 1 train-set equivalent of warm tracker examples; if calibration error is improving,
+        allow up to 3 more (4 total). Save best calibration checkpoint and count the work.
+      - Evaluate the Section 7 ratio gate on heldout_2048 once at the selected checkpoint.
+    """
+    t0 = time.perf_counter()
+    n_train = int(train_source.n_rows)
+    steps_per_pass = max(1, math.ceil(float(n_train) / float(b_z)))
+
+    # Precompute frozen warm ensemble arithmetic log-mean on cal_1024 and heldout_2048
+    psi_init = jnp.array(warm_bank[0], copy=True, dtype=jnp.float32)
+    _, log_m_cal, log_q0_cal = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, warm_bank, psi_init, cal_x, cal_y, chunk_size=512
+    )
+    _, log_m_held, _ = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, warm_bank, psi_init, heldout_x, heldout_y, chunk_size=512
+    )
+
+    init_cal_gate = evaluate_heldout_ratio_gate(log_m_cal, log_q0_cal)
+    init_cal_loss = float(np.mean(np.expm1(log_m_cal - log_q0_cal) - (log_m_cal - log_q0_cal)))
+
+    kernels = build_compiled_two_stream_kernels(
+        arch=arch,
+        tracker_arch=tracker_arch,
+        n_train=n_train,
+        c_d=2345.21,
+        gamma=0.1,
+    )
+    fit_fn = kernels["tracker_target_and_fit_step"]
+
+    rng_key = jax.random.PRNGKey(7_000_000 * int(seed) + 53)
+    psi_curr = psi_init
+    opt_state = jnp.zeros((0,), dtype=jnp.float32)
+
+    best_psi = psi_init
+    best_cal_loss = init_cal_loss
+    best_cal_gate = init_cal_gate
+    best_step = 0
+    pass_records = [
+        {
+            "pass": 0,
+            "step": 0,
+            "cal_kl_loss": init_cal_loss,
+            "cal_frac_in_band_all": init_cal_gate["frac_in_band_all"],
+            "cal_frac_in_band_low_decile": init_cal_gate["frac_in_band_low_decile"],
+        }
+    ]
+
+    total_steps_run = 0
+    prev_pass_best_loss = init_cal_loss
+    eval_interval = max(1, steps_per_pass // 4)
+    total_max_steps = max(1, int(max_passes) * steps_per_pass)
+    curr_base_lr = float(tracker_lr)
+
+    for p_idx in range(1, int(max_passes) + 1):
+        pass_improved = False
+        for s_in_pass in range(1, steps_per_pass + 1):
+            rng_key, k_use = jax.random.split(rng_key)
+            idx_z = np.asarray(
+                jax.random.randint(k_use, shape=(int(b_z),), minval=0, maxval=n_train, dtype=jnp.int32),
+                dtype=np.int64,
+            )
+            x_z_np, y_z_np = train_source.get_batch_by_indices(idx_z)
+            x_z = jnp.asarray(x_z_np, dtype=jnp.float32)
+            y_z = jnp.asarray(y_z_np, dtype=jnp.int32)
+
+            cosine_frac = 0.5 * (1.0 + math.cos(math.pi * float(total_steps_run) / float(total_max_steps)))
+            step_lr = curr_base_lr * (0.1 + 0.9 * cosine_frac)
+
+            psi_curr, opt_state, _, _, _, _, _ = fit_fn(
+                warm_bank,
+                psi_curr,
+                psi_curr,
+                opt_state,
+                x_z,
+                y_z,
+                1.0,  # alpha = 1: target is exact arithmetic mean of warm ensemble
+                step_lr,
+            )
+            total_steps_run += 1
+
+            if s_in_pass % eval_interval == 0 or s_in_pass == steps_per_pass:
+                _, _, log_q_cal = compute_labelled_log_probs_bank_and_tracker(
+                    arch, tracker_arch, warm_bank, psi_curr, cal_x, cal_y, chunk_size=512
+                )
+                cal_loss = float(np.mean(np.expm1(log_m_cal - log_q_cal) - (log_m_cal - log_q_cal)))
+                cal_gate = evaluate_heldout_ratio_gate(log_m_cal, log_q_cal)
+                if cal_loss < best_cal_loss:
+                    best_cal_loss = cal_loss
+                    best_cal_gate = cal_gate
+                    best_psi = jnp.array(psi_curr, copy=True)
+                    best_step = total_steps_run
+                    pass_improved = True
+                elif cal_loss > best_cal_loss * 1.25:
+                    # Back off to best calibration checkpoint and halve base step size if overshooting
+                    psi_curr = jnp.array(best_psi, copy=True)
+                    curr_base_lr = max(curr_base_lr * 0.5, 1e-4)
+
+        pass_records.append(
+            {
+                "pass": p_idx,
+                "step": total_steps_run,
+                "best_step_so_far": best_step,
+                "best_cal_kl_loss": best_cal_loss,
+                "cal_frac_in_band_all": best_cal_gate["frac_in_band_all"],
+                "cal_frac_in_band_low_decile": best_cal_gate["frac_in_band_low_decile"],
+            }
+        )
+        # §5: "Start with up to one train-set equivalent of warm tracker examples. If calibration error is improving, allow up to three more"
+        if p_idx >= 1 and not (pass_improved and best_cal_loss < prev_pass_best_loss - 1e-5):
+            break
+        prev_pass_best_loss = best_cal_loss
+
+    # Evaluate Section 7 held-out 2,048-point initialization gate once on best_psi
+    _, _, log_q_held_best = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, warm_bank, best_psi, heldout_x, heldout_y, chunk_size=512
+    )
+    heldout_gate = evaluate_heldout_ratio_gate(log_m_held, log_q_held_best)
+    wall_sec = time.perf_counter() - t0
+    n_particles = int(warm_bank.shape[0])
+
+    return {
+        "best_tracker_params": best_psi,
+        "best_step": best_step,
+        "total_steps_run": total_steps_run,
+        "passes_run": len(pass_records) - 1,
+        "tracker_lr": float(tracker_lr),
+        "init_cal_kl_loss": init_cal_loss,
+        "best_cal_kl_loss": best_cal_loss,
+        "init_cal_gate": init_cal_gate,
+        "best_cal_gate": best_cal_gate,
+        "heldout_2048_gate": heldout_gate,
+        "pass_records": pass_records,
+        "compute_accounting": {
+            "tracker_updates": total_steps_run,
+            "examples_processed_tracker": total_steps_run * int(b_z),
+            "train_set_equivalents": float(total_steps_run * int(b_z)) / float(n_train),
+            "tracker_backward_passes": total_steps_run,
+            "extra_tracker_forwards": total_steps_run * (n_particles + 1) * int(b_z),
+            "wall_time_sec": wall_sec,
+        },
+    }
+
+
+def calibrate_tracker_fit_rate(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    endpoint_banks: jnp.ndarray,
+    psi_init: jnp.ndarray,
+    train_source: HostArrayBatchSource,
+    cal_x: np.ndarray,
+    cal_y: np.ndarray,
+    heldout_x: np.ndarray,
+    heldout_y: np.ndarray,
+    alpha: float = 1.0 - (2.0 ** (-1.0 / 108.0)),
+    b_z: int = 512,
+    n_rounds: int = 12,
+    lr_candidates: Tuple[float, ...] = (1e-3, 1e-2, 1e-1),
+    seed: int = 11,
+    start_label: str = "cold",
+) -> Dict[str, Any]:
+    """Commissioning Gate 4 & Gate 5: Tracker calibration & Projection/tail gate (§7):
+      - Freeze an informative endpoint (or sequence of endpoints), initialize predictor and shadow identically,
+        and replay the arithmetic update for 12 rounds per candidate.
+      - Use identical examples and endpoints across paired candidates.
+      - Test plain tracker SGD without momentum at 10^-3, 10^-2, 10^-1.
+      - On calibration points (cal_1024) choose by achieved movement (<h, a>/<a, a> in [0.5, 1.5])
+        and relative error (||h - a||^2 / ||a||^2 < 1).
+      - If all under-respond, allow ONE focused retry: increase fit rate if update direction agrees
+        and is too small, or use s=2 with a second fresh batch if fit noise dominates.
+      - Evaluate the 2,048-point held-out panel (heldout_2048) for acceptance only.
+    """
+    t0 = time.perf_counter()
+    n_train = int(train_source.n_rows)
+    if endpoint_banks.ndim == 2:
+        # Single frozen informative endpoint bank of shape (N, dim), broadcast across n_rounds
+        banks_seq = [endpoint_banks for _ in range(n_rounds)]
+    else:
+        banks_seq = [endpoint_banks[min(t, endpoint_banks.shape[0] - 1)] for t in range(n_rounds)]
+
+    # Pre-draw 2 fresh batches per round so s=1 and s=2 candidates see identical examples
+    rng_batches = jax.random.PRNGKey(8_100_000 * int(seed) + (101 if start_label == "cold" else 202))
+    predrawn_batches: List[List[Tuple[jnp.ndarray, jnp.ndarray]]] = []
+    for _ in range(n_rounds):
+        round_b = []
+        for _ in range(2):
+            rng_batches, k_use = jax.random.split(rng_batches)
+            idx_z = np.asarray(
+                jax.random.randint(k_use, shape=(int(b_z),), minval=0, maxval=n_train, dtype=jnp.int32),
+                dtype=np.int64,
+            )
+            xz_np, yz_np = train_source.get_batch_by_indices(idx_z)
+            round_b.append((jnp.asarray(xz_np, dtype=jnp.float32), jnp.asarray(yz_np, dtype=jnp.int32)))
+        predrawn_batches.append(round_b)
+
+    # Precompute endpoint log-means on cal_1024 and heldout_2048 for each round
+    cal_log_m_seq = []
+    held_log_m_seq = []
+    for t in range(n_rounds):
+        _, lm_cal, lq0_cal = compute_labelled_log_probs_bank_and_tracker(
+            arch, tracker_arch, banks_seq[t], psi_init, cal_x, cal_y, chunk_size=512
+        )
+        _, lm_held, lq0_held = compute_labelled_log_probs_bank_and_tracker(
+            arch, tracker_arch, banks_seq[t], psi_init, heldout_x, heldout_y, chunk_size=512
+        )
+        cal_log_m_seq.append(lm_cal)
+        held_log_m_seq.append(lm_held)
+        if t == 0:
+            init_lq_cal = lq0_cal
+            init_lq_held = lq0_held
+
+    kernels = build_compiled_two_stream_kernels(
+        arch=arch, tracker_arch=tracker_arch, n_train=n_train, c_d=2345.21, gamma=0.1
+    )
+    fit_fn = kernels["tracker_target_and_fit_step"]
+
+    tracker_examples_used = 0
+    tracker_updates_used = 0
+
+    def _evaluate_candidate(lr_val: float, s_steps: int, tag: str) -> Dict[str, Any]:
+        nonlocal tracker_examples_used, tracker_updates_used
+        psi_curr = jnp.array(psi_init, copy=True)
+        opt_state = jnp.zeros((0,), dtype=jnp.float32)
+
+        # Initialize exact arithmetic shadow identically to psi_init on cal_1024 and heldout_2048
+        log_za_cal = init_lq_cal.copy()
+        log_za_held = init_lq_held.copy()
+        lq_curr_cal = init_lq_cal.copy()
+        lq_curr_held = init_lq_held.copy()
+
+        cal_dot_ha = 0.0
+        cal_dot_aa = 0.0
+        cal_dot_hh = 0.0
+        cal_dot_diff = 0.0
+
+        held_dot_ha = 0.0
+        held_dot_aa = 0.0
+        held_dot_diff = 0.0
+
+        min_held_frac_all = 1.0
+        min_held_frac_low_decile = 1.0
+        round_losses = []
+
+        c1 = math.log1p(-float(alpha))
+        c2 = math.log(float(alpha))
+
+        for t in range(n_rounds):
+            psi_old = psi_curr
+            lq_old_cal = lq_curr_cal
+            lq_old_held = lq_curr_held
+            lm_cal_t = cal_log_m_seq[t]
+            lm_held_t = held_log_m_seq[t]
+
+            # Evaluate ratio gate at current endpoint BEFORE updating z^a_t -> z^a_{t+1}
+            rg_t = evaluate_heldout_ratio_gate(log_za_held, lq_old_held)
+            min_held_frac_all = min(min_held_frac_all, rg_t["frac_in_band_all"])
+            min_held_frac_low_decile = min(min_held_frac_low_decile, rg_t["frac_in_band_low_decile"])
+
+            for u in range(s_steps):
+                xz_u, yz_u = predrawn_batches[t][u]
+                psi_curr, opt_state, l_val, _, _, _, _ = fit_fn(
+                    banks_seq[t],
+                    psi_old,
+                    psi_curr,
+                    opt_state,
+                    xz_u,
+                    yz_u,
+                    alpha,
+                    lr_val,
+                )
+                round_losses.append(float(l_val))
+                tracker_examples_used += int(b_z)
+                tracker_updates_used += 1
+
+            _, _, lq_new_cal = compute_labelled_log_probs_bank_and_tracker(
+                arch, tracker_arch, banks_seq[t], psi_curr, cal_x, cal_y, chunk_size=512
+            )
+            _, _, lq_new_held = compute_labelled_log_probs_bank_and_tracker(
+                arch, tracker_arch, banks_seq[t], psi_curr, heldout_x, heldout_y, chunk_size=512
+            )
+
+            log_T_cal = np.logaddexp(c1 + lq_old_cal, c2 + lm_cal_t)
+            a_cal = log_T_cal - lq_old_cal
+            h_cal = lq_new_cal - lq_old_cal
+            d_cal = h_cal - a_cal
+            cal_dot_ha += float(np.dot(h_cal, a_cal))
+            cal_dot_aa += float(np.dot(a_cal, a_cal))
+            cal_dot_hh += float(np.dot(h_cal, h_cal))
+            cal_dot_diff += float(np.dot(d_cal, d_cal))
+
+            log_T_held = np.logaddexp(c1 + lq_old_held, c2 + lm_held_t)
+            a_held = log_T_held - lq_old_held
+            h_held = lq_new_held - lq_old_held
+            d_held = h_held - a_held
+            held_dot_ha += float(np.dot(h_held, a_held))
+            held_dot_aa += float(np.dot(a_held, a_held))
+            held_dot_diff += float(np.dot(d_held, d_held))
+
+            # Advance exact arithmetic shadow
+            log_za_cal = np.logaddexp(c1 + log_za_cal, c2 + lm_cal_t)
+            log_za_held = np.logaddexp(c1 + log_za_held, c2 + lm_held_t)
+            lq_curr_cal = lq_new_cal
+            lq_curr_held = lq_new_held
+
+        # Also check terminal round 12 held-out ratio gate
+        rg_end = evaluate_heldout_ratio_gate(log_za_held, lq_curr_held)
+        min_held_frac_all = min(min_held_frac_all, rg_end["frac_in_band_all"])
+        min_held_frac_low_decile = min(min_held_frac_low_decile, rg_end["frac_in_band_low_decile"])
+
+        cal_prog = cal_dot_ha / max(cal_dot_aa, 1e-30)
+        cal_rel_sq = cal_dot_diff / max(cal_dot_aa, 1e-30)
+        cal_cos = cal_dot_ha / max(math.sqrt(cal_dot_hh * cal_dot_aa), 1e-30)
+
+        held_prog = held_dot_ha / max(held_dot_aa, 1e-30)
+        held_rel_sq = held_dot_diff / max(held_dot_aa, 1e-30)
+
+        cal_passed = (0.5 <= cal_prog <= 1.5) and (cal_rel_sq < 1.0)
+        held_proj_passed = (0.5 <= held_prog <= 1.5) and (held_rel_sq < 1.0)
+        held_ratio_passed = (min_held_frac_all >= 0.90) and (min_held_frac_low_decile >= 0.90)
+
+        return {
+            "tag": tag,
+            "tracker_lr": float(lr_val),
+            "s_fit_steps": int(s_steps),
+            "mean_train_batch_loss": float(np.mean(round_losses)),
+            "cal_1024": {
+                "pooled_progress": float(cal_prog),
+                "pooled_rel_residual_sq": float(cal_rel_sq),
+                "pooled_rel_residual": float(math.sqrt(max(cal_rel_sq, 0.0))),
+                "cosine_alignment": float(cal_cos),
+                "intended_rms": float(math.sqrt(cal_dot_aa / float(n_rounds * cal_x.shape[0]))),
+                "passed_projection_gate": bool(cal_passed),
+            },
+            "heldout_2048": {
+                "pooled_progress": float(held_prog),
+                "pooled_rel_residual_sq": float(held_rel_sq),
+                "pooled_rel_residual": float(math.sqrt(max(held_rel_sq, 0.0))),
+                "min_frac_in_band_all": float(min_held_frac_all),
+                "min_frac_in_band_low_decile": float(min_held_frac_low_decile),
+                "end_ratio_gate": rg_end,
+                "passed_projection_gate": bool(held_proj_passed),
+                "passed_tail_ratio_gate": bool(held_ratio_passed),
+                "passed_both_gates": bool(held_proj_passed and held_ratio_passed),
+            },
+        }
+
+    candidates = []
+    for lr_c in lr_candidates:
+        candidates.append(_evaluate_candidate(float(lr_c), 1, f"sgd_lr{lr_c:g}_s1"))
+
+    # Check if all 3 initial candidates under-respond on cal_1024 (progress < 0.5)
+    retry_used = False
+    retry_reason = "none"
+    if all(c["cal_1024"]["pooled_progress"] < 0.5 for c in candidates):
+        retry_used = True
+        best_base = max(candidates, key=lambda c: c["cal_1024"]["pooled_progress"])
+        prog_base = best_base["cal_1024"]["pooled_progress"]
+        cos_base = best_base["cal_1024"]["cosine_alignment"]
+        lr_base = best_base["tracker_lr"]
+        # §7 Gate 4: "If all under-respond, allow one focused retry: increase the fit rate if the update
+        # direction agrees and is too small, or use s=2 with a second fresh batch if fit noise dominates."
+        # Note: ||h|| / ||a|| = prog_base / max(cos_base, 1e-12). If prog_base > 0 and ||h|| < ||a||,
+        # the update direction agrees and the step magnitude is too small.
+        h_over_a = prog_base / max(cos_base, 1e-12) if cos_base > 0 else float("inf")
+        if cos_base > 0.20 and prog_base > 1e-5 and h_over_a < 0.9:
+            upper_valid = min(1.4, 2.0 * cos_base * cos_base - 0.02)
+            if upper_valid > 0.52:
+                target_prog = min(max(cos_base * cos_base, 0.55), upper_valid)
+            else:
+                target_prog = 0.55
+            scale_factor = min(max(target_prog / prog_base, 1.5), 100.0)
+            retry_lr = float(np.format_float_positional(lr_base * scale_factor, precision=4, unique=False, fractional=False))
+            retry_reason = f"direction_agrees_cos_{cos_base:.3f}_prog_{prog_base:.4f}_scale_lr_to_{retry_lr:g}"
+            candidates.append(_evaluate_candidate(retry_lr, 1, f"retry_sgd_lr{retry_lr:g}_s1"))
+        else:
+            retry_reason = f"fit_noise_dominates_cos_{cos_base:.3f}_use_s2"
+            candidates.append(_evaluate_candidate(lr_base, 2, f"retry_sgd_lr{lr_base:g}_s2"))
+
+    # Selection strictly on cal_1024 (never on heldout_2048!)
+    passing_cal = [c for c in candidates if c["cal_1024"]["passed_projection_gate"]]
+    if passing_cal:
+        selected = min(passing_cal, key=lambda c: c["cal_1024"]["pooled_rel_residual_sq"])
+    else:
+        selected = min(
+            candidates,
+            key=lambda c: abs(c["cal_1024"]["pooled_progress"] - 1.0) + c["cal_1024"]["pooled_rel_residual_sq"],
+        )
+
+    wall_sec = time.perf_counter() - t0
+    return {
+        "start_label": start_label,
+        "n_rounds": n_rounds,
+        "alpha": float(alpha),
+        "retry_used": retry_used,
+        "retry_reason": retry_reason,
+        "selected_tag": selected["tag"],
+        "selected_tracker_lr": selected["tracker_lr"],
+        "selected_s_fit_steps": selected["s_fit_steps"],
+        "selected_cal_1024": selected["cal_1024"],
+        "selected_heldout_2048_acceptance": selected["heldout_2048"],
+        "candidates": candidates,
+        "compute_accounting": {
+            "tracker_updates": tracker_updates_used,
+            "examples_processed_tracker": tracker_examples_used,
+            "train_set_equivalents": float(tracker_examples_used) / float(n_train),
+            "wall_time_sec": wall_sec,
+        },
+    }
+
+
+def calibrate_inner_kernel_at_fixed_q(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    init_bank: jnp.ndarray,
+    frozen_psi: jnp.ndarray,
+    train_source: HostArrayBatchSource,
+    cal_x: np.ndarray,
+    cal_y: np.ndarray,
+    audit_x: np.ndarray,
+    audit_y: np.ndarray,
+    eta_candidate: float = 0.0003,
+    gamma: float = 0.1,
+    c_d: float = 2345.21,
+    b_theta: int = 512,
+    r_moves: int = 2,
+    seed: int = 11,
+    start_type: str = "cold",
+) -> Dict[str, Any]:
+    """Section 8 Job 2: Calibrate the inner kernel at fixed q in a starting region:
+      - Budget 4 move passes per start: 1 pass at eta, 2 passes at eta/2 (matched physical time T = 108*eta),
+        plus 1 verification pass at the selected step size.
+      - Compare block-mean probabilities, raw NLL, pre-noise drift and actual layer/logit displacement.
+      - Two nearly static banks cannot certify mixing.
+    """
+    t0 = time.perf_counter()
+    n_train = int(train_source.n_rows)
+    n_particles = int(init_bank.shape[0])
+    precond_D = arch.build_prior_variance_preconditioner(dtype=jnp.float32)
+
+    init_layer_norms = arch.layer_norms(init_bank)
+    init_cal_ev = stream_evaluate_bank_raw_log_score(arch, init_bank, cal_x, cal_y, chunk_size=512)
+    init_lp_audit, init_lm_audit, _ = compute_labelled_log_probs_bank_and_tracker(
+        arch, tracker_arch, init_bank, frozen_psi, audit_x, audit_y, chunk_size=256
+    )
+
+    kernels = build_compiled_two_stream_kernels(
+        arch=arch, tracker_arch=tracker_arch, n_train=n_train, c_d=c_d, gamma=gamma, noise_on=True
+    )
+
+    def _run_fixed_q_arm(eta_val: float, n_passes: int, arm_seed_offset: int) -> Dict[str, Any]:
+        cfg = TwoStreamConfig(
+            n_particles=n_particles,
+            n_train=n_train,
+            c_d=c_d,
+            eta=eta_val,
+            gamma=gamma,
+            b_theta=b_theta,
+            b_z=512,
+            r_moves=r_moves,
+            s_fit_steps=0,
+            alpha=0.0,
+            tracker_lr=0.0,
+            seed=seed + arm_seed_offset,
+            start_type=start_type,
+            stage_id=f"kernel_cal_{start_type}_eta{eta_val:g}",
+        )
+        loader = TwoStreamBatchLoader(train_source, n_particles=n_particles, seed=seed + arm_seed_offset)
+        st = init_two_stream_state(arch, tracker_arch, cfg, init_bank, frozen_psi, loader, precond_D=precond_D)
+
+        rounds_per_pass = cfg.rounds_per_pass
+        prior_drifts = []
+        data_drifts = []
+        block_audit_lms = []
+        pass_nlls = []
+
+        for _ in range(n_passes):
+            for _ in range(rounds_per_pass):
+                info = perform_two_stream_round(
+                    arch, tracker_arch, st, loader, kernels, run_audit=False
+                )
+                prior_drifts.append(info["prior_drift_norm"])
+                data_drifts.append(info["data_drift_norm"])
+            _, lm_aud, _ = compute_labelled_log_probs_bank_and_tracker(
+                arch, tracker_arch, st.bank, frozen_psi, audit_x, audit_y, chunk_size=256
+            )
+            block_audit_lms.append(lm_aud)
+            ev_p = stream_evaluate_bank_raw_log_score(arch, st.bank, cal_x, cal_y, chunk_size=512)
+            pass_nlls.append(ev_p["mixture_nll"])
+
+        end_lp_audit, end_lm_audit, _ = compute_labelled_log_probs_bank_and_tracker(
+            arch, tracker_arch, st.bank, frozen_psi, audit_x, audit_y, chunk_size=256
+        )
+        end_cal_ev = stream_evaluate_bank_raw_log_score(arch, st.bank, cal_x, cal_y, chunk_size=512)
+        end_layer_norms = arch.layer_norms(st.bank)
+        disp_layer_norms = arch.layer_norms(st.bank - init_bank)
+
+        logit_disp_rms = float(np.sqrt(np.mean((end_lp_audit - init_lp_audit) ** 2)))
+        prob_disp_mae = float(np.mean(np.abs(np.exp(end_lm_audit) - np.exp(init_lm_audit))))
+        block_mean_prob = np.mean(np.exp(np.stack(block_audit_lms, axis=0)), axis=0)
+
+        return {
+            "eta": float(eta_val),
+            "passes": int(n_passes),
+            "moves_per_particle": st.total_moves_per_particle,
+            "end_cal_mixture_nll": float(end_cal_ev["mixture_nll"]),
+            "end_cal_mixture_acc": float(end_cal_ev["mixture_acc"]),
+            "end_cal_mean_member_acc": float(end_cal_ev["mean_member_acc"]),
+            "pass_cal_nlls": pass_nlls,
+            "mean_prior_drift_norm": float(np.mean(prior_drifts)),
+            "mean_data_drift_norm": float(np.mean(data_drifts)),
+            "audit_log_prob_displacement_rms": logit_disp_rms,
+            "audit_mixture_prob_displacement_mae": prob_disp_mae,
+            "end_layer_norms": end_layer_norms,
+            "displacement_layer_norms": disp_layer_norms,
+            "block_mean_prob_256": block_mean_prob,
+            "end_bank": st.bank,
+            "compute_accounting": {
+                "moves_per_particle": st.total_moves_per_particle,
+                "live_backward_passes": st.live_backward_passes,
+                "examples_processed_particles": st.examples_processed_particles,
+                "extra_tracker_forwards": st.extra_tracker_forwards,
+            },
+        }
+
+    # 1 pass at eta, 2 passes at eta/2 (same seed offset for paired trajectory comparison)
+    res_eta = _run_fixed_q_arm(float(eta_candidate), n_passes=1, arm_seed_offset=0)
+    res_half = _run_fixed_q_arm(float(eta_candidate) * 0.5, n_passes=2, arm_seed_offset=0)
+
+    # Compare block-mean probabilities at matched physical time (1 pass at eta vs 2 passes at eta/2)
+    block_prob_diff_mae = float(
+        np.mean(np.abs(res_eta["block_mean_prob_256"] - res_half["block_mean_prob_256"]))
+    )
+    nll_diff = abs(res_eta["end_cal_mixture_nll"] - res_half["end_cal_mixture_nll"])
+    moved_eta = res_eta["audit_log_prob_displacement_rms"] > 1e-3
+    moved_half = res_half["audit_log_prob_displacement_rms"] > 1e-3
+
+    # Select eta if stable and consistent with eta/2; otherwise select eta/2
+    if moved_eta and (res_eta["end_cal_mixture_nll"] <= res_half["end_cal_mixture_nll"] + 0.05):
+        selected_eta = float(eta_candidate)
+    else:
+        selected_eta = float(eta_candidate) * 0.5
+
+    # Spend the 4th budgeted pass on an independent verification pass at selected_eta
+    res_verify = _run_fixed_q_arm(selected_eta, n_passes=1, arm_seed_offset=50)
+
+    def _strip_arrays(d: Dict[str, Any]) -> Dict[str, Any]:
+        return {k: v for k, v in d.items() if k not in ("block_mean_prob_256", "end_bank")}
+
+    wall_sec = time.perf_counter() - t0
+    total_passes_charged = 4  # 1 at eta + 2 at eta/2 + 1 verification
+    return {
+        "start_type": start_type,
+        "passes_charged": total_passes_charged,
+        "init_cal_mixture_nll": float(init_cal_ev["mixture_nll"]),
+        "init_cal_mixture_acc": float(init_cal_ev["mixture_acc"]),
+        "init_layer_norms": init_layer_norms,
+        "eta_arm": _strip_arrays(res_eta),
+        "half_eta_arm": _strip_arrays(res_half),
+        "verify_arm": _strip_arrays(res_verify),
+        "matched_time_block_prob_mae": block_prob_diff_mae,
+        "matched_time_cal_nll_abs_diff": float(nll_diff),
+        "non_static_certified": bool(moved_eta and moved_half),
+        "selected_eta": selected_eta,
+        "verify_end_bank": res_verify["end_bank"],
+        "wall_time_sec": wall_sec,
+    }
+
+
+def run_two_stream_passes(
+    arch: ArchitectureSpec,
+    tracker_arch: ArchitectureSpec,
+    state: TwoStreamCheckpointState,
+    loader: TwoStreamBatchLoader,
+    audit_state: TwoStreamAuditState,
+    x_256: np.ndarray,
+    y_256: np.ndarray,
+    curve_x: np.ndarray,
+    curve_y: np.ndarray,
+    heldout_x: Optional[np.ndarray] = None,
+    heldout_y: Optional[np.ndarray] = None,
+    curve_hard_mask: Optional[np.ndarray] = None,
+    target_passes: int = 24,
+    block_size_passes: int = 4,
+    checkpoint_dir: Optional[Path] = None,
+    deadline_epoch_sec: Optional[float] = None,
+    reserve_sec: float = 1200.0,
+    record_frozen_blocks: bool = False,
+) -> Dict[str, Any]:
+    """Run coupled or frozen-tracker two-stream passes with atomic per-pass checkpointing,
+    deadline enforcement, 256-point per-round audit, and 1,928-point per-pass validation curve (§3–8).
+    """
+    t0 = time.perf_counter()
+    rounds_per_pass = max(
+        1, math.ceil(math.ceil(float(state.n_train) / float(state.b_theta)) / float(state.r_moves))
+    )
+    start_pass = state.round_t // rounds_per_pass
+
+    kernels = build_compiled_two_stream_kernels(
+        arch=arch,
+        tracker_arch=tracker_arch,
+        n_train=state.n_train,
+        c_d=state.c_d,
+        gamma=state.gamma,
+        noise_on=True,
+    )
+
+    # Sync loader from state in case we resumed from a checkpoint
+    loader.set_state(
+        particle_data_keys=state.rng_particle_data_keys,
+        particle_positions=state.particle_loader_positions,
+        tracker_data_key=state.rng_tracker_data_key,
+        tracker_position=state.tracker_loader_position,
+    )
+
+    pass_records: List[Dict[str, Any]] = []
+    frozen_block_log_means_curve: List[np.ndarray] = []
+    frozen_block_banks: List[jnp.ndarray] = []
+    stopped_by_deadline = False
+    pre_onset_flagged_checkpoint: Optional[str] = None
+
+    if checkpoint_dir is not None:
+        checkpoint_dir = Path(checkpoint_dir)
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        pass_log_path = checkpoint_dir / "pass_records.json"
+        if pass_log_path.exists() and start_pass > 0:
+            try:
+                with open(pass_log_path, "r", encoding="utf-8") as f:
+                    pass_records = json.load(f)
+            except Exception:
+                pass_records = []
+
+    best_curve_nll = min([p["curve_1928"]["mixture_nll"] for p in pass_records], default=float("inf"))
+
+    for p_idx in range(start_pass + 1, int(target_passes) + 1):
+        if deadline_epoch_sec is not None and (time.time() + reserve_sec >= deadline_epoch_sec):
+            stopped_by_deadline = True
+            break
+
+        t_pass0 = time.perf_counter()
+        pass_prior_drifts = []
+        pass_data_drifts = []
+        pass_trk_losses = []
+
+        for _ in range(rounds_per_pass):
+            r_info = perform_two_stream_round(
+                arch=arch,
+                tracker_arch=tracker_arch,
+                state=state,
+                loader=loader,
+                kernels=kernels,
+                audit_state=audit_state,
+                x_256=x_256,
+                y_256=y_256,
+                run_audit=True,
+                failure_dump_dir=checkpoint_dir,
+            )
+            pass_prior_drifts.append(r_info["prior_drift_norm"])
+            pass_data_drifts.append(r_info["data_drift_norm"])
+            pass_trk_losses.append(r_info["tracker_loss"])
+
+        # Define curve_hard_mask at end of pass 1 for cold start if not yet provided
+        Need_per_ex = (curve_hard_mask is None and p_idx == 1) or record_frozen_blocks
+        curve_ev = stream_evaluate_bank_raw_log_score(
+            arch,
+            state.bank,
+            curve_x,
+            curve_y,
+            chunk_size=512,
+            hard_mask=curve_hard_mask,
+            return_per_example=Need_per_ex,
+        )
+        if curve_hard_mask is None and p_idx == 1:
+            lm_c1 = curve_ev["per_example_log_m_true"]
+            dec_c1 = float(np.quantile(lm_c1, 0.10))
+            curve_hard_mask = lm_c1 <= dec_c1
+            curve_ev["hard_cohort_nll"] = float(np.mean(-lm_c1[curve_hard_mask]))
+            curve_ev["ordinary_cohort_nll"] = float(np.mean(-lm_c1[~curve_hard_mask]))
+
+        if record_frozen_blocks:
+            frozen_block_log_means_curve.append(curve_ev["per_example_log_m_true"])
+            frozen_block_banks.append(jnp.array(state.bank, copy=True))
+
+        # Strip large per-example arrays before saving JSON record
+        curve_summary = {
+            k: v
+            for k, v in curve_ev.items()
+            if k not in ("per_example_log_m_true", "per_example_log_m_all")
+        }
+        trk_curve_ev = stream_evaluate_tracker_raw_log_score(
+            tracker_arch,
+            state.tracker_params,
+            curve_x,
+            curve_y,
+            chunk_size=512,
+            hard_mask=curve_hard_mask,
+        )
+
+        # Frozen-target / instantaneous ratio check on heldout_2048 at block boundaries
+        heldout_check = None
+        if heldout_x is not None and heldout_y is not None and (p_idx % block_size_passes == 0 or p_idx == target_passes):
+            _, lm_h, lq_h = compute_labelled_log_probs_bank_and_tracker(
+                arch, tracker_arch, state.bank, state.tracker_params, heldout_x, heldout_y, chunk_size=512
+            )
+            heldout_check = evaluate_heldout_ratio_gate(lm_h, lq_h)
+
+        last_aud = audit_state.history[-1] if audit_state.history else {}
+        pooled_proj = audit_state.pooled_projection_metrics()
+
+        # Flag pre-onset checkpoint if NLL deteriorates significantly (> 0.05 nat)
+        if curve_summary["mixture_nll"] < best_curve_nll:
+            best_curve_nll = curve_summary["mixture_nll"]
+        elif (
+            pre_onset_flagged_checkpoint is None
+            and p_idx > 1
+            and (curve_summary["mixture_nll"] > best_curve_nll + 0.05)
+        ):
+            pre_onset_flagged_checkpoint = f"pass_{p_idx - 1}.npz"
+
+        rec = {
+            "pass": p_idx,
+            "round_t": state.round_t,
+            "total_moves_per_particle": state.total_moves_per_particle,
+            "elapsed_sec": time.perf_counter() - t0,
+            "pass_wall_sec": time.perf_counter() - t_pass0,
+            "mean_prior_drift_norm": float(np.mean(pass_prior_drifts)),
+            "mean_data_drift_norm": float(np.mean(pass_data_drifts)),
+            "mean_tracker_batch_loss": float(np.mean(pass_trk_losses)),
+            "curve_1928": curve_summary,
+            "tracker_curve_1928": trk_curve_ev,
+            "audit_256_round": last_aud,
+            "pooled_projection_256": pooled_proj,
+            "heldout_2048_instantaneous_m_over_q": heldout_check,
+        }
+        pass_records.append(rec)
+
+        if checkpoint_dir is not None:
+            # Save latest + rotate _prev, plus save per-pass checkpoint and block fork checkpoint
+            state.save_atomic(checkpoint_dir / "latest_state.npz", keep_previous=True)
+            audit_state.save_atomic(checkpoint_dir / "latest_audit.npz")
+            state.save_atomic(checkpoint_dir / f"pass_{p_idx}.npz", keep_previous=False)
+            audit_state.save_atomic(checkpoint_dir / f"audit_pass_{p_idx}.npz")
+            with open(checkpoint_dir / "pass_records.json", "w", encoding="utf-8") as f:
+                json.dump(pass_records, f, indent=2)
+
+    wall_sec = time.perf_counter() - t0
+    out_res: Dict[str, Any] = {
+        "experiment_id": state.experiment_id,
+        "stage_id": state.stage_id,
+        "parent_checkpoint_id": state.parent_checkpoint_id,
+        "planned_passes": int(target_passes),
+        "completed_passes": state.round_t // rounds_per_pass,
+        "stopped_by_deadline": stopped_by_deadline,
+        "pre_onset_flagged_checkpoint": pre_onset_flagged_checkpoint,
+        "pass_records": pass_records,
+        "pooled_projection_256": audit_state.pooled_projection_metrics(),
+        "wall_time_sec": wall_sec,
+        "curve_hard_mask": curve_hard_mask,
+    }
+    if record_frozen_blocks and frozen_block_log_means_curve:
+        out_res["frozen_block_log_means_curve"] = np.stack(frozen_block_log_means_curve, axis=0)
+        out_res["frozen_block_banks"] = jnp.stack(frozen_block_banks, axis=0)
+    return out_res
