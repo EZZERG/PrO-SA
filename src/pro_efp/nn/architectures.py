@@ -104,6 +104,18 @@ class ArchitectureSpec:
         d_np = sigma_sq / max(med, 1e-30)
         return jnp.asarray(d_np, dtype=dtype)
 
+    def build_head_noise_mask(self, dtype=jnp.float32) -> jnp.ndarray:
+        """Build binary mask with 1.0 on dense classifier layers (fc1, fc2, head.fc) and 0.0 on conv layers (v7 §4.2)."""
+        mask_np = np.zeros(self.dim, dtype=np.float32)
+        for s in self.slices:
+            if (
+                s.layer_group.startswith("fc")
+                or s.layer_group.startswith("dense")
+                or s.layer_group.startswith("head")
+            ):
+                mask_np[s.start : s.end] = 1.0
+        return jnp.asarray(mask_np, dtype=dtype)
+
     def sample_cold_tracker_params(self, key: jax.Array, dtype=jnp.float32) -> jnp.ndarray:
         """Initialize a random tracker feature extractor from the prior with zero final weights and biases (§5).
         This gives exact initial prediction q_0(y|x) = 1/K = 0.1 everywhere while breaking hidden-unit symmetry.
@@ -310,6 +322,43 @@ def build_tier0_fmnist_cnn(num_classes: int = 10) -> ArchitectureSpec:
     return spec
 
 
+def build_fmnist_bottleneck_cnn(num_classes: int = 10) -> ArchitectureSpec:
+    """Ultra-low-capacity bottleneck CNN for Experiment F3-A (v7 §6.1):
+    Conv(1->4, 3x3) -> SiLU -> AvgPool -> Conv(4->8, 3x3) -> SiLU -> AvgPool -> Dense(392->8) -> SiLU -> Dense(8->10).
+    Total parameters: 3,570.
+    """
+    pb = _ParamBuilder()
+    pb.add_conv("conv1", 3, 3, 1, 4, with_bias=True)
+    pb.add_conv("conv2", 3, 3, 4, 8, with_bias=True)
+    pb.add_dense("fc1", 8 * 7 * 7, 8, is_output=False)
+    pb.add_dense("fc2", 8, num_classes, is_output=True)
+
+    slices_map = {s.name: s for s in pb.slices}
+
+    def get(theta: jnp.ndarray, name: str) -> jnp.ndarray:
+        s = slices_map[name]
+        return jax.lax.slice_in_dim(theta, s.start, s.end).reshape(s.shape)
+
+    def forward(theta: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+        h = _conv2d_nhwc(x, get(theta, "conv1.w"), stride=1, padding=((1, 1), (1, 1)))
+        h = jax.nn.silu(h + get(theta, "conv1.b")[None, None, None, :])
+        h = _avg_pool_2x2(h)
+
+        h = _conv2d_nhwc(h, get(theta, "conv2.w"), stride=1, padding=((1, 1), (1, 1)))
+        h = jax.nn.silu(h + get(theta, "conv2.b")[None, None, None, :])
+        h = _avg_pool_2x2(h)
+
+        fc1_w_4d = get(theta, "fc1.w").reshape(7, 7, 8, 8)
+        h = _conv2d_nhwc(h, fc1_w_4d, stride=1, padding="VALID")[:, 0, 0, :]
+        h = jax.nn.silu(h + get(theta, "fc1.b")[None, :])
+        logits = h @ get(theta, "fc2.w") + get(theta, "fc2.b")[None, :]
+        return logits
+
+    spec = ArchitectureSpec("fmnist_bottleneck_cnn", pb.slices, forward, num_classes=num_classes)
+    assert spec.dim == 3_570, f"Expected 3,570 params for bottleneck CNN, got {spec.dim}"
+    return spec
+
+
 def build_synthetic_mlp(
     input_shape: Tuple[int, ...] = (4, 4, 1),
     hidden_dim: int = 16,
@@ -492,6 +541,11 @@ def build_tier2_resnet18_gn(num_classes: int = 10) -> ArchitectureSpec:
 def build_prior_variance_preconditioner(arch: ArchitectureSpec, dtype=jnp.float32) -> jnp.ndarray:
     """Top-level helper forwarding to arch.build_prior_variance_preconditioner(dtype)."""
     return arch.build_prior_variance_preconditioner(dtype=dtype)
+
+
+def build_head_noise_mask(arch: ArchitectureSpec, dtype=jnp.float32) -> jnp.ndarray:
+    """Top-level helper forwarding to arch.build_head_noise_mask(dtype)."""
+    return arch.build_head_noise_mask(dtype=dtype)
 
 
 def sample_cold_tracker_params(arch: ArchitectureSpec, key: jax.Array, dtype=jnp.float32) -> jnp.ndarray:

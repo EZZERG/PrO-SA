@@ -934,3 +934,129 @@ def load_host_fashion_mnist_splits(
         _test_y_sealed=raw_test_y,
         test_sealed=True,
     )
+
+
+@dataclass
+class HeterogeneousFashionMNISTSplits(HostFashionMNISTSplits):
+    """4-domain heterogeneous FashionMNIST splits for Experiment F3-B (v7 §6.1).
+    No domain label is ever exposed by `train_source` (which returns only (x_batch, y_batch)).
+    Validation domain arrays are stored purely for post-hoc evaluation of R_{j, domain} (v7 §6.2).
+    """
+
+    val_domains: Optional[np.ndarray] = None
+    cal_1024_domains: Optional[np.ndarray] = None
+    curve_1928_domains: Optional[np.ndarray] = None
+    heldout_2048_domains: Optional[np.ndarray] = None
+    audit_256_domains: Optional[np.ndarray] = None
+    _test_domains_sealed: Optional[np.ndarray] = None
+
+
+def _apply_four_domain_transforms(images: np.ndarray, domains: np.ndarray) -> np.ndarray:
+    """Apply the 4 deterministic orientation + polarity transforms (v7 §6.1):
+      - Domain 0: 0 deg upright positive (x)
+      - Domain 1: 90 deg clockwise rotated (rot90 k=-1)
+      - Domain 2: 180 deg inverted + polarity inversion (-rot90 k=2)
+      - Domain 3: 270 deg clockwise rotated + polarity inversion (-rot90 k=1)
+    """
+    out = np.empty_like(images, dtype=np.float32)
+    m0 = domains == 0
+    m1 = domains == 1
+    m2 = domains == 2
+    m3 = domains == 3
+    if np.any(m0):
+        out[m0] = images[m0]
+    if np.any(m1):
+        out[m1] = np.rot90(images[m1], k=-1, axes=(1, 2))
+    if np.any(m2):
+        out[m2] = -np.rot90(images[m2], k=2, axes=(1, 2))
+    if np.any(m3):
+        out[m3] = -np.rot90(images[m3], k=1, axes=(1, 2))
+    return out
+
+
+def _assign_balanced_domains(labels: np.ndarray, seed: int) -> np.ndarray:
+    """Assign balanced 25% domain IDs in {0, 1, 2, 3} stratified within each class."""
+    rng = np.random.default_rng(seed)
+    domains = np.zeros(labels.shape[0], dtype=np.int32)
+    for c in np.unique(labels):
+        c_idx = np.flatnonzero(labels == c)
+        base_doms = np.arange(len(c_idx), dtype=np.int32) % 4
+        domains[c_idx] = rng.permutation(base_doms)
+    return domains
+
+
+def load_fmnist_heterogeneous_splits(
+    data_dir: Path = DATA_ROOT,
+    split_seed: int = 1729,
+    domain_seed: int = 2026,
+    use_mmap: bool = True,
+) -> HeterogeneousFashionMNISTSplits:
+    """Construct the 4-domain heterogeneous FashionMNIST benchmark for Experiment F3-B (v7 §6.1)."""
+    base = load_host_fashion_mnist_splits(data_dir=data_dir, split_seed=split_seed, use_mmap=False)
+    train_x_raw = np.asarray(base.train_source.images, dtype=np.float32)
+    train_y = np.asarray(base.train_source.labels, dtype=np.int32)
+
+    train_domains = _assign_balanced_domains(train_y, seed=domain_seed)
+    val_domains = _assign_balanced_domains(base.val_y, seed=domain_seed + 1)
+    test_domains = _assign_balanced_domains(base._test_y_sealed, seed=domain_seed + 2)
+
+    het_train_x = _apply_four_domain_transforms(train_x_raw, train_domains)
+    het_val_x = _apply_four_domain_transforms(base.val_x, val_domains)
+    het_test_x = _apply_four_domain_transforms(base._test_x_sealed, test_domains)
+
+    het_mmap_dir = base.mmap_dir / f"heterogeneous_dom{domain_seed}"
+    het_mmap_dir.mkdir(parents=True, exist_ok=True)
+    tx_path = het_mmap_dir / "train_x.npy"
+    ty_path = het_mmap_dir / "train_y.npy"
+    if not tx_path.exists() or not ty_path.exists():
+        np.save(tx_path, het_train_x)
+        np.save(ty_path, train_y)
+
+    if use_mmap:
+        tx_host = np.load(tx_path, mmap_mode="r")
+        ty_host = np.load(ty_path, mmap_mode="r")
+    else:
+        tx_host = het_train_x
+        ty_host = train_y
+
+    cal_idx = base.cal_1024_idx
+    curve_idx = base.curve_1928_idx
+    held_idx = base.heldout_2048_idx
+    audit_idx = base.audit_256_idx
+
+    return HeterogeneousFashionMNISTSplits(
+        n_train=base.n_train,
+        n_val=base.n_val,
+        n_test=base.n_test,
+        num_classes=base.num_classes,
+        mean=base.mean,
+        std=base.std,
+        train_source=HostArrayBatchSource(tx_host, ty_host, name="fmnist_heterogeneous_mmap"),
+        val_x=het_val_x,
+        val_y=base.val_y,
+        cal_1024_x=het_val_x[cal_idx],
+        cal_1024_y=base.val_y[cal_idx],
+        curve_1928_x=het_val_x[curve_idx],
+        curve_1928_y=base.val_y[curve_idx],
+        heldout_2048_x=het_val_x[held_idx],
+        heldout_2048_y=base.val_y[held_idx],
+        audit_256_x=het_val_x[audit_idx],
+        audit_256_y=base.val_y[audit_idx],
+        cal_1024_idx=cal_idx,
+        curve_1928_idx=curve_idx,
+        heldout_2048_idx=held_idx,
+        audit_256_idx=audit_idx,
+        audit_256_in_cal_idx=base.audit_256_in_cal_idx,
+        split_checksum=base.split_checksum,
+        split_hashes=base.split_hashes,
+        mmap_dir=het_mmap_dir,
+        _test_x_sealed=het_test_x,
+        _test_y_sealed=base._test_y_sealed,
+        test_sealed=True,
+        val_domains=val_domains,
+        cal_1024_domains=val_domains[cal_idx],
+        curve_1928_domains=val_domains[curve_idx],
+        heldout_2048_domains=val_domains[held_idx],
+        audit_256_domains=val_domains[audit_idx],
+        _test_domains_sealed=test_domains,
+    )
