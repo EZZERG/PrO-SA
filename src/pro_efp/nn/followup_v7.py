@@ -52,6 +52,7 @@ from pro_efp.nn.data import (
     HostFashionMNISTSplits,
     StatelessGeneratorBatchSource,
     TwoStreamBatchLoader,
+    augment_cifar_single,
     load_fmnist_heterogeneous_splits,
     load_host_fashion_mnist_splits,
 )
@@ -106,6 +107,8 @@ class V7Config:
     shadow_alpha: float = 1.0 - (2.0 ** (-1.0 / 108.0))
     # Polyak history half-life in passes for optional smoothed evaluation bank
     polyak_halflife_passes: float = 2.0
+    # Shared minibatch random crop + horizontal flip across live and shadow networks on B_theta (§4.1)
+    augment_cifar: bool = False
 
     @property
     def rounds_per_pass(self) -> int:
@@ -227,14 +230,20 @@ class V7Trainer:
 
     def get_kappa_at_step(self, step: int) -> float:
         """Compute current geodesic tempering kappa_t at round `step` (0-indexed)."""
-        if self.config.force_mode != "geodesic":
-            return 0.0
-        if self.config.kappa_ramp_passes <= 0:
-            return float(self.config.kappa)
-        total_ramp_rounds = max(1, int(self.config.kappa_ramp_passes * self.config.rounds_per_pass))
-        # Anneal kappa from 1.0 (independent DE force W=1) at step=0 down to 0.0 (exact PrO-EFP) at total_ramp_rounds
-        prog = min(1.0, max(0.0, float(step) / float(total_ramp_rounds)))
-        return float(1.0 - prog)
+        if self.config.force_mode == "geodesic":
+            if self.config.kappa_ramp_passes <= 0:
+                return float(self.config.kappa)
+            total_ramp_rounds = max(1, int(self.config.kappa_ramp_passes * self.config.rounds_per_pass))
+            # Anneal kappa from 1.0 (independent DE force W=1) at step=0 down to 0.0 (exact PrO-EFP) at total_ramp_rounds
+            prog = min(1.0, max(0.0, float(step) / float(total_ramp_rounds)))
+            return float(1.0 - prog)
+        if self.config.force_mode == "standard" and self.config.kappa_ramp_passes > 0:
+            total_ramp_rounds = max(1, int(self.config.kappa_ramp_passes * self.config.rounds_per_pass))
+            if step >= total_ramp_rounds:
+                return 0.0
+            prog = min(1.0, max(0.0, float(step) / float(total_ramp_rounds)))
+            return float(1.0 - prog)
+        return 0.0
 
     def _compile_round_step(self):
         arch = self.arch
@@ -244,6 +253,9 @@ class V7Trainer:
         b_factor = float(cfg.b_factor)
         gamma = float(cfg.gamma)
         force_mode = cfg.force_mode
+        effective_force_mode = (
+            "geodesic" if (force_mode == "standard" and int(cfg.kappa_ramp_passes) > 0) else force_mode
+        )
         loo_shadow = bool(cfg.loo_shadow_denominator)
         noise_mode = cfg.noise_mode
         score_mode = cfg.score_mode
@@ -251,6 +263,8 @@ class V7Trainer:
         shadow_alpha = float(cfg.shadow_alpha)
         polyak_alpha = float(cfg.polyak_alpha)
         beta_bd = float(cfg.beta_bd)
+        augment_cifar = bool(cfg.augment_cifar)
+        use_lax_map = bool(arch.dim > 100_000)
         precond_D = self.precond_D
         head_mask = self.head_noise_mask
 
@@ -260,7 +274,7 @@ class V7Trainer:
             n_train,
             round(b_factor, 8),
             round(gamma, 8),
-            force_mode,
+            effective_force_mode,
             loo_shadow,
             noise_mode,
             score_mode,
@@ -268,6 +282,8 @@ class V7Trainer:
             round(shadow_alpha, 8),
             round(polyak_alpha, 8),
             round(beta_bd, 8),
+            augment_cifar,
+            use_lax_map,
         )
         if cache_key in arch._compiled_cache:
             return arch._compiled_cache[cache_key]
@@ -291,16 +307,29 @@ class V7Trainer:
             p_keys = jax.random.split(k_particles, n_particles)
 
             def _single_particle_update(j_idx: jnp.ndarray, th_j: jnp.ndarray, v_j: jnp.ndarray, x_j: jnp.ndarray, y_j: jnp.ndarray, rk_j: jax.Array):
-                # Evaluate shadow bank on x_j without gradients: shape (N, b_theta, K)
-                logits_sh = jax.lax.stop_gradient(
-                    jax.vmap(lambda th_m: arch.apply(th_m, x_j))(shadow_bank)
-                )
+                if augment_cifar:
+                    rk_step, rk_aug = jax.random.split(rk_j)
+                    ex_keys = jax.random.split(rk_aug, x_j.shape[0])
+                    x_j_eff = jax.vmap(augment_cifar_single)(x_j, ex_keys)
+                else:
+                    rk_step = rk_j
+                    x_j_eff = x_j
+
+                # Evaluate shadow bank on x_j_eff without gradients: shape (N, b_theta, K)
+                if use_lax_map:
+                    logits_sh = jax.lax.stop_gradient(
+                        jax.lax.map(lambda th_m: arch.apply(th_m, x_j_eff), shadow_bank)
+                    )
+                else:
+                    logits_sh = jax.lax.stop_gradient(
+                        jax.vmap(lambda th_m: arch.apply(th_m, x_j_eff))(shadow_bank)
+                    )
 
                 if score_mode == "brier":
                     probs_sh = jax.nn.softmax(logits_sh, axis=-1)
 
                     def _loss_fn(th: jnp.ndarray):
-                        logits_live = arch.apply(th, x_j)
+                        logits_live = arch.apply(th, x_j_eff)
                         l_data, w_diag = brier_particle_data_loss_from_logits(
                             logits_j=logits_live,
                             labels=y_j,
@@ -327,14 +356,14 @@ class V7Trainer:
                     log_p_sh = jax.vmap(lambda lg_m: raw_labelled_log_probs_from_logits(lg_m, y_j))(logits_sh)
 
                     def _loss_fn(th: jnp.ndarray):
-                        logits_live = arch.apply(th, x_j)
+                        logits_live = arch.apply(th, x_j_eff)
                         l_data, w_diag = v7_particle_data_loss_from_logits(
                             logits_j=logits_live,
                             labels=y_j,
                             b_factor=b_factor,
                             log_p_shadow=log_p_sh,
                             particle_idx=j_idx,
-                            force_mode=force_mode,
+                            force_mode=effective_force_mode,
                             loo_shadow_denominator=loo_shadow,
                             kappa=kappa_val,
                         )
@@ -364,14 +393,20 @@ class V7Trainer:
                     precond_D=precond_D,
                     noise_mode=noise_mode,
                     head_noise_mask=head_mask,
-                    rng_key=rk_j,
+                    rng_key=rk_step,
                 )
                 return th_next, v_next, w_ji, dg_norm, loss_val
 
             j_indices = jnp.arange(n_particles, dtype=jnp.int32)
-            bank_next, v_bank_next, w_matrix, dg_norms, losses = jax.vmap(
-                _single_particle_update, in_axes=(0, 0, 0, 0, 0, 0)
-            )(j_indices, bank, v_bank, x_particles, y_particles, p_keys)
+            if use_lax_map:
+                bank_next, v_bank_next, w_matrix, dg_norms, losses = jax.lax.map(
+                    lambda args: _single_particle_update(*args),
+                    (j_indices, bank, v_bank, x_particles, y_particles, p_keys),
+                )
+            else:
+                bank_next, v_bank_next, w_matrix, dg_norms, losses = jax.vmap(
+                    _single_particle_update, in_axes=(0, 0, 0, 0, 0, 0)
+                )(j_indices, bank, v_bank, x_particles, y_particles, p_keys)
 
             # Update shadow_bank and polyak_bank
             sh_a = jnp.asarray(shadow_alpha, dtype=bank_next.dtype)
@@ -381,14 +416,17 @@ class V7Trainer:
             polyak_next = (jnp.asarray(1.0, dtype=bank_next.dtype) - pk_a) * polyak_bank + pk_a * bank_next
 
             # Update O(N) scalar marginal energy EMA on B_z for WFR birth-death (§3.2)
-            logits_bz = jax.lax.stop_gradient(jax.vmap(lambda th_m: arch.apply(th_m, x_z))(bank_next))
+            if use_lax_map:
+                logits_bz = jax.lax.stop_gradient(jax.lax.map(lambda th_m: arch.apply(th_m, x_z), bank_next))
+            else:
+                logits_bz = jax.lax.stop_gradient(jax.vmap(lambda th_m: arch.apply(th_m, x_z))(bank_next))
             log_p_bz = jax.vmap(lambda lg_m: raw_labelled_log_probs_from_logits(lg_m, y_z))(logits_bz)
             w_bz = jax.vmap(
                 lambda j_i, lp_j: compute_v7_responsibility_weights(
                     log_p_j=lp_j,
                     log_p_shadow=log_p_bz,
                     particle_idx=j_i,
-                    force_mode=force_mode,
+                    force_mode=effective_force_mode,
                     loo_shadow_denominator=True,
                     kappa=kappa_val,
                 ),
@@ -589,10 +627,13 @@ def evaluate_bank_panel_detailed(
     total_m = int(images.shape[0])
     y_all = np.asarray(labels, dtype=np.int64)
 
-    cache_key = ("v7_eval_logits_vmap", n_particles)
+    use_lax_map = bool(arch.dim > 100_000)
+    cache_key = ("v7_eval_logits", n_particles, use_lax_map)
     if cache_key not in arch._compiled_cache:
         @jax.jit
         def _eval_logits(th_bank: jnp.ndarray, x_c: jnp.ndarray) -> jnp.ndarray:
+            if use_lax_map:
+                return jax.lax.map(lambda th: arch.apply(th, x_c), th_bank)
             return jax.vmap(lambda th: arch.apply(th, x_c))(th_bank)
 
         arch._compiled_cache[cache_key] = _eval_logits
