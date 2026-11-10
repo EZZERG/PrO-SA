@@ -85,6 +85,8 @@ def log_q_tilde_and_grad(
     """Evaluate log q_tilde_z(theta), grad_theta log q_tilde_z(theta), and log_phi(theta) in one pass.
     Costs 1 full-data evaluation per particle.
     """
+    if hasattr(model, "log_q_tilde_and_grad_single"):
+        return model.log_q_tilde_and_grad_single(theta, log_z)
     log_prior, grad_log_prior = model.log_prior_and_grad(theta)
     log_phi, grad_log_phi = model.log_phi_and_grad(theta)
     log_q = log_q_tilde_from_log_phi(log_prior, log_phi, log_z, model.lam)
@@ -102,6 +104,8 @@ def log_q_tilde_only(
     """Evaluate log q_tilde_z(theta) and log_phi(theta) without gradients.
     Costs 1 full-data evaluation per particle.
     """
+    if hasattr(model, "log_q_tilde_only_single"):
+        return model.log_q_tilde_only_single(theta, log_z)
     log_prior = model.log_prior(theta)
     log_phi = model.log_phi(theta)
     log_q = log_q_tilde_from_log_phi(log_prior, log_phi, log_z, model.lam)
@@ -147,6 +151,8 @@ def energy_and_grad_U_N(
       log_phi_bank: shape (N, n)
       log_mu_hat: shape (n,)
     """
+    if hasattr(model, "bank_energy_and_grad_U_N"):
+        return model.bank_energy_and_grad_U_N(theta_bank)
     N = theta_bank.shape[0]
     n = model.n
     lam = model.lam
