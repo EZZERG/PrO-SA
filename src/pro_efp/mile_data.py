@@ -26,6 +26,7 @@ FIT_SEEDS = (11, 29, 47)
 NUM_FOLDS = 5
 PILOT_NUM_PROBES = 2000
 SPARSITY_GUESS_P0 = 10
+DEFAULT_LAM_COEF = 10.0
 
 
 def _parse_gpl_controls_and_ids(gpl_path: Path) -> Tuple[List[str], set[str], Dict[str, int]]:
@@ -396,7 +397,8 @@ def prepare_stage1_fold(
         "n_train": n_train,
         "n_test": int(len(y_test)),
         "p": p_ret,
-        "lam": float(n_train),
+        "lam_coef": DEFAULT_LAM_COEF,
+        "lam": float(DEFAULT_LAM_COEF * math.sqrt(float(n_train))),
         "p0": SPARSITY_GUESS_P0,
         "y_bar_train": float(np.mean(y_train)),
         "tau0": tau0,
@@ -468,7 +470,8 @@ def prepare_stage1_inner_split(
         "n_train": n_in_tr,
         "n_test": int(len(y_in_va)),
         "p": p_ret,
-        "lam": float(n_in_tr),
+        "lam_coef": DEFAULT_LAM_COEF,
+        "lam": float(DEFAULT_LAM_COEF * math.sqrt(float(n_in_tr))),
         "p0": SPARSITY_GUESS_P0,
         "y_bar_train": float(np.mean(y_in_tr)),
         "tau0": tau0,
@@ -605,7 +608,8 @@ def prepare_stage2_shared_panel(raw_dir: Path = MILE_RAW_DIR) -> Dict[str, Any]:
         "n_train": n_train,
         "n_test": int(len(y2)),
         "p": p_shared,
-        "lam": float(n_train),
+        "lam_coef": DEFAULT_LAM_COEF,
+        "lam": float(DEFAULT_LAM_COEF * math.sqrt(float(n_train))),
         "p0": SPARSITY_GUESS_P0,
         "y_bar_train": float(np.mean(y1)),
         "tau0": tau0,

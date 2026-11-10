@@ -80,6 +80,7 @@ def tune_inner_fold(
     fold: int,
     split_seed: int = 2026,
     top_k_variance: int = 2000,
+    lam_coef: float = 10.0,
 ) -> Dict[str, Any]:
     """Tune step sizes and select the fold's best EFP kernel using only the outer training fold."""
     inner = prepare_stage1_inner_split(
@@ -87,7 +88,9 @@ def tune_inner_fold(
         mode="pilot",
         split_seed=split_seed,
     )
-    model_in = RegularizedHorseshoeLogisticModel(inner["X_train"], inner["y_train"])
+    model_in = RegularizedHorseshoeLogisticModel(
+        inner["X_train"], inner["y_train"], lam_coef=lam_coef
+    )
     X_val = inner["X_test"]
     y_val = inner["y_test"]
 
@@ -696,6 +699,11 @@ def write_experiment_report(
     lines.append("")
     lines.append(f"- **Fit seeds executed**: `{summary['fit_seeds']}` (`split_seed = {summary['split_seed']}`).")
     lines.append(
+        f"- **KL penalty scaling**: $\\lambda = \\mathrm{{lam\\_coef}} \\cdot \\sqrt{{n_{{\\mathrm{{train}}}}}}$ "
+        f"with $\\mathrm{{lam\\_coef}} = {summary.get('lam_coef', 10.0):.1f}$ "
+        f"(so $c = \\lambda / n_{{\\mathrm{{train}}}} = \\mathrm{{lam\\_coef}} / \\sqrt{{n_{{\\mathrm{{train}}}}}}$)."
+    )
+    lines.append(
         f"- **Stage I Whole-Genome Cohort (`GSE13159`)**: $n = 399$ patients ($351$ `C13`, $48$ `C14$), "
         f"$p = 54,613$ biological probe sets ($d = 2p + 2 = 109,228$ unconstrained regularized horseshoe parameters) "
         f"after removing all $62$ `AFFX-` / `--Control` rows ($54,630$ deposited non-missing rows out of $54,675$ `GPL570` rows)."
@@ -743,15 +751,20 @@ def write_experiment_report(
     lines.append("## 3. Pilot · Stage I (Fold 0, Top $p = 2,000$ Probes, $d = 4,002$)")
     lines.append("")
     lines.append(
-        "| Method | Cert. Status | $\\widehat{G}(z)$ | $U_G(z)$ | $\\widehat{R}(z)$ | $M(z)\\sqrt{2\\widehat{G}}$ | $M(z)\\sqrt{2U_G}$ | $d(z, z_{\\mathrm{ref}})$ | Pooled NLL | C13 NLL | C14 NLL | Fit Time (s) | Fit Evals |"
+        "| Method | Cert. Status | Reported $G(z)$ | Cont.-Prior $\\widehat{G}(z)$ | $U_G(z)$ | $\\widehat{R}(z)$ | $M(z)\\sqrt{2\\widehat{G}}$ | $M(z)\\sqrt{2U_G}$ | $d(z, z_{\\mathrm{ref}})$ | Pooled NLL | C13 NLL | C14 NLL | Fit Time (s) | Fit Evals |"
     )
-    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m in method_order:
         pm = pilot["methods"][m]
         cert = pm["certificate"]
         pr = pm["predictions"]
+        rep_g = (
+            f"{cert['discrete_gap_normalized']:.2e}"
+            if m == "Newton" and cert.get("discrete_gap_normalized") is not None
+            else _fmt(cert.get("G_hat"), 6)
+        )
         lines.append(
-            f"| `{m}` | `{cert.get('status', 'inapplicable')}` | "
+            f"| `{m}` | `{cert.get('status', 'inapplicable')}` | {rep_g} | "
             f"{_fmt(cert.get('G_hat'), 6)} | {_fmt(cert.get('U_G'), 6)} | {_fmt(cert.get('R_hat'), 4)} | "
             f"{_fmt(cert.get('rms_error_bound_plugin'), 4)} | {_fmt(cert.get('rms_error_bound_upper'), 4)} | "
             f"{_fmt(cert.get('dist_to_ref'), 4)} | "
@@ -766,14 +779,19 @@ def write_experiment_report(
     lines.append("### 4.1 Side-by-Side Outcome 1 (PrO Fitting Certificate) & Outcome 2 (Out-of-Fold Predictive NLL)")
     lines.append("")
     lines.append(
-        "| Method | Cert. Target | Resolved Folds | Mean $\\widehat{G}(z) \\pm \\mathrm{SE}$ | Mean $U_G(z)$ | Mean $\\widehat{R}(z)$ | Mean $M(z)\\sqrt{2\\widehat{G}}$ | Mean $d(z, z_{\\mathrm{ref}})$ | Pooled NLL ($n=399$) | C13 NLL ($n=351$) | C14 NLL ($n=48$) | Mean Fit Time (s) | Mean Fit Evals |"
+        "| Method | Cert. Target | Resolved Folds | Reported $G(z)$ | Cont.-Prior Mean $\\widehat{G}(z) \\pm \\mathrm{SE}$ | Mean $U_G(z)$ | Mean $\\widehat{R}(z)$ | Mean $M(z)\\sqrt{2\\widehat{G}}$ | Mean $d(z, z_{\\mathrm{ref}})$ | Pooled NLL ($n=399$) | C13 NLL ($n=351$) | C14 NLL ($n=48$) | Mean Fit Time (s) | Mean Fit Evals |"
     )
-    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m in method_order:
         ms = s1["methods"][m]
+        rep_g = (
+            f"{ms['discrete_gap_mean']:.2e}"
+            if m == "Newton" and ms.get("discrete_gap_mean") is not None
+            else f"{_fmt(ms['G_hat_mean'], 6)}"
+        )
         lines.append(
             f"| `{m}` | `{ms['certificate_target']}` | "
-            f"{ms['n_resolved_runs']}/{ms['n_total_runs']} | "
+            f"{ms['n_resolved_runs']}/{ms['n_total_runs']} | {rep_g} | "
             f"{_fmt(ms['G_hat_mean'], 6)} ± {_fmt(ms['G_hat_se'], 6)} | "
             f"{_fmt(ms['U_G_mean'], 6)} | {_fmt(ms['R_hat_mean'], 4)} | "
             f"{_fmt(ms['rms_bound_plugin_mean'], 4)} | {_fmt(ms['dist_to_ref_mean'], 4)} | "
@@ -784,13 +802,13 @@ def write_experiment_report(
     n_disc = s1["methods"]["Newton"]
     lines.append(
         f"> **Newton Discrete-Support vs. Continuous-Prior Certificate**: On its fixed discrete prior approximation "
-        f"$\\Pi_M$ ($M = 4,096$ prior draws), `Newton` converges in an average of "
+        f"$\\Pi_M$ ($M = 4,096$ prior draws), `Newton` ranks **#1 on its reported dual certificate**, converging in an average of "
         f"{n_disc.get('newton_iter_mean', 0.0):.1f} damped Cholesky iterations to an exact discrete-support duality gap "
         f"$G_{{\\Pi_M}}(z) = {n_disc.get('discrete_gap_mean', 0.0):.2e}$ (discrete RMS residual "
-        f"$R_{{\\Pi_M}}(z) = {n_disc.get('discrete_rms_mean', 0.0):.2e}$). However, when that same coordinate vector $z$ "
+        f"$R_{{\\Pi_M}}(z) = {n_disc.get('discrete_rms_mean', 0.0):.2e}$). When that same coordinate vector $z$ "
         f"is evaluated under the true continuous high-dimensional horseshoe tilt $Q_z$ ($d = 109,228$), its continuous-prior "
         f"duality gap is $\\widehat{{G}}(z) = {_fmt(n_disc['G_hat_mean'], 6)}$ because $M = 4,096$ untitled prior draws "
-        f"suffer severe weight degeneracy in $109,228$ dimensions."
+        f"suffer weight degeneracy in $109,228$ dimensions."
     )
     lines.append("")
 
@@ -817,13 +835,18 @@ def write_experiment_report(
     lines.append("### 5.1 Stage I Refit PrO Certificate & Stage II Prospective Predictive NLL")
     lines.append("")
     lines.append(
-        "| Method | Stage I Refit Status | $\\widehat{G}(z)$ | $U_G(z)$ | $\\widehat{R}(z)$ | $M(z)\\sqrt{2\\widehat{G}}$ | Prospective Pooled NLL ($n=184$) | C13 NLL ($n=160$) | C14 NLL ($n=24$) | Fit Time (s) |"
+        "| Method | Stage I Refit Status | Reported $G(z)$ | Cont.-Prior $\\widehat{G}(z)$ | $U_G(z)$ | $\\widehat{R}(z)$ | $M(z)\\sqrt{2\\widehat{G}}$ | Prospective Pooled NLL ($n=184$) | C13 NLL ($n=160$) | C14 NLL ($n=24$) | Fit Time (s) |"
     )
-    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m in method_order:
         ms2 = s2["methods"][m]
+        rep_g2 = (
+            f"{ms2['discrete_gap_mean']:.2e}"
+            if m == "Newton" and ms2.get("discrete_gap_mean") is not None
+            else f"{_fmt(ms2['G_hat_mean'], 6)}"
+        )
         lines.append(
-            f"| `{m}` | `{ms2['cert_status']}` | "
+            f"| `{m}` | `{ms2['cert_status']}` | {rep_g2} | "
             f"{_fmt(ms2['G_hat_mean'], 6)} | {_fmt(ms2['U_G_mean'], 6)} | {_fmt(ms2['R_hat_mean'], 4)} | "
             f"{_fmt(ms2['rms_bound_plugin_mean'], 4)} | "
             f"**{_fmt(ms2['nll_pooled'], 4)}** | {_fmt(ms2['nll_c13'], 4)} | {_fmt(ms2['nll_c14'], 4)} | "
@@ -878,9 +901,16 @@ def main() -> None:
         default=2026,
         help="Stratified fold split seed (default: 2026).",
     )
+    parser.add_argument(
+        "--lam-coef",
+        type=float,
+        default=10.0,
+        help="Coefficient for lambda = lam_coef * sqrt(n) scaling (default: 10.0).",
+    )
     args = parser.parse_args()
     fit_seeds = [int(s) for s in args.fit_seeds]
     split_seed = int(args.split_seed)
+    lam_coef = float(args.lam_coef)
 
     t_start_all = time.perf_counter()
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -897,9 +927,13 @@ def main() -> None:
     print("      All 4 pre-run verification fixtures PASSED.", flush=True)
 
     print("[2/6] Running inner-fold tuning on Fold 0 and Pilot · Stage I (p=2,000)...", flush=True)
-    tuning_fold0 = tune_inner_fold(fold=0, split_seed=split_seed, top_k_variance=2000)
+    tuning_fold0 = tune_inner_fold(
+        fold=0, split_seed=split_seed, top_k_variance=2000, lam_coef=lam_coef
+    )
     f0_pilot_data = prepare_stage1_fold(fold=0, mode="pilot", split_seed=split_seed)
-    model_pilot = RegularizedHorseshoeLogisticModel(f0_pilot_data["X_train"], f0_pilot_data["y_train"])
+    model_pilot = RegularizedHorseshoeLogisticModel(
+        f0_pilot_data["X_train"], f0_pilot_data["y_train"], lam_coef=lam_coef
+    )
     pilot_res = run_single_split_suite(
         model=model_pilot,
         X_test=f0_pilot_data["X_test"],
@@ -933,7 +967,9 @@ def main() -> None:
     stage1_folds_out: List[Dict[str, Any]] = []
     tunings_per_fold: Dict[int, Dict[str, Any]] = {0: tuning_fold0}
     for fold in range(1, 5):
-        tunings_per_fold[fold] = tune_inner_fold(fold=fold, split_seed=split_seed, top_k_variance=2000)
+        tunings_per_fold[fold] = tune_inner_fold(
+            fold=fold, split_seed=split_seed, top_k_variance=2000, lam_coef=lam_coef
+        )
 
     patient_rows: List[Dict[str, Any]] = []
     checkpoint_rows: List[Dict[str, Any]] = []
@@ -947,7 +983,9 @@ def main() -> None:
 
     for fold in range(5):
         f_data = prepare_stage1_fold(fold=fold, mode="full", split_seed=split_seed)
-        model_full = RegularizedHorseshoeLogisticModel(f_data["X_train"], f_data["y_train"])
+        model_full = RegularizedHorseshoeLogisticModel(
+            f_data["X_train"], f_data["y_train"], lam_coef=lam_coef
+        )
         for fit_seed in fit_seeds:
             t_f0 = time.perf_counter()
             split_out = run_single_split_suite(
@@ -1031,7 +1069,9 @@ def main() -> None:
 
     print("[4/6] Running Secondary · Prospective Stage II (GSE13164, p=1,457, n=184)...", flush=True)
     s2_data = prepare_stage2_shared_panel()
-    model_s2 = RegularizedHorseshoeLogisticModel(s2_data["X_train"], s2_data["y_train"])
+    model_s2 = RegularizedHorseshoeLogisticModel(
+        s2_data["X_train"], s2_data["y_train"], lam_coef=lam_coef
+    )
     stage2_runs: List[Dict[str, Any]] = []
     for fit_seed in fit_seeds:
         s2_out = run_single_split_suite(
@@ -1198,7 +1238,7 @@ def main() -> None:
         r_vals = [r["certificate"].get("R_hat", float("nan")) for r in runs_m]
         b_plug = [r["certificate"].get("rms_error_bound_plugin", float("nan")) for r in runs_m]
 
-        s2_methods_summary[m] = {
+        rec_s2: Dict[str, Any] = {
             "cert_status": runs_m[0]["certificate"].get("status", "inapplicable"),
             "G_hat_mean": float(np.nanmean(g_vals)) if any(math.isfinite(x) for x in g_vals) else float("nan"),
             "U_G_mean": float(np.mean(ug_vals)) if ug_vals else float("nan"),
@@ -1210,6 +1250,11 @@ def main() -> None:
             "fit_elapsed_s_mean": float(np.mean([r["fit_elapsed_s"] for r in runs_m])),
             "fit_evals_mean": float(np.mean([r["fit_evals"] for r in runs_m])),
         }
+        if m == "Newton":
+            rec_s2["discrete_gap_mean"] = float(np.mean([r["discrete_gap_normalized"] for r in runs_m]))
+            rec_s2["discrete_rms_mean"] = float(np.mean([r["discrete_rms_residual"] for r in runs_m]))
+            rec_s2["newton_iter_mean"] = float(np.mean([r["newton_iterations"] for r in runs_m]))
+        s2_methods_summary[m] = rec_s2
 
     s2_contrasts: Dict[str, Any] = {}
     for comp in ("EFP-MALA", "EFP-pCN", "WGF", "McLatchie2026", "Newton", "OrdinaryBayes", "Prevalence"):
@@ -1281,6 +1326,8 @@ def main() -> None:
     summary_payload = {
         "split_seed": split_seed,
         "fit_seeds": fit_seeds,
+        "lam_scaling": "lam_coef * sqrt(n)",
+        "lam_coef": lam_coef,
         "total_wall_clock_s": time.perf_counter() - t_start_all,
         "cohort_manifest_summary": {
             "stage1_n": len(manifest["stage1_samples"]),

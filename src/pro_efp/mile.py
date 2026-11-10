@@ -302,6 +302,7 @@ class RegularizedHorseshoeLogisticModel:
         p0: float = 10.0,
         slab_scale: float = DEFAULT_SLAB_SCALE,
         intercept_scale: float = DEFAULT_INTERCEPT_SCALE,
+        lam_coef: float = 10.0,
         lam: Optional[float] = None,
     ):
         X_np = np.asarray(X, dtype=np.float64)
@@ -315,7 +316,12 @@ class RegularizedHorseshoeLogisticModel:
         self.n = int(n)
         self.p = int(p)
         self.d = 2 * self.p + 2
-        self.lam = float(self.n) if lam is None else float(lam)
+        self.lam_coef = float(lam_coef)
+        self.lam = (
+            self.lam_coef * math.sqrt(float(self.n))
+            if lam is None
+            else float(lam)
+        )
         self.c = self.lam / float(self.n)
 
         self.p0 = float(p0)
@@ -335,10 +341,10 @@ class RegularizedHorseshoeLogisticModel:
         self.signs = jnp.asarray(2.0 * y_np - 1.0, dtype=jnp.float64)
 
         p_diag_np = np.empty(self.d, dtype=np.float64)
-        p_diag_np[0] = 0.02
+        p_diag_np[0] = 0.05
         p_diag_np[1 : 1 + self.p] = 1.0
         p_diag_np[1 + self.p : 1 + 2 * self.p] = PI_SQ_OVER_4
-        p_diag_np[1 + 2 * self.p] = 0.15
+        p_diag_np[1 + 2 * self.p] = 0.25
 
         self.P_diag = jnp.asarray(p_diag_np, dtype=jnp.float64)
         self.P_sqrt = jnp.sqrt(self.P_diag)
@@ -358,11 +364,11 @@ class RegularizedHorseshoeLogisticModel:
         return _white_to_theta_raw(w, self.p, self.log_tau0, self.intercept_scale)
 
     def white_to_active_theta(self, w: jnp.ndarray) -> jnp.ndarray:
-        a0 = -1.2 + 0.15 * w[..., 0:1]
+        a0 = -1.5 + 0.25 * w[..., 0:1]
         u0 = w[..., 1 : 1 + self.p]
         ell0 = 0.5 * w[..., 1 + self.p : 1 + 2 * self.p]
-        tau_center = 0.5 * (self.log_tau0 - 0.5 * math.log(float(self.p))) + 0.35
-        ltau0 = tau_center + 0.15 * w[..., 1 + 2 * self.p : 2 + 2 * self.p]
+        tau_center = -0.5 * math.log(float(self.p))
+        ltau0 = tau_center + 0.25 * w[..., 1 + 2 * self.p : 2 + 2 * self.p]
         return jnp.concatenate([a0, u0, ell0, ltau0], axis=-1)
 
     def sample_prior(self, key: jax.Array, N: int) -> jnp.ndarray:
@@ -2410,7 +2416,11 @@ def run_mile_verifications() -> Dict[str, Any]:
     rng = np.random.default_rng(42)
     X_small = rng.normal(size=(24, 16))
     y_small = rng.integers(0, 2, size=(24,))
-    model_small = RegularizedHorseshoeLogisticModel(X_small, y_small, p0=4.0)
+    model_sqrtn = RegularizedHorseshoeLogisticModel(X_small, y_small, p0=4.0)
+    sqrtn_scaling_ok = abs(model_sqrtn.lam - model_sqrtn.lam_coef * math.sqrt(24.0)) < 1e-14
+    model_small = RegularizedHorseshoeLogisticModel(
+        X_small, y_small, p0=4.0, lam=float(len(y_small))
+    )
     theta_1 = model_small.sample_prior(jax.random.PRNGKey(99), 1)
 
     U_1, grad_U_1, lphi_1, lmu_1 = energy_and_grad_U_N(theta_1, model_small)
@@ -2430,7 +2440,9 @@ def run_mile_verifications() -> Dict[str, Any]:
         model_small,
         L_f=4,
     )
-    mclatchie_m1_ok = bool(energy_diff < 1e-13 and grad_diff < 1e-13 and float(acc_mc) > 0.0)
+    mclatchie_m1_ok = bool(
+        sqrtn_scaling_ok and energy_diff < 1e-13 and grad_diff < 1e-13 and float(acc_mc) > 0.0
+    )
 
     cert_z05 = evaluate_pro_certificate(
         z=np.array([0.5]),
