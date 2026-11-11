@@ -819,13 +819,21 @@ def write_experiment_report(
         "(negative values indicate `EFP-GHMC` has lower held-out log-loss):"
     )
     lines.append("")
-    lines.append("| Comparator | Pooled $\\Delta \\mathrm{NLL} \\pm \\mathrm{SE}$ ($n=399$) | C13 $\\Delta \\mathrm{NLL}$ ($n=351$) | C14 $\\Delta \\mathrm{NLL}$ ($n=48$) |")
-    lines.append("| :--- | ---: | ---: | ---: |")
+    lines.append(
+        "| Comparator | Pooled $\\Delta \\mathrm{NLL} \\pm \\mathrm{SE}$ ($n=399$) | C13 $\\Delta \\mathrm{NLL}$ ($n=351$) | C14 $\\Delta \\mathrm{NLL}$ ($n=48$) | Fold 0 | Fold 1 | Fold 2 | Fold 3 | Fold 4 |"
+    )
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for comp, c_stats in s1["contrasts_vs_efp_ghmc"].items():
+        pf_dict = c_stats.get("per_fold", {})
+        pf = [
+            pf_dict.get(f, pf_dict.get(str(f), {})).get("mean_diff", float("nan"))
+            for f in range(5)
+        ]
         lines.append(
             f"| `EFP-GHMC` vs `{comp}` | "
             f"{_fmt(c_stats['mean_diff_pooled'], 4)} ± {_fmt(c_stats['se_diff_pooled'], 4)} | "
-            f"{_fmt(c_stats['mean_diff_c13'], 4)} | {_fmt(c_stats['mean_diff_c14'], 4)} |"
+            f"{_fmt(c_stats['mean_diff_c13'], 4)} | {_fmt(c_stats['mean_diff_c14'], 4)} | "
+            f"{_fmt(pf[0], 4)} | {_fmt(pf[1], 4)} | {_fmt(pf[2], 4)} | {_fmt(pf[3], 4)} | {_fmt(pf[4], 4)} |"
         )
     lines.append("")
 
