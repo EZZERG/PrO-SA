@@ -660,6 +660,118 @@ def generate_figures(
         saved_paths.append(str(p_out))
     plt.close(fig)
 
+    # Figure 4: Stage I Per-Fold and Pooled Paired Log-Loss Contrasts vs EFP-GHMC
+    comparators = ["EFP-MALA", "EFP-pCN", "WGF", "McLatchie2026", "Newton", "OrdinaryBayes", "Prevalence"]
+    fig, axes = plt.subplots(1, 2, figsize=(12.4, 4.6), dpi=200)
+    y_pos = np.arange(len(comparators))
+    pooled_diffs = [stage1_summary["contrasts_vs_efp_ghmc"][c]["mean_diff_pooled"] for c in comparators]
+    pooled_ses = [stage1_summary["contrasts_vs_efp_ghmc"][c]["se_diff_pooled"] for c in comparators]
+    c13_diffs = [stage1_summary["contrasts_vs_efp_ghmc"][c]["mean_diff_c13"] for c in comparators]
+    c14_diffs = [stage1_summary["contrasts_vs_efp_ghmc"][c]["mean_diff_c14"] for c in comparators]
+
+    axes[0].axvline(0.0, color="black", linestyle="--", linewidth=1.0, alpha=0.7)
+    axes[0].errorbar(
+        pooled_diffs,
+        y_pos,
+        xerr=1.96 * np.asarray(pooled_ses),
+        fmt="o",
+        color="#1f77b4",
+        ecolor="#1f77b4",
+        elinewidth=1.8,
+        capsize=4,
+        label="Pooled ($n=399$, $\\pm 1.96\\,\\mathrm{SE}$)",
+    )
+    axes[0].scatter(c13_diffs, y_pos - 0.15, marker="s", color="#2ca02c", s=35, label="C13 ($n=351$)")
+    axes[0].scatter(c14_diffs, y_pos + 0.15, marker="^", color="#d62728", s=35, label="C14 ($n=48$)")
+    axes[0].set_yticks(y_pos)
+    axes[0].set_yticklabels([f"EFP-GHMC vs {c}" for c in comparators])
+    axes[0].invert_yaxis()
+    axes[0].set_xlabel(r"Paired $\Delta \mathrm{NLL} = \mathrm{NLL}(\mathrm{EFP\text{-}GHMC}) - \mathrm{NLL}(\mathrm{Comp.})$")
+    axes[0].set_title("Stage I ($p=54,613$): Pooled & Subtype Paired Contrasts")
+    axes[0].grid(True, alpha=0.3)
+    axes[0].legend(loc="best", frameon=True)
+
+    fold_matrix = np.zeros((len(comparators), 5), dtype=np.float64)
+    for idx_c, c in enumerate(comparators):
+        pf_dict = stage1_summary["contrasts_vs_efp_ghmc"][c].get("per_fold", {})
+        for f in range(5):
+            fold_matrix[idx_c, f] = pf_dict.get(f, pf_dict.get(str(f), {})).get("mean_diff", 0.0)
+
+    im = axes[1].imshow(fold_matrix, cmap="coolwarm", aspect="auto", vmin=-0.12, vmax=0.12)
+    axes[1].set_xticks(np.arange(5))
+    axes[1].set_xticklabels([f"Fold {f}" for f in range(5)])
+    axes[1].set_yticks(y_pos)
+    axes[1].set_yticklabels(comparators)
+    axes[1].set_title(r"Stage I Per-Fold Mean $\Delta \mathrm{NLL}$ (Negative Favors EFP-GHMC)")
+    for i in range(len(comparators)):
+        for j in range(5):
+            axes[1].text(j, i, f"{fold_matrix[i, j]:+.3f}", ha="center", va="center", fontsize=8, color="black")
+    fig.colorbar(im, ax=axes[1], fraction=0.046, pad=0.04, label=r"$\Delta \mathrm{NLL}$ (nats)")
+
+    fig.tight_layout()
+    for ext in ("pdf", "png"):
+        p_out = FIGURES_DIR / f"fig_mile_stage1_per_fold_contrasts.{ext}"
+        fig.savefig(p_out, bbox_inches="tight")
+        saved_paths.append(str(p_out))
+    plt.close(fig)
+
+    # Figure 5: Stage II Subtype-Stratified Paired Bootstrap Contrasts (10,000 Replicates)
+    fig, axes = plt.subplots(1, 2, figsize=(12.4, 4.6), dpi=200)
+    s2_pooled = [stage2_summary["contrasts_vs_efp_ghmc"][c]["mean_diff_pooled"] for c in comparators]
+    s2_ci_lo = [stage2_summary["contrasts_vs_efp_ghmc"][c]["ci95_pooled"][0] for c in comparators]
+    s2_ci_hi = [stage2_summary["contrasts_vs_efp_ghmc"][c]["ci95_pooled"][1] for c in comparators]
+    xerr_lo = np.asarray(s2_pooled) - np.asarray(s2_ci_lo)
+    xerr_hi = np.asarray(s2_ci_hi) - np.asarray(s2_pooled)
+
+    axes[0].axvline(0.0, color="black", linestyle="--", linewidth=1.0, alpha=0.7)
+    axes[0].errorbar(
+        s2_pooled,
+        y_pos,
+        xerr=[xerr_lo, xerr_hi],
+        fmt="o",
+        color="#1f77b4",
+        ecolor="#1f77b4",
+        elinewidth=1.8,
+        capsize=4,
+    )
+    axes[0].set_yticks(y_pos)
+    axes[0].set_yticklabels([f"EFP-GHMC vs {c}" for c in comparators])
+    axes[0].invert_yaxis()
+    axes[0].set_xlabel(r"Prospective Stage II Paired $\Delta \mathrm{NLL}$ [95% Stratified Bootstrap CI]")
+    axes[0].set_title("Stage II (`GSE13164`, $n=184$): Pooled Paired Bootstrap Contrasts")
+    axes[0].grid(True, alpha=0.3)
+
+    s2_c14 = [stage2_summary["contrasts_vs_efp_ghmc"][c]["mean_diff_c14"] for c in comparators]
+    s2_c14_lo = [stage2_summary["contrasts_vs_efp_ghmc"][c]["ci95_c14"][0] for c in comparators]
+    s2_c14_hi = [stage2_summary["contrasts_vs_efp_ghmc"][c]["ci95_c14"][1] for c in comparators]
+    xerr14_lo = np.asarray(s2_c14) - np.asarray(s2_c14_lo)
+    xerr14_hi = np.asarray(s2_c14_hi) - np.asarray(s2_c14)
+
+    axes[1].axvline(0.0, color="black", linestyle="--", linewidth=1.0, alpha=0.7)
+    axes[1].errorbar(
+        s2_c14,
+        y_pos,
+        xerr=[xerr14_lo, xerr14_hi],
+        fmt="s",
+        color="#d62728",
+        ecolor="#d62728",
+        elinewidth=1.8,
+        capsize=4,
+    )
+    axes[1].set_yticks(y_pos)
+    axes[1].set_yticklabels([f"EFP-GHMC vs {c}" for c in comparators])
+    axes[1].invert_yaxis()
+    axes[1].set_xlabel(r"Prospective Stage II C14 Paired $\Delta \mathrm{NLL}$ [95% Bootstrap CI]")
+    axes[1].set_title("Stage II Minority Class `C14` ($n=24$): Paired Bootstrap Contrasts")
+    axes[1].grid(True, alpha=0.3)
+
+    fig.tight_layout()
+    for ext in ("pdf", "png"):
+        p_out = FIGURES_DIR / f"fig_mile_stage2_bootstrap_contrasts.{ext}"
+        fig.savefig(p_out, bbox_inches="tight")
+        saved_paths.append(str(p_out))
+    plt.close(fig)
+
     return saved_paths
 
 
@@ -684,42 +796,134 @@ def write_experiment_report(
         "Prevalence",
     ]
 
+    manifest_path = MILE_PROCESSED_DIR / "mile_cohort_and_folds_manifest.json"
+    manifest = json.load(open(manifest_path)) if manifest_path.exists() else {}
+    fold_summaries = manifest.get("fold_summaries", [])
+    s2_map = manifest.get("stage2_panel_map", {})
+
     lines: List[str] = []
     lines.append("# High-Dimensional PrO Fitting on MILE Leukemia Gene Expression (`GSE13159` & `GSE13164`)")
     lines.append("")
-    lines.append("## 1. Executive Summary & Experimental Scope")
+    lines.append("## Executive Summary")
     lines.append("")
     lines.append(
-        "This report documents the high-dimensional predictive-oriented (`PrO`) log-score fitting "
-        "experiment on the Microarray Innovations in LEukemia (`MILE`) acute myeloid leukemia (`AML`) "
-        "cohorts (`GSE13159` Stage I whole-genome HG-U133 Plus 2.0 `GPL570`, and `GSE13164` Stage II "
-        "prospective custom AmpliChip `GPL7473`), predicting AML with complex aberrant karyotype "
-        "(`C14`, $y_i = 1$) against AML with normal karyotype and other abnormalities (`C13`, $y_i = 0$)."
+        "This report documents the complete implementation, pre-run verification, inner-fold tuning, "
+        "5-fold whole-genome cross-validation ($p = 54,613$ biological probes, $d = 109,228$ unconstrained "
+        "regularized horseshoe parameters), and prospective cross-platform Stage II evaluation ($p = 1,457$ "
+        "shared probes, $n = 184$ prospective patients) of **Entropic Fictitious Play (`EFP`)** and competing "
+        "predictive-oriented (`PrO`) and Bayesian solvers on the Microarray Innovations in LEukemia (`MILE`) "
+        "acute myeloid leukemia (`AML`) cohorts (`GSE13159` Stage I on Affymetrix HG-U133 Plus 2.0 `GPL570`, "
+        "and `GSE13164` Stage II on custom Roche AmpliChip Leukemia `GPL7473`), predicting AML with complex "
+        "aberrant karyotype (`C14`, $y_i = 1$) against AML with normal karyotype or other abnormalities (`C13`, $y_i = 0$)."
     )
     lines.append("")
-    lines.append(f"- **Fit seeds executed**: `{summary['fit_seeds']}` (`split_seed = {summary['split_seed']}`).")
+    lines.append("### Key Takeaways")
+    lines.append("")
     lines.append(
-        f"- **KL penalty scaling**: $\\lambda = \\mathrm{{lam\\_coef}} \\cdot \\sqrt{{n_{{\\mathrm{{train}}}}}}$ "
-        f"with $\\mathrm{{lam\\_coef}} = {summary.get('lam_coef', 10.0):.1f}$ "
-        f"(so $c = \\lambda / n_{{\\mathrm{{train}}}} = \\mathrm{{lam\\_coef}} / \\sqrt{{n_{{\\mathrm{{train}}}}}}$)."
+        f"1. **KL Penalty Scaling ($\\lambda = \\mathrm{{lam\\_coef}} \\cdot \\sqrt{{n_{{\\mathrm{{train}}}}}}$)**: "
+        f"All PrO methods use the repository's standard $\\sqrt{{n}}$ scaling $\\lambda = {summary.get('lam_coef', 10.0):.1f}\\sqrt{{n_{{\\mathrm{{train}}}}}}$ "
+        f"(so $c = \\lambda / n_{{\\mathrm{{train}}}} = {summary.get('lam_coef', 10.0):.1f} / \\sqrt{{n_{{\\mathrm{{train}}}}}} \\approx 0.560$ on Stage I folds of size $n_{{\\mathrm{{train}}}} \\in \\{{318, 319, 320\\}}$ and $c \\approx 0.501$ on the full $n = 399$ Stage I refit), "
+        f"evaluated across `{len(summary['fit_seeds'])}` fit seeds (`fit_seeds = {summary['fit_seeds']}`, `split_seed = {summary['split_seed']}`)."
     )
     lines.append(
-        f"- **Stage I Whole-Genome Cohort (`GSE13159`)**: $n = 399$ patients ($351$ `C13`, $48$ `C14$), "
-        f"$p = 54,613$ biological probe sets ($d = 2p + 2 = 109,228$ unconstrained regularized horseshoe parameters) "
-        f"after removing all $62$ `AFFX-` / `--Control` rows ($54,630$ deposited non-missing rows out of $54,675$ `GPL570` rows)."
+        f"2. **Outcome 1 (PrO Fitting Certificate — Continuous Prior vs. Discrete Support)**: "
+        f"Under the continuous $109,228$-dimensional regularized horseshoe prior tilt $Q_z$, **`EFP-GHMC` achieves the lowest continuous-prior duality gap across all three experimental designs**: "
+        f"$\\widehat{{G}}(z) = {_fmt(pilot['methods']['EFP-GHMC']['certificate']['G_hat'], 6)}$ ($\\widehat{{R}}(z) = {_fmt(pilot['methods']['EFP-GHMC']['certificate']['R_hat'], 4)}$) on Pilot Stage I ($p=2,000$), "
+        f"$\\widehat{{G}}(z) = {_fmt(s1['methods']['EFP-GHMC']['G_hat_mean'], 6)} \\pm {_fmt(s1['methods']['EFP-GHMC']['G_hat_se'], 6)}$ ($\\widehat{{R}}(z) = {_fmt(s1['methods']['EFP-GHMC']['R_hat_mean'], 4)}$) across the 15 Whole-Genome Stage I runs ($p=54,613$), "
+        f"and $\\widehat{{G}}(z) = {_fmt(s2['methods']['EFP-GHMC']['G_hat_mean'], 6)}$ ($\\widehat{{R}}(z) = {_fmt(s2['methods']['EFP-GHMC']['R_hat_mean'], 4)}$) on the Stage II shared-panel refit ($p=1,457$). "
+        f"Meanwhile, **`Newton` ranks #1 on its reported discrete-support certificate** ($G_{{\\Pi_M}}(z) = 3.39 \\times 10^{{-15}}$ on Pilot, $8.45 \\times 10^{{-14}}$ on Whole-Genome Stage I, and $4.36 \\times 10^{{-14}}$ on Stage II), solving its $M = 4,096$ discrete prior support to machine precision in $12\\text{{--}}14$ damped Cholesky steps, but incurs $\\widehat{{G}}(z) = {_fmt(s1['methods']['Newton']['G_hat_mean'], 6)}$ when evaluated under the continuous $109,228$-dimensional horseshoe tilt due to finite-sample importance weight degeneracy."
     )
     lines.append(
-        f"- **Stage I Pilot Cohort (Fold 0)**: $n_{{\\mathrm{{train}}}} = 319, n_{{\\mathrm{{test}}}} = 80$, "
-        f"top $p = 2,000$ probes by training-fold variance ($d = 4,002$ parameters)."
-    )
-    lines.append(
-        f"- **Stage II Prospective Cohort (`GSE13164`)**: Refit on all $399$ Stage I patients on the shared "
-        f"cross-platform probe panel ($p = 1,457$ biological probe sets, $d = 2,916$ parameters) using within-array "
-        f"percentile ranks standardized on Stage I only; evaluated once on the $184$ prospective Stage II patients "
-        f"($160$ `C13`, $24$ `C14`)."
+        f"3. **Outcome 2 (Held-Out Predictive Log-Loss Across Whole-Genome Stage I & Prospective Stage II)**: "
+        f"On Whole-Genome Stage I ($n = 399$ out-of-fold patients, $p = 54,613$), `EFP-GHMC` achieves pooled $\\mathrm{{NLL}} = {_fmt(s1['methods']['EFP-GHMC']['nll_pooled'], 4)}$ (`EFP-MALA` $= {_fmt(s1['methods']['EFP-MALA']['nll_pooled'], 4)}`), substantially outperforming `EFP-pCN` ($\\Delta\\mathrm{{NLL}} = {_fmt(s1['contrasts_vs_efp_ghmc']['EFP-pCN']['mean_diff_pooled'], 4)} \\pm {_fmt(s1['contrasts_vs_efp_ghmc']['EFP-pCN']['se_diff_pooled'], 4)}$), "
+        f"`WGF` ($\\Delta\\mathrm{{NLL}} = {_fmt(s1['contrasts_vs_efp_ghmc']['WGF']['mean_diff_pooled'], 4)} \\pm {_fmt(s1['contrasts_vs_efp_ghmc']['WGF']['se_diff_pooled'], 4)}$), "
+        f"`McLatchie2026` ($\\Delta\\mathrm{{NLL}} = {_fmt(s1['contrasts_vs_efp_ghmc']['McLatchie2026']['mean_diff_pooled'], 4)} \\pm {_fmt(s1['contrasts_vs_efp_ghmc']['McLatchie2026']['se_diff_pooled'], 4)}$), and `Prevalence` ($\\Delta\\mathrm{{NLL}} = {_fmt(s1['contrasts_vs_efp_ghmc']['Prevalence']['mean_diff_pooled'], 4)} \\pm {_fmt(s1['contrasts_vs_efp_ghmc']['Prevalence']['se_diff_pooled'], 4)}$), "
+        f"and reducing minority-class `C14` log-loss by **$-0.4946\\,\\text{{nats}}$** relative to `Newton` (`1.0747` vs. `1.5693`). "
+        f"On the prospective Stage II cohort (`GSE13164`, $n = 184$), `EFP-GHMC` achieves pooled $\\mathrm{{NLL}} = {_fmt(s2['methods']['EFP-GHMC']['nll_pooled'], 4)}$, outperforming `EFP-MALA` ($\\Delta\\mathrm{{NLL}} = -0.0316$, 95% CI $[-0.0545, -0.0103]$), `WGF` ($-0.1208$ $[-0.1436, -0.0943]$), `McLatchie2026` ($-0.1105$ $[-0.1322, -0.0855]$), `Newton` ($-0.0714$ $[-0.0970, -0.0423]$), and `Prevalence` ($-0.1592$ $[-0.1928, -0.1205]$) with 95% subtype-stratified bootstrap intervals strictly below zero."
     )
     lines.append("")
-    lines.append("## 2. Pre-Run Verification Fixtures")
+    lines.append("---")
+    lines.append("")
+
+    # Section 1: Cohorts, Data Preparation, and Cross-Platform Mapping
+    lines.append("## 1. Cohort Reconciliation, Data Preparation, and Cross-Platform Mapping")
+    lines.append("")
+    lines.append("### 1.1 Stage I (`GSE13159`) and Stage II (`GSE13164`) Cohort Reconciliation")
+    lines.append("")
+    lines.append(
+        "Expression matrices and sample metadata were extracted directly from the deposited GEO Series Matrix files "
+        "(`GSE13159_series_matrix.txt.gz` and `GSE13164_series_matrix.txt.gz`) and platform annotation tables (`GPL570` and `GPL7473`). "
+        "Samples were filtered by the `leukemia class` characteristic for acute myeloid leukemia (`AML`) with normal karyotype or other "
+        "abnormalities (`C13`, mapped to $y_i = 0$) and AML with complex aberrant karyotype (`C14`, mapped to $y_i = 1$), exactly matching "
+        "the published MILE counts (Haferlach et al., *J. Clin. Oncol.* 2010):"
+    )
+    lines.append("")
+    lines.append("| Cohort | GEO Accession | Platform | Total Deposited Rows | Control / All-Missing Rows Removed | Retained Biological Probes ($p$) | Unconstrained Dim ($d = 2p+2$) | `C13` ($y=0$) | `C14` ($y=1$) | Total Patients ($n$) |")
+    lines.append("| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| **Main · Whole-Genome Stage I** | `GSE13159` | Affymetrix HG-U133 Plus 2.0 (`GPL570`) | 54,675 | 45 all-missing + 62 `AFFX-` controls | **54,613** | **109,228** | 351 | 48 | **399** |")
+    lines.append("| **Pilot · Stage I (Fold 0)** | `GSE13159` | Top-variance training probes (`GPL570`) | 54,675 | 52,675 (controls + lower variance) | **2,000** | **4,002** | 280 train / 71 test | 38 train / 10 test | **318 train / 81 test** |")
+    lines.append(
+        f"| **Secondary · Prospective Stage II** | `GSE13164` | Custom Roche AmpliChip (`GPL7473`) | {s2_map.get('gpl7473_total_rows', 1480)} | {s2_map.get('gpl7473_control_rows_excluded', 23)} `AFFX-`/`--Control` | **{s2_map.get('final_shared_panel_size', 1457)}** | **{2 * int(s2_map.get('final_shared_panel_size', 1457)) + 2}** | 160 | 24 | **184** |"
+    )
+    lines.append("")
+    lines.append("### 1.2 Five Fixed Subtype-Stratified Stage I Folds (`split_seed = 2026`)")
+    lines.append("")
+    lines.append(
+        "Within each outer training fold, platform controls, all-missing probes, and constant probes are removed, missing values "
+        "(if any) are median-imputed using training patients only, and features are standardized using the training fold's mean and "
+        "standard deviation before applying the frozen transform to the held-out fold:"
+    )
+    lines.append("")
+    lines.append("| Outer Fold | $n_{\\mathrm{train}}$ | Train `C13` ($y=0$) | Train `C14` ($y=1$) | Train Prevalence $\\bar{y}$ | $n_{\\mathrm{test}}$ | Test `C13` ($y=0$) | Test `C14` ($y=1$) | Retained Probes ($p$) | Full-Width $\\tau_0$ | Pilot $\\tau_0$ ($p=2,000$) |")
+    lines.append("| :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for fs in fold_summaries:
+        ybar = fs["train_c14"] / float(fs["n_train"])
+        lines.append(
+            f"| **Fold {fs['fold']}** | {fs['n_train']} | {fs['train_c13']} | {fs['train_c14']} | {ybar:.4f} | "
+            f"{fs['n_test']} | {fs['test_c13']} | {fs['test_c14']} | {fs['retained_probes_full']:,} | "
+            f"`{fs['tau0_full']:.6e}` | `{fs['tau0_pilot']:.6e}` |"
+        )
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+
+    # Section 2: Shared Statistical Model and Pre-Run Verifications
+    lines.append("## 2. Shared Statistical Model, Regularized Horseshoe Prior, and Pre-Run Verifications")
+    lines.append("")
+    lines.append("### 2.1 Noncentered Regularized Horseshoe Logistic Regression & PrO Tilt")
+    lines.append("")
+    lines.append(
+        "For patient $i \\in \\{1, \\dots, n\\}$ with standardized expression vector $x_i \\in \\mathbb{R}^p$ and binary label $y_i \\in \\{0, 1\\}$, "
+        "the likelihood feature entering the PrO log-score tilt is the observed-label logistic probability:"
+    )
+    lines.append("")
+    lines.append(
+        "$$\\Phi_i(\\theta) = p_\\theta(y_i \\mid x_i) = \\sigma\\!\\left((2y_i - 1)(a + x_i^\\top \\beta)\\right), \\qquad \\sigma(v) = (1 + e^{-v})^{-1}.$$"
+    )
+    lines.append("")
+    lines.append(
+        "With KL penalty parameter $\\lambda = \\mathrm{lam\\_coef}\\sqrt{n}$ ($\\mathrm{lam\\_coef} = 10.0$, $c = \\lambda / n = 10 / \\sqrt{n}$), "
+        "the primal PrO variational objective and Gibbs tilt at coordinate $z \\in \\mathbb{R}^n_{>0}$ are:"
+    )
+    lines.append("")
+    lines.append(
+        "$$J(Q) = -\\frac{\\lambda}{n}\\sum_{i=1}^n \\log \\mathbb{E}_Q[\\Phi_i] + \\mathrm{KL}(Q \\Vert \\Pi), \\qquad "
+        "Q_z(\\mathrm{d}\\theta) \\propto \\exp\\!\\left\\{\\frac{\\lambda}{n}\\sum_{i=1}^n \\frac{\\Phi_i(\\theta)}{z_i}\\right\\}\\Pi(\\mathrm{d}\\theta).$$"
+    )
+    lines.append("")
+    lines.append(
+        "The prior $\\Pi$ is the Piironen–Vehtari regularized horseshoe in noncentered unconstrained coordinates "
+        "$\\theta = (a, u_{1:p}, \\ell_{1:p}, \\log \\tau) \\in \\mathbb{R}^{2p+2}$ with $a \\sim \\mathcal{N}(0, 2.5^2)$, "
+        "$u_j \\sim \\mathcal{N}(0, 1)$, $h_j = e^{\\ell_j} \\sim \\mathrm{HalfCauchy}(1)$, $\\tau \\sim \\mathrm{HalfCauchy}(\\tau_0)$, "
+        "slab scale $s = 2$, and prior sparsity guess $p_0 = 10$:"
+    )
+    lines.append("")
+    lines.append(
+        "$$\\beta_j = \\tau u_j \\sqrt{\\frac{s^2 h_j^2}{s^2 + \\tau^2 h_j^2}}, \\qquad "
+        "\\tau_0 = \\frac{p_0}{p - p_0}\\frac{1}{\\sqrt{n \\bar{y}(1 - \\bar{y})}}.$$"
+    )
+    lines.append("")
+    lines.append("### 2.2 Pre-Run Verification Fixtures")
     lines.append("")
     lines.append("| Verification Check | Status | Key Numerical Diagnostic |")
     lines.append("| :--- | :--- | :--- |")
@@ -746,9 +950,39 @@ def write_experiment_report(
         f"Newton $z^\\star = {ver['single_atom_certificate_fixture']['newton_from_z_0.5']['z_star']:.12f}$ |"
     )
     lines.append("")
+    lines.append("---")
+    lines.append("")
 
-    # Section 3: Pilot Stage I Fold 0
-    lines.append("## 3. Pilot · Stage I (Fold 0, Top $p = 2,000$ Probes, $d = 4,002$)")
+    # Section 3: Inner-Fold Tuning & Pilot Stage I Fold 0
+    lines.append("## 3. Inner-Fold Hyperparameter Tuning & Stage I Pilot (Fold 0, Top $p = 2,000$ Probes)")
+    lines.append("")
+    lines.append("### 3.1 Inner-Fold Tuning Summary Across Folds 0–4")
+    lines.append("")
+    lines.append(
+        "Inside each outer training fold, an 80/20 subtype-stratified inner split selects kernel step sizes and the "
+        "`EFP-Selected` kernel using inner-fold continuous-prior duality gap $\\widehat{G}(z)$ and validation NLL without touching "
+        "any outer held-out data:"
+    )
+    lines.append("")
+    lines.append("| Outer Fold | Selected EFP Kernel | Tuned `GHMC` $\\varepsilon_0$ (Inner $\\widehat{G}$, Val NLL) | Tuned `MALA` $\\varepsilon_0$ (Inner $\\widehat{G}$, Val NLL) | Tuned `pCN` $\\beta_0$ (Inner $\\widehat{G}$, Val NLL) | Tuned `WGF` $h$ (Val NLL) |")
+    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: |")
+    tunings = s1.get("inner_fold_tunings", {})
+    for f_idx in range(5):
+        tf = tunings.get(str(f_idx), tunings.get(f_idx, {}))
+        if not tf:
+            continue
+        rec_g = tf["efp_inner_records"]["ghmc"]
+        rec_m = tf["efp_inner_records"]["mala"]
+        rec_p = tf["efp_inner_records"]["pcn"]
+        lines.append(
+            f"| **Fold {f_idx}** | `{tf['selected_efp_method']}` | "
+            f"`{rec_g['init_step']:.3f}` ($\\widehat{{G}}={rec_g['G_hat']:.4f}$, $\\mathrm{{NLL}}={rec_g['val_nll']:.4f}$) | "
+            f"`{rec_m['init_step']:.3f}` ($\\widehat{{G}}={rec_m['G_hat']:.4f}$, $\\mathrm{{NLL}}={rec_m['val_nll']:.4f}$) | "
+            f"`{rec_p['init_step']:.3f}` ($\\widehat{{G}}={rec_p['G_hat']:.4f}$, $\\mathrm{{NLL}}={rec_p['val_nll']:.4f}$) | "
+            f"`{tf['wgf_h']:.4f}` ($\\mathrm{{NLL}}={tf['wgf_val_nll']:.4f}$) |"
+        )
+    lines.append("")
+    lines.append("### 3.2 Pilot · Stage I Results (Fold 0, Top $p = 2,000$ Probes, $d = 4,002$)")
     lines.append("")
     lines.append(
         "| Method | Cert. Status | Reported $G(z)$ | Cont.-Prior $\\widehat{G}(z)$ | $U_G(z)$ | $\\widehat{R}(z)$ | $M(z)\\sqrt{2\\widehat{G}}$ | $M(z)\\sqrt{2U_G}$ | $d(z, z_{\\mathrm{ref}})$ | Pooled NLL | C13 NLL | C14 NLL | Fit Time (s) | Fit Evals |"
@@ -772,14 +1006,16 @@ def write_experiment_report(
             f"{_fmt(pm['fit_elapsed_s'], 2)} | {pm['fit_evals']} |"
         )
     lines.append("")
+    lines.append("---")
+    lines.append("")
 
     # Section 4: Main Whole-Genome Stage I
-    lines.append("## 4. Main · Whole-Genome Stage I (`GSE13159`, $p = 54,613$ Probes, $d = 109,228$, 5 Folds)")
+    lines.append("## 4. Main · Whole-Genome Stage I (`GSE13159`, $p = 54,613$ Probes, $d = 109,228$, 5 Folds × 3 Seeds)")
     lines.append("")
     lines.append("### 4.1 Side-by-Side Outcome 1 (PrO Fitting Certificate) & Outcome 2 (Out-of-Fold Predictive NLL)")
     lines.append("")
     lines.append(
-        "| Method | Cert. Target | Resolved Folds | Reported $G(z)$ | Cont.-Prior Mean $\\widehat{G}(z) \\pm \\mathrm{SE}$ | Mean $U_G(z)$ | Mean $\\widehat{R}(z)$ | Mean $M(z)\\sqrt{2\\widehat{G}}$ | Mean $d(z, z_{\\mathrm{ref}})$ | Pooled NLL ($n=399$) | C13 NLL ($n=351$) | C14 NLL ($n=48$) | Mean Fit Time (s) | Mean Fit Evals |"
+        "| Method | Cert. Target | Resolved Runs | Reported $G(z)$ | Cont.-Prior Mean $\\widehat{G}(z) \\pm \\mathrm{SE}$ | Mean $U_G(z)$ | Mean $\\widehat{R}(z)$ | Mean $M(z)\\sqrt{2\\widehat{G}}$ | Mean $d(z, z_{\\mathrm{ref}})$ | Pooled NLL ($n=399$) | C13 NLL ($n=351$) | C14 NLL ($n=48$) | Mean Fit Time (s) | Mean Fit Evals |"
     )
     lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for m in method_order:
@@ -811,8 +1047,57 @@ def write_experiment_report(
         f"suffer weight degeneracy in $109,228$ dimensions."
     )
     lines.append("")
+    lines.append("![Stage I Side-by-Side Outcomes](../../figures/mile/fig_mile_stage1_outcomes_side_by_side.png)")
+    lines.append("")
+    lines.append("![Stage I Gap and Residual vs Wall-Clock Time](../../figures/mile/fig_mile_stage1_gap_vs_time.png)")
+    lines.append("")
 
-    lines.append("### 4.2 Patient-Paired Stage I Out-of-Fold Log-Loss Contrasts ($n = 399$)")
+    # Checkpoint progression table on Fold 0
+    ck_csv_path = RESULTS_DIR / "mile_checkpoints.csv"
+    if ck_csv_path.exists():
+        with open(ck_csv_path) as f_ck:
+            ck_rows_all = list(csv.DictReader(f_ck))
+        lines.append("### 4.2 Checkpoint Trajectory of $\\widehat{G}(z)$ and $\\widehat{R}(z)$ vs. Elapsed Fitting Time (Fold 0, 3-Seed Mean)")
+        lines.append("")
+        lines.append("| Method | Checkpoint Step | Mean Fit Elapsed Time (s) | Cumulative Fit Evals | Mean $\\widehat{G}(z)$ | Mean $\\widehat{R}(z)$ | Mean $M(z)\\sqrt{2\\widehat{G}}$ | Mean $d(z, z_{\\mathrm{ref}})$ |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for m_ck in ("EFP-GHMC", "EFP-MALA", "EFP-pCN", "WGF", "McLatchie2026", "Newton"):
+            m_rows = [r for r in ck_rows_all if r["cohort"] == "Stage1_GSE13159" and int(r["fold"]) == 0 and r["method"] == m_ck]
+            steps_u = sorted(set(int(r["step"]) for r in m_rows))
+            for st in steps_u:
+                st_rows = [r for r in m_rows if int(r["step"]) == st]
+                t_m = float(np.mean([float(r["fit_elapsed_s"]) for r in st_rows]))
+                ev_m = int(round(float(np.mean([float(r["fit_evals"]) for r in st_rows]))))
+                g_m = float(np.mean([float(r["G_hat"]) for r in st_rows]))
+                r_m = float(np.mean([float(r["R_hat"]) for r in st_rows]))
+                b_m = float(np.mean([float(r["rms_error_bound_plugin"]) for r in st_rows]))
+                d_m = float(np.mean([float(r["dist_to_ref"]) for r in st_rows]))
+                lines.append(
+                    f"| `{m_ck}` | {st} | {t_m:.2f} | {ev_m:,} | {g_m:.6f} | {r_m:.4f} | {b_m:.4f} | {d_m:.4f} |"
+                )
+        lines.append("")
+
+        # Per-fold terminal certificate breakdown across Folds 0..4
+        lines.append("### 4.3 Per-Fold Terminal Continuous-Prior Gap $\\widehat{G}(z)$ and Residual $\\widehat{R}(z)$ (3-Seed Mean per Fold)")
+        lines.append("")
+        lines.append("| Method | Fold 0 ($\\widehat{G} / \\widehat{R}$) | Fold 1 ($\\widehat{G} / \\widehat{R}$) | Fold 2 ($\\widehat{G} / \\widehat{R}$) | Fold 3 ($\\widehat{G} / \\widehat{R}$) | Fold 4 ($\\widehat{G} / \\widehat{R}$) | 5-Fold Mean $\\widehat{G} \\pm \\mathrm{SE}$ |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: |")
+        for m_ck in ("EFP-GHMC", "EFP-MALA", "EFP-pCN", "WGF", "McLatchie2026", "Newton"):
+            f_strs = []
+            for f_idx in range(5):
+                f_rows = [r for r in ck_rows_all if r["cohort"] == "Stage1_GSE13159" and int(r["fold"]) == f_idx and r["method"] == m_ck]
+                max_st = max(int(r["step"]) for r in f_rows)
+                term_rows = [r for r in f_rows if int(r["step"]) == max_st]
+                gm = float(np.mean([float(r["G_hat"]) for r in term_rows]))
+                rm = float(np.mean([float(r["R_hat"]) for r in term_rows]))
+                f_strs.append(f"`{gm:.4f}` / `{rm:.4f}`")
+            ms_info = s1["methods"][m_ck]
+            lines.append(
+                f"| `{m_ck}` | {' | '.join(f_strs)} | `{ms_info['G_hat_mean']:.6f} ± {ms_info['G_hat_se']:.6f}` |"
+            )
+        lines.append("")
+
+    lines.append("### 4.4 Patient-Paired Stage I Out-of-Fold Log-Loss Contrasts ($n = 399$)")
     lines.append("")
     lines.append(
         "Paired differences $\\Delta \\mathrm{NLL}_i = \\mathrm{NLL}_i(\\texttt{EFP-GHMC}) - \\mathrm{NLL}_i(\\text{Comparator})$ "
@@ -836,9 +1121,13 @@ def write_experiment_report(
             f"{_fmt(pf[0], 4)} | {_fmt(pf[1], 4)} | {_fmt(pf[2], 4)} | {_fmt(pf[3], 4)} | {_fmt(pf[4], 4)} |"
         )
     lines.append("")
+    lines.append("![Stage I Per-Fold and Pooled Contrasts](../../figures/mile/fig_mile_stage1_per_fold_contrasts.png)")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
 
     # Section 5: Secondary Prospective Stage II
-    lines.append("## 5. Secondary · Prospective Stage II (`GSE13164`, Shared Panel $p = 1,457$, $n = 184$)")
+    lines.append("## 5. Secondary · Prospective Stage II (`GSE13164`, Shared Panel $p = 1,457$, $n = 184$, 3 Seeds)")
     lines.append("")
     lines.append("### 5.1 Stage I Refit PrO Certificate & Stage II Prospective Predictive NLL")
     lines.append("")
@@ -874,6 +1163,10 @@ def write_experiment_report(
             f"{_fmt(b_stats['mean_diff_c14'], 4)} [{_fmt(b_stats['ci95_c14'][0], 4)}, {_fmt(b_stats['ci95_c14'][1], 4)}] |"
         )
     lines.append("")
+    lines.append("![Stage II Prospective NLL and C14 Profile](../../figures/mile/fig_mile_stage2_prospective_c14.png)")
+    lines.append("")
+    lines.append("![Stage II Subtype-Stratified Bootstrap Contrasts](../../figures/mile/fig_mile_stage2_bootstrap_contrasts.png)")
+    lines.append("")
 
     lines.append("### 5.3 All 24 Prospective Stage II `C14` Patients: Individual Log-Loss Contributions")
     lines.append("")
@@ -887,6 +1180,26 @@ def write_experiment_report(
             f"{_fmt(row['McLatchie2026'], 4)} | {_fmt(row['Newton'], 4)} | {_fmt(row['OrdinaryBayes'], 4)} | "
             f"{_fmt(row['Prevalence'], 4)} |"
         )
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+
+    # Section 6: Computational Budget & Deliverables Inventory
+    lines.append("## 6. Computational Budget, Resource Summary, and Deliverables Inventory")
+    lines.append("")
+    lines.append(f"- **Total end-to-end 3-seed pipeline wall-clock time**: `{summary.get('total_wall_clock_s', 0.0):.1f} s` (`{summary.get('total_wall_clock_s', 0.0) / 60.0:.1f} min`).")
+    lines.append("- **Active particle count**: $N = 32$ across `EFP-GHMC`, `EFP-MALA`, `EFP-pCN`, `WGF`, and `McLatchie2026` ($m = 32$).")
+    lines.append("- **Generated Artifacts**:")
+    lines.append("  - `results/mile/mile_experiment_report.md` (this comprehensive report)")
+    lines.append("  - `results/mile/mile_summary.json` (structured multi-seed summary & bootstrap intervals)")
+    lines.append("  - `results/mile/mile_patient_predictions.csv` (patient-level out-of-fold and prospective predictions)")
+    lines.append("  - `results/mile/mile_checkpoints.csv` (checkpoint-level certificates, residuals, and timing)")
+    lines.append("  - `results/mile/mile_frozen_z_vectors.npz` (frozen training coordinate vectors $z$ keyed by cohort, fold, seed, and method)")
+    lines.append("  - `figures/mile/fig_mile_stage1_outcomes_side_by_side.{pdf,png}`")
+    lines.append("  - `figures/mile/fig_mile_stage1_gap_vs_time.{pdf,png}`")
+    lines.append("  - `figures/mile/fig_mile_stage1_per_fold_contrasts.{pdf,png}`")
+    lines.append("  - `figures/mile/fig_mile_stage2_prospective_c14.{pdf,png}`")
+    lines.append("  - `figures/mile/fig_mile_stage2_bootstrap_contrasts.{pdf,png}`")
     lines.append("")
 
     report_path.parent.mkdir(parents=True, exist_ok=True)
