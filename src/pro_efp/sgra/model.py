@@ -324,6 +324,51 @@ class SgrAResolveModel:
             chi2_cp / float(self.n_cp_train),
         )
 
+    def ell_train_analytical_max(self) -> np.ndarray:
+        """Return exact analytical per-observation log-likelihood maxima ell_{i,max} (n_train,)."""
+        amp_max = np.asarray(self.tr_amp_log_norm, dtype=np.float64)
+        cp_max = np.asarray(self.tr_cp_kappa - self.tr_cp_norm_const, dtype=np.float64)
+        return np.concatenate([amp_max, cp_max], axis=0)
+
+    def observables_batch(
+        self, xi_batch: jnp.ndarray, split: str = "train"
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Compute model visibility amplitudes (B, n_amp) in Jy and model closure phases (B, n_cp) in rad."""
+        img_flat = self.sky_images_batch(xi_batch).reshape(xi_batch.shape[0], DIM_K)
+        if split == "train":
+            f_cat_t = self.F_cat_train_T
+            n_u = self.n_uniq_train
+            amp_idx = self.tr_amp_idx
+            i1, s1 = self.tr_cp_i1, self.tr_cp_s1
+            i2, s2 = self.tr_cp_i2, self.tr_cp_s2
+            i3, s3 = self.tr_cp_i3, self.tr_cp_s3
+        elif split == "test":
+            f_cat_t = self.F_cat_test_T
+            n_u = self.n_uniq_test
+            amp_idx = self.te_amp_idx
+            i1, s1 = self.te_cp_i1, self.te_cp_s1
+            i2, s2 = self.te_cp_i2, self.te_cp_s2
+            i3, s3 = self.te_cp_i3, self.te_cp_s3
+        else:
+            raise ValueError(f"Unknown split: {split}")
+
+        vis_cat = jnp.matmul(img_flat, f_cat_t, precision=jax.lax.Precision.HIGHEST)
+        vr = vis_cat[:, :n_u]
+        vi = vis_cat[:, n_u:]
+        va_r = vr[:, amp_idx]
+        va_i = vi[:, amp_idx]
+        mod_amp = jnp.sqrt(va_r * va_r + va_i * va_i + self.amp_eps_sq)
+
+        x1, y1 = vr[:, i1], vi[:, i1] * s1[None, :]
+        x2, y2 = vr[:, i2], vi[:, i2] * s2[None, :]
+        x3, y3 = vr[:, i3], vi[:, i3] * s3[None, :]
+        x12 = x1 * x2 - y1 * y2
+        y12 = x1 * y2 + y1 * x2
+        b_re = x12 * x3 - y12 * y3
+        b_im = x12 * y3 + y12 * x3
+        mod_cp = jnp.arctan2(b_im, b_re)
+        return mod_amp, mod_cp
+
     # ------------------------------------------------------------------
     # Zero-redundant-pass tilt potential & gradient primitives (§2.4, §5.1)
     # ------------------------------------------------------------------

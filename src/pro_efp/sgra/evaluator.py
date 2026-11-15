@@ -79,6 +79,15 @@ def fit_block_eigenspace_metric(
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fit Huber-centered 473 x 473 low-frequency eigenspace + 1,831 high-frequency diagonal metric."""
     g_arr = np.asarray(g_samples, dtype=np.float64)
+    finite_rows = np.all(np.isfinite(g_arr), axis=1)
+    if not np.any(finite_rows):
+        return (
+            np.eye(K_LOW, dtype=np.float64),
+            np.zeros(K_LOW, dtype=np.float64),
+            np.zeros(K_HIGH, dtype=np.float64),
+        )
+    if not np.all(finite_rows):
+        g_arr = g_arr[finite_rows]
     g_med = np.median(g_arr, axis=0)
     dg = g_arr - g_med[None, :]
     norms = np.linalg.norm(dg, axis=1)
@@ -217,20 +226,23 @@ def estimate_log_z_bar_and_ss(
         log_z_ss += dz_ss
 
         dz_rev = -float(logsumexp(-u_rev) - log_n)
-        lo = min(dz_ss, dz_rev) - 5.0
-        hi = max(dz_ss, dz_rev) + 5.0
-
-        def _bar_obj(c_val: float) -> float:
-            x_f = np.clip(c_val - u_fwd, -500.0, 500.0)
-            x_r = np.clip(u_rev - c_val, -500.0, 500.0)
-            s_f = float(np.sum(1.0 / (1.0 + np.exp(x_f))))
-            s_r = float(np.sum(1.0 / (1.0 + np.exp(x_r))))
-            return s_f - s_r
-
-        try:
-            dz_bar = float(brentq(_bar_obj, lo, hi, xtol=1e-12, maxiter=100))
-        except ValueError:
+        if not (math.isfinite(dz_ss) and math.isfinite(dz_rev)):
             dz_bar = dz_ss
+        else:
+            lo = min(dz_ss, dz_rev) - 5.0
+            hi = max(dz_ss, dz_rev) + 5.0
+
+            def _bar_obj(c_val: float) -> float:
+                x_f = np.clip(c_val - u_fwd, -500.0, 500.0)
+                x_r = np.clip(u_rev - c_val, -500.0, 500.0)
+                s_f = float(np.sum(1.0 / (1.0 + np.exp(x_f))))
+                s_r = float(np.sum(1.0 / (1.0 + np.exp(x_r))))
+                return s_f - s_r
+
+            try:
+                dz_bar = float(brentq(_bar_obj, lo, hi, xtol=1e-10, rtol=1e-10, maxiter=500))
+            except (ValueError, RuntimeError):
+                dz_bar = dz_ss
         log_z_bar += dz_bar
 
     return log_z_bar, log_z_ss
@@ -314,13 +326,21 @@ def _get_compiled_nrpt_kernels(
         q_low: jnp.ndarray,
         lam_low: jnp.ndarray,
         var_high: jnp.ndarray,
+        u8_ref_low: jnp.ndarray,
+        top8_ref_sd: jnp.ndarray,
         aux_param: jnp.ndarray,
     ):
         rk = jax.random.fold_in(base_key, round_idx)
         k_ref, k_vel, k_mh, k_sw = jax.random.split(rk, 4)
 
-        # 1. Exact i.i.d. regeneration at beta_0 = 0 from Pi_ref = N(xi_ref, I_k)
-        xi_0 = xi_ref[None, :] + jax.random.normal(k_ref, (n_ladders, k_dim), dtype=jnp.float64)
+        tau8_m1 = (1.0 / (top8_ref_sd * top8_ref_sd)) - 1.0
+        log_det_half = 8.0 * jnp.log(top8_ref_sd)
+
+        # 1. Exact i.i.d. regeneration at beta_0 = 0 from Pi_ref = N(xi_ref, I_k + (sd^2 - 1) U_8 U_8^T)
+        z_ref0 = jax.random.normal(k_ref, (n_ladders, k_dim), dtype=jnp.float64)
+        proj_z0 = z_ref0[:, idx_low_j] @ u8_ref_low
+        z_ref0 = z_ref0.at[:, idx_low_j].add((top8_ref_sd - 1.0) * (proj_z0 @ u8_ref_low.T))
+        xi_0 = xi_ref[None, :] + z_ref0
         u_0, g_0, ell_0 = _eval_ug(xi_0, aux_param)
         bad_0 = (~jnp.isfinite(u_0)) | jnp.any(~jnp.isfinite(g_0), axis=1)
         u_0 = jnp.where(bad_0, jnp.float64(1e12), u_0)
@@ -349,8 +369,8 @@ def _get_compiled_nrpt_kernels(
         cos_l, sin_l = jnp.cos(ang_low_f), jnp.sin(ang_low_f)
         cos_h, sin_h = jnp.cos(ang_high_f), jnp.sin(ang_high_f)
 
-        kick_l = jnp.broadcast_to(
-            (0.5 * eps_vec[:, None] * b_pos[:, None] * om_low_m)[None, :, :],
+        kick_l_unit = jnp.broadcast_to(
+            (0.5 * eps_vec[:, None] * om_low_m)[None, :, :],
             (n_ladders, m_rep, K_LOW),
         ).reshape(n_mcmc, K_LOW)
         kick_h = jnp.broadcast_to(
@@ -358,6 +378,8 @@ def _get_compiled_nrpt_kernels(
             (n_ladders, m_rep, K_HIGH),
         ).reshape(n_mcmc, K_HIGH)
         b_flat = jnp.broadcast_to(b_pos[None, :], (n_ladders, m_rep)).reshape(n_mcmc)
+        one_m_b_tau = (1.0 - b_flat) * tau8_m1
+        xi_ref_low = xi_ref[idx_low_j]
 
         xi_m_curr = xi_all[:, 1:, :].reshape(n_mcmc, k_dim)
         u_m_curr = u_all[:, 1:].reshape(n_mcmc)
@@ -370,11 +392,20 @@ def _get_compiled_nrpt_kernels(
         u_eig_0 = vu_0[:, :K_LOW]
         u_high_0 = vu_0[:, K_LOW:]
 
+        def _ref_corr_grad_low(xl_batch: jnp.ndarray) -> jnp.ndarray:
+            proj = (xl_batch - xi_ref_low[None, :]) @ u8_ref_low
+            return (one_m_b_tau[:, None] * proj) @ u8_ref_low.T
+
+        def _ref_corr_pot(xl_batch: jnp.ndarray) -> jnp.ndarray:
+            proj = (xl_batch - xi_ref_low[None, :]) @ u8_ref_low
+            return 0.5 * one_m_b_tau * jnp.sum(proj * proj, axis=1)
+
         def lf_body(carry, _):
-            ye, ue, yh, uh, g_c, _, _ = carry
-            ge = g_c[:, idx_low_j] @ q_low
+            ye, ue, yh, uh, xl_c, g_c, _, _ = carry
+            g_low_tot = b_flat[:, None] * g_c[:, idx_low_j] + _ref_corr_grad_low(xl_c)
+            ge = g_low_tot @ q_low
             gh = g_c[:, idx_high_j]
-            ue_h = ue - kick_l * ge
+            ue_h = ue - kick_l_unit * ge
             uh_h = uh - kick_h * gh
 
             ye_n = cos_l * ye + sin_l * ue_h
@@ -387,29 +418,31 @@ def _get_compiled_nrpt_kernels(
             x_n = jnp.concatenate([xl_n, xh_n], axis=1)[:, inv_perm_j]
             u_n, g_n, ell_n = _eval_ug(x_n, aux_param)
 
-            ge_n = g_n[:, idx_low_j] @ q_low
+            g_low_tot_n = b_flat[:, None] * g_n[:, idx_low_j] + _ref_corr_grad_low(xl_n)
+            ge_n = g_low_tot_n @ q_low
             gh_n = g_n[:, idx_high_j]
-            ue_n = ue_r - kick_l * ge_n
+            ue_n = ue_r - kick_l_unit * ge_n
             uh_n = uh_r - kick_h * gh_n
-            return (ye_n, ue_n, yh_n, uh_n, g_n, u_n, ell_n), None
+            return (ye_n, ue_n, yh_n, uh_n, xl_n, g_n, u_n, ell_n), None
 
-        (ye_p, ue_p, yh_p, uh_p, g_m_prop, u_m_prop, ell_m_prop), _ = jax.lax.scan(
+        xl_0 = xi_m_curr[:, idx_low_j]
+        (ye_p, ue_p, yh_p, uh_p, xl_p, g_m_prop, u_m_prop, ell_m_prop), _ = jax.lax.scan(
             lf_body,
-            (y_eig_0, u_eig_0, y_high_0, u_high_0, g_m_curr, u_m_curr, ell_m_curr),
+            (y_eig_0, u_eig_0, y_high_0, u_high_0, xl_0, g_m_curr, u_m_curr, ell_m_curr),
             None,
             length=l_eval,
         )
-        xi_m_prop = jnp.concatenate([c_low_f + ye_p @ q_low.T, c_high_f + yh_p], axis=1)[
-            :, inv_perm_j
-        ]
+        xi_m_prop = jnp.concatenate([xl_p, c_high_f + yh_p], axis=1)[:, inv_perm_j]
 
         h_curr = (
             b_flat * u_m_curr
+            + _ref_corr_pot(xl_0)
             + 0.5 * (jnp.sum(y_eig_0 * y_eig_0, axis=1) + jnp.sum(y_high_0 * y_high_0, axis=1))
             + 0.5 * (jnp.sum(u_eig_0 * u_eig_0, axis=1) + jnp.sum(u_high_0 * u_high_0, axis=1))
         )
         h_prop = (
             b_flat * u_m_prop
+            + _ref_corr_pot(xl_p)
             + 0.5 * (jnp.sum(ye_p * ye_p, axis=1) + jnp.sum(yh_p * yh_p, axis=1))
             + 0.5 * (jnp.sum(ue_p * ue_p, axis=1) + jnp.sum(uh_p * uh_p, axis=1))
         )
@@ -437,9 +470,18 @@ def _get_compiled_nrpt_kernels(
         ell_full = jnp.concatenate([ell_0[:, None, :], ell_m_next], axis=1)
         dir_full = jnp.concatenate([dir_0[:, None], dir_tag[:, 1:]], axis=1)
 
-        # 3. Scalar tilt difference Delta_psi(xi) = log pi(xi) - U(xi) - log pi_ref(xi) (tau_ref = I_k)
+        # 3. Exact normalized tilt difference Delta_psi(xi) = log pi_0(xi) - U(xi) - log pi_ref(xi)
         ref_norm2_half = 0.5 * jnp.sum(xi_ref * xi_ref)
-        dpsi = -jnp.einsum("lmk,k->lm", xi_full, xi_ref) + ref_norm2_half - u_full
+        diff_full_low = xi_full[:, :, idx_low_j] - xi_ref_low[None, None, :]
+        proj_full = jnp.einsum("lmj,jr->lmr", diff_full_low, u8_ref_low)
+        quad_u8 = jnp.sum(proj_full * proj_full, axis=-1)
+        dpsi = (
+            -jnp.einsum("lmk,k->lm", xi_full, xi_ref)
+            + ref_norm2_half
+            + 0.5 * tau8_m1 * quad_u8
+            + log_det_half
+            - u_full
+        )
 
         # 4. Deterministic Even-Odd (DEO) Swaps
         db_vec = betas[1:] - betas[:-1]
@@ -498,6 +540,8 @@ def _get_compiled_nrpt_kernels(
         q_low: jnp.ndarray,
         lam_low: jnp.ndarray,
         var_high: jnp.ndarray,
+        u8_ref_low: jnp.ndarray,
+        top8_ref_sd: jnp.ndarray,
         aux_param: jnp.ndarray,
     ):
         def body(carry, off):
@@ -517,6 +561,8 @@ def _get_compiled_nrpt_kernels(
                 q_low,
                 lam_low,
                 var_high,
+                u8_ref_low,
+                top8_ref_sd,
                 aux_param,
             )
             da_n = jax.vmap(
@@ -546,6 +592,8 @@ def _get_compiled_nrpt_kernels(
         q_low: jnp.ndarray,
         lam_low: jnp.ndarray,
         var_high: jnp.ndarray,
+        u8_ref_low: jnp.ndarray,
+        top8_ref_sd: jnp.ndarray,
         aux_param: jnp.ndarray,
     ):
         def body(carry, off):
@@ -573,6 +621,8 @@ def _get_compiled_nrpt_kernels(
                 q_low,
                 lam_low,
                 var_high,
+                u8_ref_low,
+                top8_ref_sd,
                 aux_param,
             )
             xi_top = x_n[:, -1, :]
@@ -633,11 +683,13 @@ def _run_nrpt_pass(
     l_eval: int = 4,
     n_cohorts: int = 2,
     c_per_cohort: int = 8,
+    top8_ref_sd: float = 1.0,
+    u8_ref_low: np.ndarray | None = None,
     eval_seed: int = 12345,
 ) -> Dict[str, Any]:
     """Execute one full NRPT-pHMC pass with fixed deterministic DEO round counts."""
     t0 = time.perf_counter()
-    n_ladders = n_cohorts * c_per_cohort  # 16
+    n_ladders = n_cohorts * c_per_cohort
     init_jit, warm_jit, ret_jit = _get_compiled_nrpt_kernels(
         model, mode, n_ladders=n_ladders, m_rep=m_rep, l_eval=l_eval
     )
@@ -661,6 +713,18 @@ def _run_nrpt_pass(
         )
     q_low_np, lam_low_np, var_high_np = fit_block_eigenspace_metric(np.asarray(g_ens0))
 
+    # Frozen top-8 low-frequency reference subspace for Pi_ref (never mutated during warmup)
+    u8_ref_low_np = (
+        np.asarray(u8_ref_low, dtype=np.float64)
+        if u8_ref_low is not None
+        else np.asarray(q_low_np[:, -8:], dtype=np.float64)
+    )
+    if u8_ref_low_np.shape != (K_LOW, 8):
+        raise ValueError(f"Expected u8_ref_low shape ({K_LOW}, 8), got {u8_ref_low_np.shape}")
+    u8_ref_low_j = jnp.asarray(u8_ref_low_np, dtype=jnp.float64)
+    top8_ref_sd_f = float(top8_ref_sd)
+    top8_ref_sd_j = jnp.float64(top8_ref_sd_f)
+
     # Initial beta schedule
     if mode == "bayes":
         betas_np = np.empty(m_rep + 1, dtype=np.float64)
@@ -672,20 +736,29 @@ def _run_nrpt_pass(
         betas_np[0] = 0.0
         betas_np[-1] = 1.0
 
-    # Cohort 1 (ladders 0..7): Blind Reference-Seeded from Pi_ref = N(xi_sym, I_k)
-    coh1_init = xi_sym_np[None, None, :] + rng.standard_normal(
-        (c_per_cohort, m_rep + 1, model.k)
-    )
-    # Cohort 2 (ladders 8..15): Bank-Seeded at higher betas from bank_theta
+    # Cohort 1 (ladders 0..c_per_cohort-1): Blind Reference-Seeded from Pi_ref
+    z_coh1 = rng.standard_normal((c_per_cohort, m_rep + 1, model.k))
+    if top8_ref_sd_f != 1.0:
+        proj1 = z_coh1[:, :, IDX_LOW] @ u8_ref_low_np
+        z_coh1[:, :, IDX_LOW] += (top8_ref_sd_f - 1.0) * (proj1 @ u8_ref_low_np.T)
+    coh1_init = xi_sym_np[None, None, :] + z_coh1
+
+    # Cohort 2 (ladders c_per_cohort..2*c_per_cohort-1): Bank-Seeded at higher betas from bank_theta
     coh2_init = np.empty((c_per_cohort, m_rep + 1, model.k), dtype=np.float64)
+    tau8_f = 1.0 / (top8_ref_sd_f * top8_ref_sd_f)
     for c_i in range(c_per_cohort):
         for m_i in range(m_rep + 1):
             b_val = betas_np[m_i]
             b_draw = bank_np[rng.integers(0, n_bank)]
+            sd_iso = math.sqrt(max(1.0 - b_val * b_val, 0.0))
+            z_c2 = rng.standard_normal(model.k)
+            noise_vec = sd_iso * z_c2
+            if top8_ref_sd_f != 1.0 and sd_iso > 0.0:
+                sd_b_u8 = 1.0 / math.sqrt(b_val + (1.0 - b_val) * tau8_f)
+                proj2 = z_c2[IDX_LOW] @ u8_ref_low_np
+                noise_vec[IDX_LOW] += sd_iso * (sd_b_u8 - 1.0) * (proj2 @ u8_ref_low_np.T)
             coh2_init[c_i, m_i] = (
-                (1.0 - b_val) * xi_sym_np
-                + math.sqrt(max(1.0 - b_val * b_val, 0.0)) * rng.standard_normal(model.k)
-                + b_val * b_draw
+                (1.0 - b_val) * xi_sym_np + noise_vec + b_val * b_draw
             )
 
     xi_all = jnp.asarray(np.concatenate([coh1_init, coh2_init], axis=0), dtype=jnp.float64)
@@ -744,6 +817,8 @@ def _run_nrpt_pass(
             jnp.asarray(q_low_np, dtype=jnp.float64),
             jnp.asarray(lam_low_np, dtype=jnp.float64),
             jnp.asarray(var_high_np, dtype=jnp.float64),
+            u8_ref_low_j,
+            top8_ref_sd_j,
             aux_j,
         )
         if 1 <= ep < refresh_metric_ep:
@@ -771,6 +846,8 @@ def _run_nrpt_pass(
             jnp.asarray(q_low_np, dtype=jnp.float64),
             jnp.asarray(lam_low_np, dtype=jnp.float64),
             jnp.asarray(var_high_np, dtype=jnp.float64),
+            u8_ref_low_j,
+            top8_ref_sd_j,
             aux_j,
         )
         cur_round += rem_warmup
@@ -781,7 +858,7 @@ def _run_nrpt_pass(
     lam_low_j = jnp.asarray(lam_low_np, dtype=jnp.float64)
     var_high_j = jnp.asarray(var_high_np, dtype=jnp.float64)
 
-    # Retained DEO rounds in blocks of 100 (pure 2-level scan; 45 blocks = 4,500 rounds -> 720 full xi snapshots)
+    # Retained DEO rounds in blocks of 100 (pure 2-level scan)
     ret_blk = 100
     n_ret_blks = n_retained // ret_blk
     psi_list, ell_tr_list, ell_te_list, amp_te_list, dpsi_list = [], [], [], [], []
@@ -816,6 +893,8 @@ def _run_nrpt_pass(
             q_low_j,
             lam_low_j,
             var_high_j,
+            u8_ref_low_j,
+            top8_ref_sd_j,
             aux_j,
         )
         psi_b, ell_tr_b, ell_te_b, amp_te_b, dpsi_b = outs_b
@@ -876,6 +955,8 @@ def _run_nrpt_pass(
         "ess_psi": ess_psi,
         "log_z_bar": log_z_bar,
         "log_z_ss": log_z_ss,
+        "n_chains": int(n_ladders),
+        "top8_ref_var": float(top8_ref_sd_f * top8_ref_sd_f),
         "m_rep": m_rep,
         "l_eval": l_eval,
         "n_warmup": n_warmup,
@@ -889,7 +970,8 @@ def _gap_stats_from_chain_log_mu(
 ) -> Tuple[float, float, float, float]:
     """Compute (G_debiased, G_plugin, G_u_quad, R_dual) across C chains (shape (C, n_train))."""
     c_cnt = log_mu_chains.shape[0]
-    r_chains = np.exp(log_mu_chains - s_vec[None, :])
+    log_r_chains = np.clip(log_mu_chains - s_vec[None, :], -700.0, 340.0)
+    r_chains = np.exp(log_r_chains)
     r_bar = np.mean(r_chains, axis=0)
     var_r_bar = np.sum(np.square(r_chains - r_bar[None, :]), axis=0) / float(
         c_cnt * (c_cnt - 1)
@@ -906,8 +988,8 @@ def _gap_stats_from_chain_log_mu(
     )
     g_u_quad = float(0.5 * np.mean(np.square(r_bar - 1.0) - var_r_bar))
 
-    mu_chains = np.exp(log_mu_chains)
-    z_vec = np.exp(s_vec)
+    mu_chains = np.exp(np.clip(log_mu_chains, -700.0, 340.0))
+    z_vec = np.exp(np.clip(s_vec, -700.0, 340.0))
     mu_bar = np.mean(mu_chains, axis=0)
     var_mu_bar = np.sum(np.square(mu_chains - mu_bar[None, :]), axis=0) / float(
         c_cnt * (c_cnt - 1)
@@ -1006,18 +1088,166 @@ def compute_direct_bank_metrics(
     }
 
 
+def compute_posterior_predictive_checks(
+    model: SgrAResolveModel,
+    xi_draws: np.ndarray,
+    eval_seed: int = 777,
+    n_rep_mc: int = 16,
+) -> Dict[str, float]:
+    """Compute RESOLVE posterior predictive reduced chi^2_pred and empirical 90% [5%, 95%] coverage
+    on both D_train and D_test from retained sky draws (zero extra MCMC).
+    """
+    xi_j = jnp.asarray(xi_draws, dtype=jnp.float64)
+    rng = np.random.default_rng(int(eval_seed))
+
+    def _split_checks(
+        split: str,
+        amp_obs: np.ndarray,
+        amp_sig: np.ndarray,
+        cp_obs: np.ndarray,
+        cp_kappa: np.ndarray,
+    ) -> Tuple[float, float]:
+        mod_amp_j, mod_cp_j = model.observables_batch(xi_j, split=split)
+        mod_amp = np.asarray(mod_amp_j, dtype=np.float64)  # (S, n_amp)
+        mod_cp = np.asarray(mod_cp_j, dtype=np.float64)    # (S, n_cp)
+        s_cnt = mod_amp.shape[0]
+
+        # 1. Visibility amplitudes: Var_{P_bar_Q}(Y_i) = sigma_i^2 + Var_{xi~Q}(f_i(xi))
+        f_mean = np.mean(mod_amp, axis=0)
+        f_var = np.var(mod_amp, axis=0, ddof=1) if s_cnt > 1 else np.zeros_like(f_mean)
+        tot_var_amp = np.square(amp_sig) + f_var
+        chi2_amp_terms = np.square(amp_obs - f_mean) / np.maximum(tot_var_amp, 1e-30)
+
+        # Simulated [5%, 95%] predictive interval for visibility amplitudes
+        noise_a = rng.standard_normal((n_rep_mc, s_cnt, len(amp_obs)))
+        y_sim_amp = (mod_amp[None, :, :] + noise_a * amp_sig[None, None, :]).reshape(
+            n_rep_mc * s_cnt, len(amp_obs)
+        )
+        q05_a, q95_a = np.quantile(y_sim_amp, [0.05, 0.95], axis=0)
+        cov_amp = (amp_obs >= q05_a) & (amp_obs <= q95_a)
+
+        # 2. Closure phases: circular mean & circular variance Var_circ = (1/kappa_j) + 2*(1 - R_bar_j)
+        c_mean = np.mean(np.cos(mod_cp), axis=0)
+        s_mean = np.mean(np.sin(mod_cp), axis=0)
+        psi_bar = np.arctan2(s_mean, c_mean)
+        r_ep = np.clip(np.hypot(c_mean, s_mean), 0.0, 1.0)
+        var_circ_ep = 2.0 * (1.0 - r_ep) if s_cnt > 1 else np.zeros_like(psi_bar)
+        tot_var_cp = (1.0 / np.maximum(cp_kappa, 1e-12)) + var_circ_ep
+        dpsi_obs = np.arctan2(np.sin(cp_obs - psi_bar), np.cos(cp_obs - psi_bar))
+        chi2_cp_terms = (2.0 * (1.0 - np.cos(dpsi_obs))) / np.maximum(tot_var_cp, 1e-30)
+
+        # Simulated [5%, 95%] circular predictive interval centered around psi_bar
+        psi_rep = np.broadcast_to(mod_cp[None, :, :], (n_rep_mc, s_cnt, len(cp_obs)))
+        kap_rep = np.broadcast_to(cp_kappa[None, None, :], (n_rep_mc, s_cnt, len(cp_obs)))
+        psi_sim = rng.vonmises(psi_rep, kap_rep).reshape(n_rep_mc * s_cnt, len(cp_obs))
+        dev_sim = np.arctan2(
+            np.sin(psi_sim - psi_bar[None, :]), np.cos(psi_sim - psi_bar[None, :])
+        )
+        q05_c, q95_c = np.quantile(dev_sim, [0.05, 0.95], axis=0)
+        cov_cp = (dpsi_obs >= q05_c) & (dpsi_obs <= q95_c)
+
+        all_chi2 = np.concatenate([chi2_amp_terms, chi2_cp_terms], axis=0)
+        all_cov = np.concatenate([cov_amp, cov_cp], axis=0)
+        return float(np.mean(all_chi2)), float(np.mean(all_cov))
+
+    ds = model.dataset
+    tr_chi2, tr_cov90 = _split_checks(
+        "train",
+        np.asarray(ds.train_amp_obs, dtype=np.float64),
+        np.asarray(ds.train_amp_sigma, dtype=np.float64),
+        np.asarray(ds.train_cp_psi, dtype=np.float64),
+        np.asarray(ds.train_cp_kappa, dtype=np.float64),
+    )
+    te_chi2, te_cov90 = _split_checks(
+        "test",
+        np.asarray(ds.test_amp_obs, dtype=np.float64),
+        np.asarray(ds.test_amp_sigma, dtype=np.float64),
+        np.asarray(ds.test_cp_psi, dtype=np.float64),
+        np.asarray(ds.test_cp_kappa, dtype=np.float64),
+    )
+    return {
+        "train_pred_chi2": tr_chi2,
+        "train_cov90": tr_cov90,
+        "test_pred_chi2": te_chi2,
+        "test_cov90": te_cov90,
+    }
+
+
+def compute_ring_diameter_stats(
+    model: SgrAResolveModel, sky_draws: np.ndarray
+) -> Tuple[float, float]:
+    """Compute posterior emission ring diameter d_ring +/- sigma_d (uas) across retained sky draws
+    by interpolating radial profiles from each draw's flux centroid along 36 azimuthal rays (0..350 deg).
+    """
+    imgs = np.asarray(
+        model.sky_images_batch(jnp.asarray(sky_draws, dtype=jnp.float64)), dtype=np.float64
+    )  # (S, 48, 48)
+    s_cnt = imgs.shape[0]
+    flux = np.maximum(np.sum(imgs, axis=(1, 2)), 1e-30)
+    alpha_bar = np.sum(imgs * model.alpha_uas[None, :, None], axis=(1, 2)) / flux
+    beta_bar = np.sum(imgs * model.beta_uas[None, None, :], axis=(1, 2)) / flux
+
+    phi = np.deg2rad(np.arange(0.0, 360.0, 10.0, dtype=np.float64))  # (36,)
+    r_grid = np.linspace(0.0, 55.0, 221, dtype=np.float64)           # (221,), 0.25 uas step
+    alpha_ray = alpha_bar[:, None, None] + r_grid[None, None, :] * np.cos(phi)[None, :, None]
+    beta_ray = beta_bar[:, None, None] + r_grid[None, None, :] * np.sin(phi)[None, :, None]
+
+    p_f = np.clip(23.5 - alpha_ray / 2.5, 0.0, float(GRID_N - 1) - 1e-9)
+    q_f = np.clip(23.5 + beta_ray / 2.5, 0.0, float(GRID_N - 1) - 1e-9)
+    p0 = np.floor(p_f).astype(np.int64)
+    q0 = np.floor(q_f).astype(np.int64)
+    p1 = p0 + 1
+    q1 = q0 + 1
+    wp = p_f - p0
+    wq = q_f - q0
+    s_idx = np.arange(s_cnt, dtype=np.int64)[:, None, None]
+
+    prof = (
+        (1.0 - wp) * (1.0 - wq) * imgs[s_idx, p0, q0]
+        + (1.0 - wp) * wq * imgs[s_idx, p0, q1]
+        + wp * (1.0 - wq) * imgs[s_idx, p1, q0]
+        + wp * wq * imgs[s_idx, p1, q1]
+    )  # (S, 36, 221)
+    r_peak = r_grid[np.argmax(prof, axis=2)]  # (S, 36)
+    d_ring_draws = 2.0 * np.mean(r_peak, axis=1)
+    d_mean = float(np.mean(d_ring_draws))
+    d_sd = float(np.std(d_ring_draws, ddof=1)) if s_cnt > 1 else 0.0
+    return d_mean, d_sd
+
+
+def compute_domain_diagnostics(
+    model: SgrAResolveModel,
+    xi_draws_pred: np.ndarray,
+    sky_draws_ring: np.ndarray | None = None,
+    eval_seed: int = 777,
+) -> Dict[str, float]:
+    """Compute all Experiment 3 zero-extra-MCMC RESOLVE domain diagnostics."""
+    ppc = compute_posterior_predictive_checks(model, xi_draws_pred, eval_seed=eval_seed)
+    ring_in = sky_draws_ring if sky_draws_ring is not None else xi_draws_pred
+    d_mean, d_sd = compute_ring_diameter_stats(model, ring_in)
+    return {
+        **ppc,
+        "ring_diam_mean": d_mean,
+        "ring_diam_sd": d_sd,
+    }
+
+
 def evaluate_checkpoint_nrpt(
     model: SgrAResolveModel,
     bundle: WarmStartBundle,
     s_ckpt: np.ndarray,
     theta_ckpt: np.ndarray,
     is_t0: bool = False,
+    endpoint_mode: bool = False,
+    n_retained_override: int | None = None,
     save_full_sky_draws: bool = False,
     eval_seed: int = 1001,
 ) -> Dict[str, Any]:
     """Evaluate a saved PrO checkpoint (s_t, theta_t) via deterministic step-based NRPT-pHMC:
-      - t = 0 (`is_t0=True`): M_rep = 20, 1,500 warm-up + 4,500 retained DEO rounds (L_eval = 4)
-      - t >= 1,000 (`is_t0=False`): M_rep = 12, 1,000 warm-up + 4,500 retained DEO rounds (L_eval = 4)
+      - t = 0 (`is_t0=True`): M_rep = 20, 16 chains, 1,500 warm-up + 4,500 retained DEO rounds
+      - Intermediate (`is_t0=False, endpoint_mode=False`): M_rep = 12, 16 chains, 1,000 + 4,500 rounds
+      - Endpoint (`endpoint_mode=True`): M_rep = 12, 32 chains x 5,000 retained rounds (1,000 warm-up)
+        with beta = 0 reference variance inflated to 2.25 (SD = 1.5) along top-8 M_block eigenvectors.
     Never aborts on R_hat/ESS; sets `unresolved = True` iff |G^(1) - G^(2)| > 2.5 * SE or min_swap < 0.20.
     """
     s_vec = np.asarray(s_ckpt, dtype=np.float64)
@@ -1026,11 +1256,21 @@ def evaluate_checkpoint_nrpt(
     if is_t0:
         m_rep = 20
         n_warm = 1500
-        n_ret = 4500
+        n_ret = 4500 if n_retained_override is None else int(n_retained_override)
+        c_per_cohort = 8
+        top8_ref_sd = 1.0
+    elif endpoint_mode:
+        m_rep = 12
+        n_warm = 1000
+        n_ret = 5000 if n_retained_override is None else int(n_retained_override)
+        c_per_cohort = 16
+        top8_ref_sd = 1.5
     else:
         m_rep = 12
         n_warm = 1000
-        n_ret = 4500
+        n_ret = 4500 if n_retained_override is None else int(n_retained_override)
+        c_per_cohort = 8
+        top8_ref_sd = 1.0
 
     raw = _run_nrpt_pass(
         model=model,
@@ -1042,6 +1282,9 @@ def evaluate_checkpoint_nrpt(
         n_retained=n_ret,
         m_rep=m_rep,
         l_eval=4,
+        c_per_cohort=c_per_cohort,
+        top8_ref_sd=top8_ref_sd,
+        u8_ref_low=bundle.q_low[:, -8:],
         eval_seed=eval_seed,
     )
 
@@ -1055,10 +1298,11 @@ def evaluate_checkpoint_nrpt(
     g_deb, g_plug, g_uquad, r_dual = _gap_stats_from_chain_log_mu(log_mu_ch, s_vec)
     g_se = _jackknife_se_gap(log_mu_ch, s_vec)
 
-    g_coh1, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[:8], s_vec)
-    g_coh2, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[8:], s_vec)
-    se_coh1 = _jackknife_se_gap(log_mu_ch[:8], s_vec)
-    se_coh2 = _jackknife_se_gap(log_mu_ch[8:], s_vec)
+    c_half = log_mu_ch.shape[0] // 2
+    g_coh1, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[:c_half], s_vec)
+    g_coh2, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[c_half:], s_vec)
+    se_coh1 = _jackknife_se_gap(log_mu_ch[:c_half], s_vec)
+    se_coh2 = _jackknife_se_gap(log_mu_ch[c_half:], s_vec)
     se_diff = math.sqrt(se_coh1 * se_coh1 + se_coh2 * se_coh2)
     coh_diff = abs(g_coh1 - g_coh2)
     coh_z_score = coh_diff / max(se_diff, 1e-12)
@@ -1072,6 +1316,12 @@ def evaluate_checkpoint_nrpt(
     primal_obj = dual_obj + lam * g_deb
 
     bank_metrics = compute_direct_bank_metrics(model, th_bank)
+    domain_metrics = compute_domain_diagnostics(
+        model,
+        raw["retained_xi_pool"],
+        sky_draws_ring=raw["sky_draws"],
+        eval_seed=eval_seed + 17,
+    )
 
     flat_tr_all = raw["ell_tr_draws"].reshape(-1, model.n_train)
     flat_amp_all = raw["amp_te_draws"].reshape(-1, model.n_amp_test)
@@ -1100,6 +1350,7 @@ def evaluate_checkpoint_nrpt(
         "test_nll_amp": pred["test_nll_amp"],
         "test_nll_cp": pred["test_nll_cp"],
         "test_amp_crps": pred["test_amp_crps"],
+        **domain_metrics,
         "rhat_psi": raw["rhat_psi"],
         "ess_psi": raw["ess_psi"],
         "round_trips_coh1": raw["round_trips_coh1"],
@@ -1113,6 +1364,8 @@ def evaluate_checkpoint_nrpt(
         "coh_z_score": coh_z_score,
         "unresolved": unresolved,
         "gates_passed": gates_passed,
+        "n_chains": raw["n_chains"],
+        "top8_ref_var": raw["top8_ref_var"],
         "m_rep": raw["m_rep"],
         "l_eval": raw["l_eval"],
         "n_warmup": raw["n_warmup"],
@@ -1233,11 +1486,12 @@ def sample_bayesian_reference_nrpt(
 
     # Inter-cohort Z-score on Bayesian Train NLL for resolution flag
     log_mu_ch = pred["log_mu_tr_chains"]
-    nll_ch = -np.mean(log_mu_ch, axis=1)  # (16,)
-    nll_c1 = float(np.mean(nll_ch[:8]))
-    nll_c2 = float(np.mean(nll_ch[8:]))
-    se_c1 = float(np.std(nll_ch[:8], ddof=1) / math.sqrt(8.0))
-    se_c2 = float(np.std(nll_ch[8:], ddof=1) / math.sqrt(8.0))
+    nll_ch = -np.mean(log_mu_ch, axis=1)
+    c_half = len(nll_ch) // 2
+    nll_c1 = float(np.mean(nll_ch[:c_half]))
+    nll_c2 = float(np.mean(nll_ch[c_half:]))
+    se_c1 = float(np.std(nll_ch[:c_half], ddof=1) / math.sqrt(float(c_half)))
+    se_c2 = float(np.std(nll_ch[c_half:], ddof=1) / math.sqrt(float(c_half)))
     coh_z_score = abs(nll_c1 - nll_c2) / max(math.hypot(se_c1, se_c2), 1e-12)
     unresolved = bool((coh_z_score > 2.5) or (raw["min_swap_accept"] < 0.20))
 
@@ -1245,6 +1499,13 @@ def sample_bayesian_reference_nrpt(
     log_z_bayes = float(raw["log_z_bar"])
     kl_to_pi = mean_psi_bayes - log_z_bayes
     pro_primal_obj = float(model.lam) * pred["train_nll_debiased"] + kl_to_pi
+
+    domain_metrics = compute_domain_diagnostics(
+        model,
+        raw["retained_xi_pool"],
+        sky_draws_ring=raw["sky_draws"],
+        eval_seed=eval_seed + 19,
+    )
 
     return {
         "lambda_bayes": float(lambda_bayes),
@@ -1259,6 +1520,7 @@ def sample_bayesian_reference_nrpt(
         "test_nll_amp": pred["test_nll_amp"],
         "test_nll_cp": pred["test_nll_cp"],
         "test_amp_crps": pred["test_amp_crps"],
+        **domain_metrics,
         "rhat_psi": raw["rhat_psi"],
         "ess_psi": raw["ess_psi"],
         "round_trips_coh1": raw["round_trips_coh1"],
