@@ -538,6 +538,149 @@ def build_tier2_resnet18_gn(num_classes: int = 10) -> ArchitectureSpec:
     return ArchitectureSpec("resnet18_gn", pb.slices, forward, num_classes=num_classes)
 
 
+def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
+    """High-dimensional ResNet-20-FRN-2x for CIFAR-100 screening:
+    Identical residual topology to `resnet20_frn` (3 stages x 3 basic blocks, FRN + SiLU,
+    zero BatchNorm/Dropout) with stage widths doubled from [16, 32, 64] to [32, 64, 128]
+    and full-rank linear head 128 -> num_classes.
+    Uses bfloat16 for conv/activation tensors and strict float32 for master weights & output head,
+    with custom_vmap dispatching each particle to standard non-grouped cuDNN kernels so N=8 vmap
+    is both Tensor-Core accelerated and bit-exact with N=1 evaluation.
+    """
+    from jax.custom_batching import custom_vmap
+
+    pb = _ParamBuilder()
+    pb.add_conv("stem.conv", 3, 3, 3, 32, with_bias=True)
+    pb.add_norm("stem.frn", 32)
+
+    widths = [32, 64, 128]
+    in_c = 32
+    for stage_idx, out_c in enumerate(widths):
+        for block_idx in range(3):
+            bname = f"s{stage_idx}.b{block_idx}"
+            stride = 2 if (stage_idx > 0 and block_idx == 0) else 1
+            pb.add_conv(f"{bname}.conv1", 3, 3, in_c, out_c, with_bias=True)
+            pb.add_norm(f"{bname}.frn1", out_c)
+            pb.add_conv(f"{bname}.conv2", 3, 3, out_c, out_c, with_bias=True)
+            pb.add_norm(f"{bname}.frn2", out_c)
+            if stride != 1 or in_c != out_c:
+                pb.add_conv(f"{bname}.proj", 1, 1, in_c, out_c, with_bias=True)
+            in_c = out_c
+
+    pb.add_dense("head.fc", 128, num_classes, is_output=True)
+
+    split_pts = [s.end for s in pb.slices[:-1]]
+    shapes = [s.shape for s in pb.slices]
+    names = [s.name for s in pb.slices]
+    idx_map = {n: i for i, n in enumerate(names)}
+
+    def _raw_conv_bf16(x_in: jnp.ndarray, w_in: jnp.ndarray, stride: int, padding) -> jnp.ndarray:
+        dn = jax.lax.conv_dimension_numbers(x_in.shape, w_in.shape, ("NHWC", "HWIO", "NHWC"))
+        return jax.lax.conv_general_dilated(
+            x_in,
+            w_in,
+            window_strides=(stride, stride),
+            padding=padding,
+            dimension_numbers=dn,
+            precision=jax.lax.Precision.DEFAULT,
+        )
+
+    def _frn_silu_mixed(x_in: jnp.ndarray, g_fp32: jnp.ndarray, b_fp32: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
+        xf = x_in.astype(jnp.float32)
+        nu2 = jnp.mean(xf * xf, axis=(1, 2), keepdims=True)
+        x_hat = (xf * jax.lax.rsqrt(nu2 + jnp.float32(eps))).astype(x_in.dtype)
+        y = (
+            x_hat * (jnp.asarray(1.0, dtype=x_in.dtype) + g_fp32.astype(x_in.dtype)[None, None, None, :])
+            + b_fp32.astype(x_in.dtype)[None, None, None, :]
+        )
+        return jax.nn.silu(y)
+
+    def unpack_pytree(theta: jnp.ndarray):
+        parts = jnp.split(theta, split_pts, axis=-1)
+        return tuple(p.reshape(p.shape[:-1] + sh) for p, sh in zip(parts, shapes))
+
+    def _forward_single_pytree(params: Tuple[jnp.ndarray, ...], x: jnp.ndarray) -> jnp.ndarray:
+        master_dtype = params[0].dtype
+        act_dtype = jnp.bfloat16 if master_dtype == jnp.float32 else master_dtype
+
+        def P(n: str, dt=act_dtype) -> jnp.ndarray:
+            t = params[idx_map[n]]
+            return t if dt is None else t.astype(dt)
+
+        xb = x.astype(act_dtype)
+        h = _raw_conv_bf16(xb, P("stem.conv.w"), 1, ((1, 1), (1, 1))) + P("stem.conv.b")[None, None, None, :]
+        h = _frn_silu_mixed(h, P("stem.frn.g", None), P("stem.frn.b", None))
+
+        in_ch = 32
+        for stage_idx, out_ch in enumerate(widths):
+            for block_idx in range(3):
+                bname = f"s{stage_idx}.b{block_idx}"
+                stride = 2 if (stage_idx > 0 and block_idx == 0) else 1
+                residual = h
+                if stride != 1 or in_ch != out_ch:
+                    residual = (
+                        _raw_conv_bf16(residual, P(f"{bname}.proj.w"), stride, "VALID")
+                        + P(f"{bname}.proj.b")[None, None, None, :]
+                    )
+
+                y = (
+                    _raw_conv_bf16(h, P(f"{bname}.conv1.w"), stride, ((1, 1), (1, 1)))
+                    + P(f"{bname}.conv1.b")[None, None, None, :]
+                )
+                y = _frn_silu_mixed(y, P(f"{bname}.frn1.g", None), P(f"{bname}.frn1.b", None))
+
+                y = (
+                    _raw_conv_bf16(y, P(f"{bname}.conv2.w"), 1, ((1, 1), (1, 1)))
+                    + P(f"{bname}.conv2.b")[None, None, None, :]
+                )
+                h = _frn_silu_mixed(y + residual, P(f"{bname}.frn2.g", None), P(f"{bname}.frn2.b", None))
+                in_ch = out_ch
+
+        h_fp32 = jnp.mean(h.astype(master_dtype), axis=(1, 2))
+        logits = (
+            jnp.dot(h_fp32, P("head.fc.w", None), precision=jax.lax.Precision.HIGHEST)
+            + P("head.fc.b", None)[None, :]
+        )
+        return logits
+
+    @custom_vmap
+    def forward_pytree(params: Tuple[jnp.ndarray, ...], x: jnp.ndarray) -> jnp.ndarray:
+        return _forward_single_pytree(params, x)
+
+    @forward_pytree.def_vmap
+    def _forward_pytree_vmap(axis_size, in_batched, params, x):
+        pb_flags, xb = in_batched
+        outs = []
+        for j in range(axis_size):
+            pj = tuple(t[j] if b else t for t, b in zip(params, pb_flags))
+            xj = x[j] if xb else x
+            outs.append(_forward_single_pytree(pj, xj))
+        return jnp.stack(outs, axis=0), True
+
+    def forward(theta: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
+        return _forward_single_pytree(unpack_pytree(theta), x)
+
+    spec = ArchitectureSpec("resnet20_frn_2x", pb.slices, forward, num_classes=num_classes)
+    spec._unpack_pytree = unpack_pytree  # type: ignore[attr-defined]
+    spec._forward_pytree = forward_pytree  # type: ignore[attr-defined]
+    return spec
+
+
+def build_clipped_prior_preconditioner(
+    arch: ArchitectureSpec,
+    clip_min: float = 0.1,
+    clip_max: float = 10.0,
+    dtype=jnp.float32,
+) -> jnp.ndarray:
+    """Build clipped static prior-variance preconditioner:
+      D_{aa}^{prior} = clip(sigma_a^2 / median_b(sigma_b^2), 0.1, 10.0).
+    """
+    sigma_sq = np.asarray(arch.sigma, dtype=np.float64) ** 2
+    med = float(np.median(sigma_sq))
+    d_np = np.clip(sigma_sq / max(med, 1e-30), float(clip_min), float(clip_max))
+    return jnp.asarray(d_np, dtype=dtype)
+
+
 def build_prior_variance_preconditioner(arch: ArchitectureSpec, dtype=jnp.float32) -> jnp.ndarray:
     """Top-level helper forwarding to arch.build_prior_variance_preconditioner(dtype)."""
     return arch.build_prior_variance_preconditioner(dtype=dtype)

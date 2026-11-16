@@ -1060,3 +1060,128 @@ def load_fmnist_heterogeneous_splits(
         audit_256_domains=val_domains[audit_idx],
         _test_domains_sealed=test_domains,
     )
+
+
+@dataclass
+class HostCIFAR100Splits:
+    """Host-backed CIFAR-100 splits (K=100, seed=1729):
+      - n_train = 45,000 stratified (450/class)
+      - n_val = 5,000 stratified (50/class), subdivided stratified into cal_1024 + eval_3976
+      - n_test = 10,000 official test set (sealed until post-ep300 evaluation)
+    """
+
+    n_train: int
+    n_val: int
+    n_test: int
+    num_classes: int
+    mean: np.ndarray            # (1, 1, 1, 3) float32
+    std: np.ndarray             # (1, 1, 1, 3) float32
+    train_source: HostArrayBatchSource
+    val_5000_x: np.ndarray
+    val_5000_y: np.ndarray
+    cal_1024_x: np.ndarray
+    cal_1024_y: np.ndarray
+    eval_3976_x: np.ndarray
+    eval_3976_y: np.ndarray
+    cal_1024_idx: np.ndarray
+    eval_3976_idx: np.ndarray
+    split_checksum: str
+    split_hashes: Dict[str, str]
+    _test_x_sealed: np.ndarray
+    _test_y_sealed: np.ndarray
+    test_sealed: bool = True
+
+    def get_test_split(self, unseal_override: bool = False) -> Tuple[np.ndarray, np.ndarray]:
+        if self.test_sealed and not unseal_override:
+            raise PermissionError(
+                "CIFAR-100 official test_10000 split is sealed until post-ep300 evaluation."
+            )
+        return self._test_x_sealed, self._test_y_sealed
+
+
+def load_host_cifar100_splits(
+    data_dir: Path = DATA_ROOT,
+    split_seed: int = 1729,
+) -> HostCIFAR100Splits:
+    """Load CIFAR-100 (K=100), stratified split (seed=1729) into 45,000 train,
+    5,000 val (cal_1024 + eval_3976), and 10,000 sealed test, normalized by
+    training per-channel mean and SD.
+    """
+    cifar100_dir = data_dir / "cifar100"
+    tar_path = _download_with_fallback(CIFAR100_URLS, cifar100_dir / "cifar-100-python.tar.gz")
+
+    with tarfile.open(tar_path, "r:gz") as tar:
+        tr_member = tar.extractfile("cifar-100-python/train")
+        tr_d = pickle.load(tr_member, encoding="bytes")
+        raw_train_x = tr_d[b"data"].reshape(-1, 3, 32, 32).transpose(0, 2, 3, 1).astype(np.float32) / 255.0
+        raw_train_y = np.asarray(tr_d[b"fine_labels"], dtype=np.int32)
+
+        te_member = tar.extractfile("cifar-100-python/test")
+        te_d = pickle.load(te_member, encoding="bytes")
+        raw_test_x = te_d[b"data"].reshape(-1, 3, 32, 32).transpose(0, 2, 3, 1).astype(np.float32) / 255.0
+        raw_test_y = np.asarray(te_d[b"fine_labels"], dtype=np.int32)
+
+    train_idx, val_idx, checksum = stratified_train_val_split(
+        raw_train_y, n_train=45_000, n_val=5_000, seed=split_seed
+    )
+    train_x = raw_train_x[train_idx]
+    train_y = raw_train_y[train_idx]
+    val_x = raw_train_x[val_idx]
+    val_y = raw_train_y[val_idx]
+
+    mean = np.mean(train_x, axis=(0, 1, 2), keepdims=True, dtype=np.float64).astype(np.float32)
+    std = np.std(train_x, axis=(0, 1, 2), keepdims=True, dtype=np.float64).astype(np.float32)
+
+    train_x = ((train_x - mean) / std).astype(np.float32)
+    val_x = ((val_x - mean) / std).astype(np.float32)
+    test_x = ((raw_test_x - mean) / std).astype(np.float32)
+
+    # Stratified subdivision of 5,000 val (50/class across 100 classes) into cal_1024 + eval_3976:
+    # 24 classes receive 11 cal examples, 76 classes receive 10 cal examples -> 264 + 760 = 1,024.
+    cal_counts = [11 if c < 24 else 10 for c in range(100)]
+    rng = np.random.default_rng(split_seed + 200)
+    cal_list, eval_list = [], []
+    for c in range(100):
+        c_pos = np.flatnonzero(val_y == c)
+        if len(c_pos) != 50:
+            raise ValueError(f"CIFAR-100 val class {c} has {len(c_pos)} items, expected 50")
+        perm = rng.permutation(c_pos)
+        n_cal = cal_counts[c]
+        cal_list.append(perm[:n_cal])
+        eval_list.append(perm[n_cal:])
+
+    cal_idx = rng.permutation(np.concatenate(cal_list)).astype(np.int32)
+    eval_idx = rng.permutation(np.concatenate(eval_list)).astype(np.int32)
+    assert cal_idx.shape == (1024,) and eval_idx.shape == (3976,)
+
+    split_hashes = {
+        "train_val_split_checksum": checksum,
+        "train_45000_labels": _sha256_arrays(train_idx, train_y),
+        "val_5000_labels": _sha256_arrays(val_idx, val_y),
+        "cal_1024": _sha256_arrays(cal_idx, val_y[cal_idx]),
+        "eval_3976": _sha256_arrays(eval_idx, val_y[eval_idx]),
+        "test_10000_sealed": _sha256_arrays(raw_test_y),
+    }
+
+    return HostCIFAR100Splits(
+        n_train=45_000,
+        n_val=5_000,
+        n_test=10_000,
+        num_classes=100,
+        mean=mean,
+        std=std,
+        train_source=HostArrayBatchSource(train_x, train_y, name="cifar100_train_host"),
+        val_5000_x=val_x,
+        val_5000_y=val_y,
+        cal_1024_x=val_x[cal_idx],
+        cal_1024_y=val_y[cal_idx],
+        eval_3976_x=val_x[eval_idx],
+        eval_3976_y=val_y[eval_idx],
+        cal_1024_idx=cal_idx,
+        eval_3976_idx=eval_idx,
+        split_checksum=checksum,
+        split_hashes=split_hashes,
+        _test_x_sealed=test_x,
+        _test_y_sealed=raw_test_y,
+        test_sealed=True,
+    )
