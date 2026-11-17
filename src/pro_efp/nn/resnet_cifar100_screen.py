@@ -345,6 +345,9 @@ class ScreenConfig:
 
     # Brier metric buffer re-warm on ep101..102 (§3.4 item 2)
     brier_rewarm_epochs: int = 0     # 2 when switching from Log->Brier at ep100 with RMS metric
+    # Stage 2 cold-init curvature warmup guard on ep001..005 (beta_2 = 0.99, static D^prior -> tilde_G at ep006)
+    cold_rms_warmup_epochs: int = 0
+    k5_microbatch_128: bool = False
 
     augment_cifar: bool = True
     seed: int = 11
@@ -359,11 +362,13 @@ class ScreenConfig:
             raise ValueError(f"Unknown method={self.method!r}")
         if self.score_mode not in ("log", "brier"):
             raise ValueError(f"Unknown score_mode={self.score_mode!r}")
-        if self.integrator not in ("baoab", "euler"):
+        if self.integrator not in ("baoab", "euler", "ghmc_k5"):
             raise ValueError(f"Unknown integrator={self.integrator!r}")
 
     @property
     def outer_rounds_per_epoch(self) -> int:
+        if self.integrator == "ghmc_k5":
+            return int(self.steps_per_epoch)
         if self.method == "pro_efp":
             return self.steps_per_epoch // self.r_slices
         return max(1, self.steps_per_epoch // max(1, self.r_slices))
@@ -540,7 +545,13 @@ def get_epoch_step_schedule(
     )
 
     # Brier metric buffer fast re-warm beta_2 = 0.98 on first 2 branch epochs (§3.4 item 2)
-    beta2_s = 0.98 if (cfg.brier_rewarm_epochs > 0 and rel_ep <= cfg.brier_rewarm_epochs) else 0.995
+    # Stage 2 cold-init curvature guard beta_2 = 0.99 on ep001..005 (§3.1)
+    if cfg.brier_rewarm_epochs > 0 and rel_ep <= cfg.brier_rewarm_epochs:
+        beta2_s = 0.98
+    elif cfg.cold_rms_warmup_epochs > 0 and rel_ep <= cfg.cold_rms_warmup_epochs:
+        beta2_s = 0.99
+    else:
+        beta2_s = 0.995
 
     # Cyclical K4 schedule (§3.3 Table & Stage 2A)
     if cfg.cyclical_k4:
@@ -555,7 +566,10 @@ def get_epoch_step_schedule(
                 eta_steps = np.full((S,), cfg.eta_peak, dtype=np.float64)
             beta_temp = 0.0 if cfg.beta_temp_main == 0.0 else 1.0
             shadow_mode = "ema"
-            refresh_metric = bool(cfg.use_rms_metric)
+            if cfg.cold_rms_warmup_epochs > 0 and rel_ep < cfg.cold_rms_warmup_epochs:
+                refresh_metric = False
+            else:
+                refresh_metric = bool(cfg.use_rms_metric)
             unify_polyak = False
         else:
             cyc_ep = rel_ep - warmin_ep  # 1..140 (four 35-ep cycles) or 1..210 (six 35-ep cycles in cold start)
@@ -614,7 +628,10 @@ def get_epoch_step_schedule(
         eta_steps = cfg.eta_peak * (min_r + (1.0 - min_r) * c_frac)
 
     beta_temp = float(cfg.beta_temp_main)
-    refresh_metric = bool(cfg.use_rms_metric and (epoch_1idx < cfg.metric_freeze_epoch))
+    if cfg.cold_rms_warmup_epochs > 0 and rel_ep < cfg.cold_rms_warmup_epochs:
+        refresh_metric = False
+    else:
+        refresh_metric = bool(cfg.use_rms_metric and (epoch_1idx < cfg.metric_freeze_epoch))
     if epoch_1idx >= cfg.harmonic_start_epoch:
         shadow_mode = "harmonic"
         unify_polyak = True
@@ -664,6 +681,9 @@ class ScreenTrainer:
         base_d = build_clipped_prior_preconditioner(arch, clip_min=0.1, clip_max=10.0, dtype=jnp.float32)
         self.base_prior_G = jnp.broadcast_to(base_d[None, :], (config.n_particles, arch.dim)).copy()
 
+        gamma_ref_k5 = 2.0 * math.sqrt(0.75) * float(config.gamma_0)
+        init_xi_val = gamma_ref_k5 if config.integrator == "ghmc_k5" else float(config.gamma_0)
+
         if resume_state is not None:
             assert_zero_on_n_in_screen_state(resume_state, config.n_train)
             self.epoch = int(resume_state.epoch)
@@ -674,7 +694,10 @@ class ScreenTrainer:
             self.tail_swa_count = int(resume_state.tail_swa_count)
             self.bank = jnp.asarray(resume_state.bank, dtype=jnp.float32)
             self.v_bank = jnp.asarray(resume_state.v_bank, dtype=jnp.float32)
-            self.shadow_bank = jnp.asarray(resume_state.shadow_bank, dtype=jnp.float32)
+            if config.method == "method_c_joint":
+                self.shadow_bank = jnp.zeros((0, arch.dim), dtype=jnp.float32)
+            else:
+                self.shadow_bank = jnp.asarray(resume_state.shadow_bank, dtype=jnp.float32)
             self.polyak_bank = jnp.asarray(resume_state.polyak_bank, dtype=jnp.float32)
             self.s_ema = jnp.asarray(resume_state.s_ema, dtype=jnp.float32)
             self.precond_G = jnp.asarray(resume_state.precond_G, dtype=jnp.float32)
@@ -697,7 +720,11 @@ class ScreenTrainer:
             )
             self.ep250_shadow_bank: Optional[np.ndarray] = (
                 np.asarray(resume_state.ep250_shadow_bank, dtype=np.float32)
-                if resume_state.ep250_shadow_bank.ndim == 2 and resume_state.ep250_shadow_bank.shape[0] > 0
+                if (
+                    config.method == "pro_efp"
+                    and resume_state.ep250_shadow_bank.ndim == 2
+                    and resume_state.ep250_shadow_bank.shape[0] > 0
+                )
                 else None
             )
             self.rng_key = jnp.asarray(resume_state.rng_key, dtype=jnp.uint32)
@@ -716,7 +743,10 @@ class ScreenTrainer:
             self.tail_swa_count = 0
             self.bank = bank_f32
             self.v_bank = jnp.zeros_like(bank_f32)
-            self.shadow_bank = jnp.array(bank_f32, copy=True)
+            if config.method == "method_c_joint":
+                self.shadow_bank = jnp.zeros((0, arch.dim), dtype=jnp.float32)
+            else:
+                self.shadow_bank = jnp.array(bank_f32, copy=True)
             self.polyak_bank = jnp.array(bank_f32, copy=True)
             if init_s_ema is not None and config.brier_rewarm_epochs == 0:
                 self.s_ema = jnp.asarray(init_s_ema, dtype=jnp.float32)
@@ -730,7 +760,7 @@ class ScreenTrainer:
                 self.precond_G = jnp.array(self.base_prior_G, copy=True)
 
             self.xi_nh = jnp.full(
-                (config.n_particles, self.n_slices), float(config.gamma_0), dtype=jnp.float32
+                (config.n_particles, self.n_slices), float(init_xi_val), dtype=jnp.float32
             )
             self.tail_swa_bank = jnp.array(bank_f32, copy=True)
             self.snap_epochs = []
@@ -786,26 +816,31 @@ class ScreenTrainer:
             ex_keys = jax.random.split(rk_aug, imgs.shape[0])
             return jax.vmap(augment_cifar_single)(imgs, ex_keys)
 
+        gamma_ref_k5 = 2.0 * math.sqrt(0.75) * gamma_0
+        nh_min = gamma_ref_k5 if integrator == "ghmc_k5" else gamma_0
+        nh_max = 0.45 if integrator == "ghmc_k5" else 0.35
+        k5_microbatch_128 = bool(cfg.k5_microbatch_128)
+
         def _nh_half_step(
             v_b: jnp.ndarray,
             G_b: jnp.ndarray,
             xi_b: jnp.ndarray,
-            eta_t: jnp.ndarray,
+            step_scale: jnp.ndarray,
             beta_temp: jnp.ndarray,
         ) -> jnp.ndarray:
             v_parts = jnp.split(v_b, split_pts, axis=-1)
             g_parts = jnp.split(G_b, split_pts, axis=-1)
-            factor = jnp.float32(lam_n) / jnp.maximum(eta_t, jnp.float32(1e-12))
+            factor = jnp.float32(lam_n) / jnp.maximum(step_scale, jnp.float32(1e-12))
             t_hats = jnp.stack(
                 [factor * jnp.mean((vp * vp) / gp, axis=-1) for vp, gp in zip(v_parts, g_parts)],
                 axis=-1,
             )  # (N, n_slices)
             xi_new = jnp.clip(
                 xi_b + jnp.float32(0.5 * mu_nh) * (t_hats - beta_temp),
-                jnp.float32(0.03),
-                jnp.float32(0.35),
+                jnp.float32(nh_min),
+                jnp.float32(nh_max),
             )
-            return jnp.where(beta_temp > 0.0, xi_new, jnp.full_like(xi_b, jnp.float32(gamma_0)))
+            return jnp.where(beta_temp > 0.0, xi_new, jnp.full_like(xi_b, jnp.float32(nh_min)))
 
         def _broadcast_xi(xi_b: jnp.ndarray) -> jnp.ndarray:
             return jnp.concatenate(
@@ -813,11 +848,11 @@ class ScreenTrainer:
                 axis=-1,
             )
 
-        def _compute_bank_data_grads(
+        def _compute_bank_data_grads_core(
             th_bank: jnp.ndarray,
-            x_slices: jnp.ndarray,    # (N, b_theta, H, W, C)
-            y_slices: jnp.ndarray,    # (N, b_theta)
-            sh_aux: jnp.ndarray,      # (N, b_theta) for log or (N, b_theta, K) for brier (per particle slice: (N_p, N_sh, b_theta[, K]))
+            x_slices: jnp.ndarray,    # (N, cur_b, H, W, C)
+            y_slices: jnp.ndarray,    # (N, cur_b)
+            sh_aux: jnp.ndarray,      # (N_p, N_sh, cur_b[, K])
             gamma_exp: jnp.ndarray,
         ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
             pt_bank = _unpack_bank(th_bank)
@@ -826,32 +861,32 @@ class ScreenTrainer:
                 # Instantaneous live-bank denominator across all N particles on shared batch x_slices[0], y_slices[0]
                 x_shared = x_slices[0]
                 y_shared = y_slices[0]
-                logits_live_det = jax.lax.stop_gradient(
-                    jax.vmap(lambda pt_m: _apply_single(pt_m, x_shared))(pt_bank)
-                )
+                cur_b = x_shared.shape[0]
                 if score_mode == "log":
-                    lp_all_det = jax.nn.log_softmax(logits_live_det.astype(jnp.float32), axis=-1)
-                    lp_sh_inst = lp_all_det[:, jnp.arange(b_theta), y_shared]  # (N, b_theta)
-
                     def _sum_loss_mc_log(pt_b):
-                        def _one(j, pt_j):
-                            lg = _apply_single(pt_j, x_shared)
-                            return pure_log_pro_batch_loss_from_logits(lg, y_shared, lp_sh_inst, j, gamma_exp)
+                        lgs = jax.vmap(lambda pt_j: _apply_single(pt_j, x_shared))(pt_b)
+                        lgs_det = jax.lax.stop_gradient(lgs).astype(jnp.float32)
+                        lp_all_det = jax.nn.log_softmax(lgs_det, axis=-1)
+                        lp_sh_inst = lp_all_det[:, jnp.arange(cur_b), y_shared]  # (N, cur_b)
 
-                        losses, ws = jax.vmap(_one, in_axes=(0, 0))(jnp.arange(n_particles), pt_b)
+                        def _one(j, lg_j):
+                            return pure_log_pro_batch_loss_from_logits(lg_j, y_shared, lp_sh_inst, j, gamma_exp)
+
+                        losses, ws = jax.vmap(_one, in_axes=(0, 0))(jnp.arange(n_particles), lgs)
                         return jnp.sum(losses), (losses, ws)
 
                     (_, (losses, ws)), gs_tree = jax.value_and_grad(_sum_loss_mc_log, has_aux=True)(pt_bank)
                     return _pack_bank_grads(gs_tree), losses, ws
                 else:
-                    probs_sh_inst = jax.nn.softmax(logits_live_det.astype(jnp.float32), axis=-1)
-
                     def _sum_loss_mc_brier(pt_b):
-                        def _one(j, pt_j):
-                            lg = _apply_single(pt_j, x_shared)
-                            return pure_brier_pro_batch_loss_from_logits(lg, y_shared, probs_sh_inst, j)
+                        lgs = jax.vmap(lambda pt_j: _apply_single(pt_j, x_shared))(pt_b)
+                        lgs_det = jax.lax.stop_gradient(lgs).astype(jnp.float32)
+                        probs_sh_inst = jax.nn.softmax(lgs_det, axis=-1)
 
-                        losses, ws = jax.vmap(_one, in_axes=(0, 0))(jnp.arange(n_particles), pt_b)
+                        def _one(j, lg_j):
+                            return pure_brier_pro_batch_loss_from_logits(lg_j, y_shared, probs_sh_inst, j)
+
+                        losses, ws = jax.vmap(_one, in_axes=(0, 0))(jnp.arange(n_particles), lgs)
                         return jnp.sum(losses), (losses, ws)
 
                     (_, (losses, ws)), gs_tree = jax.value_and_grad(_sum_loss_mc_brier, has_aux=True)(pt_bank)
@@ -887,6 +922,30 @@ class ScreenTrainer:
             (_, (losses, ws)), gs_tree = jax.value_and_grad(_sum_loss_pro, has_aux=True)(pt_bank)
             return _pack_bank_grads(gs_tree), losses, ws
 
+        def _compute_bank_data_grads(
+            th_bank: jnp.ndarray,
+            x_slices: jnp.ndarray,
+            y_slices: jnp.ndarray,
+            sh_aux: jnp.ndarray,
+            gamma_exp: jnp.ndarray,
+        ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+            if k5_microbatch_128 and b_theta == 256 and x_slices.shape[1] == 256:
+                half_b = 128
+                sh0 = sh_aux[:, :, :half_b] if sh_aux.shape[2] == 256 else sh_aux
+                sh1 = sh_aux[:, :, half_b:] if sh_aux.shape[2] == 256 else sh_aux
+                g0, l0, w0 = _compute_bank_data_grads_core(
+                    th_bank, x_slices[:, :half_b], y_slices[:, :half_b], sh0, gamma_exp
+                )
+                g1, l1, w1 = _compute_bank_data_grads_core(
+                    th_bank, x_slices[:, half_b:], y_slices[:, half_b:], sh1, gamma_exp
+                )
+                return (
+                    jnp.float32(0.5) * (g0 + g1),
+                    jnp.float32(0.5) * (l0 + l1),
+                    jnp.concatenate([w0, w1], axis=-1),
+                )
+            return _compute_bank_data_grads_core(th_bank, x_slices, y_slices, sh_aux, gamma_exp)
+
         cache_key = (
             "screen_kernels",
             arch.name,
@@ -902,6 +961,7 @@ class ScreenTrainer:
             score_mode,
             integrator,
             use_sgnht,
+            k5_microbatch_128,
         )
         if cache_key in arch._compiled_cache:
             return arch._compiled_cache[cache_key]  # type: ignore[return-value]
@@ -917,13 +977,12 @@ class ScreenTrainer:
             gamma_0_exp: jnp.ndarray,
             rk_aug: jax.Array,
         ) -> jnp.ndarray:
-            """Leading half-kick v <- -0.5 * eta_0 * d_tilde_0 (§3.2)."""
-            if integrator == "euler":
+            """Leading half-kick v <- -0.5 * eta_0 * d_tilde_0 (§3.2; 0 for Euler and synchronous K5)."""
+            if integrator in ("euler", "ghmc_k5"):
                 return jnp.zeros_like(bank)
 
             aug_keys = jax.random.split(rk_aug, n_particles)
             if method == "pro_efp":
-                # Shared augmentation per example in x_init[0] if all slices match, or per particle
                 x_aug = jax.vmap(_augment_images)(x_init, aug_keys)
                 pt_sh = _unpack_bank(shadow_bank)
                 if score_mode == "brier":
@@ -943,7 +1002,8 @@ class ScreenTrainer:
             else:
                 if method == "method_c_joint":
                     x0 = _augment_images(x_init[0], aug_keys[0])
-                    x_aug = jnp.broadcast_to(x0[None, ...], x_init.shape)
+                    x_aug = jnp.broadcast_to(x0[None, ...], (n_particles,) + x0.shape)
+                    y_init = jnp.broadcast_to(y_init[0][None, :], (n_particles, b_theta))
                 else:
                     x_aug = jax.vmap(_augment_images)(x_init, aug_keys)
                 sh_slices = jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
@@ -963,11 +1023,11 @@ class ScreenTrainer:
             s_ema: jnp.ndarray,
             precond_G: jnp.ndarray,
             xi_nh: jnp.ndarray,
-            x_round: jnp.ndarray,      # (super_m, H, W, C) for pro_efp; (r_slices, N, b_theta, H, W, C) for de/mc
-            y_round: jnp.ndarray,      # (super_m,) for pro_efp; (r_slices, N, b_theta) for de/mc
-            eta_r: jnp.ndarray,        # (r_slices,) float32
+            x_round: jnp.ndarray,      # (super_m, H, W, C) for pro_efp; (r_slices, N_or_1, b_theta, H, W, C) for de/mc
+            y_round: jnp.ndarray,      # (super_m,) for pro_efp; (r_slices, N_or_1, b_theta) for de/mc
+            eta_r: jnp.ndarray,        # (r_slices,) or (1,) for ghmc_k5 float32
             eta_prev_in: jnp.ndarray,  # () float32
-            gamma_r: jnp.ndarray,      # (r_slices,) float32
+            gamma_r: jnp.ndarray,      # (r_slices,) or (1,) for ghmc_k5 float32
             beta_temp: jnp.ndarray,    # () float32
             beta2_s: jnp.ndarray,      # () float32
             sh_alpha: jnp.ndarray,     # () float32
@@ -996,97 +1056,184 @@ class ScreenTrainer:
                     lambda kp: jax.random.permutation(kp, super_m).reshape(r_slices, b_theta)
                 )(perm_keys)  # (N, r_slices, b_theta)
 
-            step_keys = jax.random.split(k_steps, r_slices)
             aug_slice_keys = jax.random.split(k_aug, r_slices * n_particles).reshape(r_slices, n_particles, 2)
 
-            def _inner_step(carry, s_idx):
-                th_b, v_b, s_b, xi_b, eta_prev = carry
-                eta_t = eta_r[s_idx]
-                gam_exp_t = gamma_r[s_idx]
-                rk_s = step_keys[s_idx]
+            if integrator == "ghmc_k5":
+                # Stage 2 §3.2: Exact Palindromic `O - A/2 B1 A B2 A/2` Integrator (L = 2, h_t = 0.75 * eta_t)
+                eta_t = eta_r[0]
+                gam_exp_t = gamma_r[0]
+                h_t = jnp.float32(0.75) * eta_t
+                h_prev = jnp.float32(0.75) * eta_prev_in
 
-                # Gather slice data
-                if method == "pro_efp":
-                    idx_s = perms[:, s_idx, :]  # (N, b_theta)
-                    x_s = x_sup_aug[idx_s]      # (N, b_theta, H, W, C)
-                    y_s = y_round[idx_s]        # (N, b_theta)
-                    if score_mode == "brier":
-                        # For each particle j, gather shadow probs on its slice idx_s[j]: shape (N, N, b_theta, K)
-                        sh_s = jax.vmap(lambda idx_j: probs_sh_sup[:, idx_j, :])(idx_s)
-                    else:
-                        sh_s = jax.vmap(lambda idx_j: log_p_sh_sup[:, idx_j])(idx_s)  # (N, N, b_theta)
-                elif method == "method_c_joint":
-                    x0 = _augment_images(x_round[s_idx, 0], aug_slice_keys[s_idx, 0])
-                    x_s = jnp.broadcast_to(x0[None, ...], (n_particles,) + x0.shape)
-                    y_s = jnp.broadcast_to(y_round[s_idx, 0][None, :], (n_particles, b_theta))
-                    sh_s = jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
-                else:
-                    x_s = jax.vmap(_augment_images)(x_round[s_idx], aug_slice_keys[s_idx])
-                    y_s = y_round[s_idx]
-                    sh_s = jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
+                def _gather_k5_slice(s_i: int):
+                    if method == "pro_efp":
+                        idx_s = perms[:, s_i, :]
+                        xs = x_sup_aug[idx_s]
+                        ys = y_round[idx_s]
+                        if score_mode == "brier":
+                            shs = jax.vmap(lambda idx_j: probs_sh_sup[:, idx_j, :])(idx_s)
+                        else:
+                            shs = jax.vmap(lambda idx_j: log_p_sh_sup[:, idx_j])(idx_s)
+                        return xs, ys, shs
+                    if method == "method_c_joint":
+                        x0 = _augment_images(x_round[s_i, 0], aug_slice_keys[s_i, 0])
+                        xs = jnp.broadcast_to(x0[None, ...], (n_particles,) + x0.shape)
+                        ys = jnp.broadcast_to(y_round[s_i, 0][None, :], (n_particles, b_theta))
+                        return xs, ys, jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
+                    xs = jax.vmap(_augment_images)(x_round[s_i], aug_slice_keys[s_i])
+                    ys = y_round[s_i]
+                    return xs, ys, jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
 
-                # Step 1: Step-size velocity rescale v <- sqrt(eta_t / eta_{t-1}) * v (§3.2)
+                x_1, y_1, sh_1 = _gather_k5_slice(0)
+                x_2, y_2, sh_2 = _gather_k5_slice(1)
+
+                # 1. Velocity rescale v <- sqrt(h_t / h_{t-1}) * v
                 v_scale = jnp.where(
-                    eta_prev > 0.0,
-                    jnp.sqrt(eta_t / jnp.maximum(eta_prev, jnp.float32(1e-30))),
+                    h_prev > 0.0,
+                    jnp.sqrt(h_t / jnp.maximum(h_prev, jnp.float32(1e-30))),
                     jnp.float32(1.0),
                 )
-                v_b = v_b * v_scale
+                v_scaled = v_bank * v_scale
 
-                if integrator == "euler":
-                    # K0 Euler SGHMC (§3.3)
-                    g_data, losses, ws = _compute_bank_data_grads(th_b, x_s, y_s, sh_s, gam_exp_t)
-                    g_prior = jax.vmap(arch.prior_grad)(th_b) / jnp.float32(lam_n)
+                # 2. Symmetric SGNHT + Exact OU Refresh
+                xi_mid = xi_nh
+                if use_sgnht:
+                    xi_mid = _nh_half_step(v_scaled, precond_G, xi_mid, h_t, beta_temp)
+                    decay = jnp.exp(-_broadcast_xi(xi_mid))
+                else:
+                    decay = jnp.float32(math.exp(-gamma_ref_k5))
+
+                ou_var_k5 = jnp.float32(1.0 - math.exp(-2.0 * gamma_ref_k5))
+                noise_std = jnp.sqrt(ou_var_k5 * beta_temp * h_t / jnp.float32(lam_n))
+                xi_noise = jax.random.normal(k_steps, shape=bank.shape, dtype=jnp.float32)
+                noise = jnp.where(beta_temp > 0.0, noise_std * jnp.sqrt(precond_G) * xi_noise, 0.0)
+                v_ou = decay * v_scaled + noise
+
+                if use_sgnht:
+                    xi_out = _nh_half_step(v_ou, precond_G, xi_mid, h_t, beta_temp)
+                else:
+                    xi_out = xi_mid
+
+                # 3. Palindromic `A/2 - B1(C1) - A - B2(C2) - A/2`
+                th_half1 = bank + jnp.float32(0.5) * v_ou
+                g_data_1, losses_1, ws_1 = _compute_bank_data_grads(th_half1, x_1, y_1, sh_1, gam_exp_t)
+                g_prior_1 = jax.vmap(arch.prior_grad)(th_half1) / jnp.float32(lam_n)
+                g_hat_1 = g_prior_1 + g_data_1
+                s_mid = beta2_s * s_ema + (jnp.float32(1.0) - beta2_s) * (g_hat_1 * g_hat_1)
+                d_tilde_1, urms_1 = compute_tamed_drift(g_hat_1, precond_G, h_t)
+                v_mid = v_ou - h_t * d_tilde_1
+
+                th_half2 = th_half1 + v_mid
+                g_data_2, losses_2, ws_2 = _compute_bank_data_grads(th_half2, x_2, y_2, sh_2, gam_exp_t)
+                g_prior_2 = jax.vmap(arch.prior_grad)(th_half2) / jnp.float32(lam_n)
+                g_hat_2 = g_prior_2 + g_data_2
+                s_out = beta2_s * s_mid + (jnp.float32(1.0) - beta2_s) * (g_hat_2 * g_hat_2)
+                d_tilde_2, urms_2 = compute_tamed_drift(g_hat_2, precond_G, h_t)
+                v_out = v_mid - h_t * d_tilde_2
+
+                bank_out = th_half2 + jnp.float32(0.5) * v_out
+                eta_last = eta_t
+                loss_mean = jnp.float32(0.5) * (jnp.mean(losses_1) + jnp.mean(losses_2))
+                w_max = jnp.maximum(jnp.max(ws_1), jnp.max(ws_2))
+                w_mean = jnp.float32(0.5) * (jnp.mean(ws_1) + jnp.mean(ws_2))
+                urms_mean = jnp.float32(0.5) * (jnp.mean(urms_1) + jnp.mean(urms_2))
+            else:
+                step_keys = jax.random.split(k_steps, r_slices)
+
+                def _inner_step(carry, s_idx):
+                    th_b, v_b, s_b, xi_b, eta_prev = carry
+                    eta_t = eta_r[s_idx]
+                    gam_exp_t = gamma_r[s_idx]
+                    rk_s = step_keys[s_idx]
+
+                    # Gather slice data
+                    if method == "pro_efp":
+                        idx_s = perms[:, s_idx, :]  # (N, b_theta)
+                        x_s = x_sup_aug[idx_s]      # (N, b_theta, H, W, C)
+                        y_s = y_round[idx_s]        # (N, b_theta)
+                        if score_mode == "brier":
+                            sh_s = jax.vmap(lambda idx_j: probs_sh_sup[:, idx_j, :])(idx_s)
+                        else:
+                            sh_s = jax.vmap(lambda idx_j: log_p_sh_sup[:, idx_j])(idx_s)  # (N, N, b_theta)
+                    elif method == "method_c_joint":
+                        x0 = _augment_images(x_round[s_idx, 0], aug_slice_keys[s_idx, 0])
+                        x_s = jnp.broadcast_to(x0[None, ...], (n_particles,) + x0.shape)
+                        y_s = jnp.broadcast_to(y_round[s_idx, 0][None, :], (n_particles, b_theta))
+                        sh_s = jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
+                    else:
+                        x_s = jax.vmap(_augment_images)(x_round[s_idx], aug_slice_keys[s_idx])
+                        y_s = y_round[s_idx]
+                        sh_s = jnp.zeros((n_particles, 1, 1), dtype=jnp.float32)
+
+                    # Step 1: Step-size velocity rescale v <- sqrt(eta_t / eta_{t-1}) * v (§3.2)
+                    v_scale = jnp.where(
+                        eta_prev > 0.0,
+                        jnp.sqrt(eta_t / jnp.maximum(eta_prev, jnp.float32(1e-30))),
+                        jnp.float32(1.0),
+                    )
+                    v_b = v_b * v_scale
+
+                    if integrator == "euler":
+                        # K0 Euler SGHMC (§3.3)
+                        g_data, losses, ws = _compute_bank_data_grads(th_b, x_s, y_s, sh_s, gam_exp_t)
+                        g_prior = jax.vmap(arch.prior_grad)(th_b) / jnp.float32(lam_n)
+                        g_hat = g_prior + g_data
+                        s_b = beta2_s * s_b + (jnp.float32(1.0) - beta2_s) * (g_hat * g_hat)
+                        d_tilde, u_rms = compute_tamed_drift(g_hat, precond_G, eta_t)
+
+                        xi_noise = jax.random.normal(rk_s, shape=th_b.shape, dtype=jnp.float32)
+                        noise_std = jnp.sqrt(
+                            jnp.float32(2.0 * gamma_0) * beta_temp * eta_t / jnp.float32(lam_n)
+                        )
+                        noise = jnp.where(beta_temp > 0.0, noise_std * jnp.sqrt(precond_G) * xi_noise, 0.0)
+                        v_next = jnp.float32(1.0 - gamma_0) * v_b - eta_t * d_tilde + noise
+                        th_next = th_b + v_next
+                        return (th_next, v_next, s_b, xi_b, eta_t), (losses, ws, u_rms)
+
+                    # Merged BAOAB (§3.2): A -> [NH/2] -> O -> [NH/2] -> A -> B
+                    th_mid1 = th_b + jnp.float32(0.5) * v_b
+
+                    if use_sgnht:
+                        xi_b = _nh_half_step(v_b, precond_G, xi_b, eta_t, beta_temp)
+                        decay = jnp.exp(-_broadcast_xi(xi_b))
+                    else:
+                        decay = jnp.float32(math.exp(-gamma_0))
+
+                    ou_var_factor = jnp.float32(1.0 - math.exp(-2.0 * gamma_0))
+                    noise_std = jnp.sqrt(ou_var_factor * beta_temp * eta_t / jnp.float32(lam_n))
+                    xi_noise = jax.random.normal(rk_s, shape=th_b.shape, dtype=jnp.float32)
+                    noise = jnp.where(beta_temp > 0.0, noise_std * jnp.sqrt(precond_G) * xi_noise, 0.0)
+                    v_ou = decay * v_b + noise
+
+                    if use_sgnht:
+                        xi_b = _nh_half_step(v_ou, precond_G, xi_b, eta_t, beta_temp)
+
+                    th_next = th_mid1 + jnp.float32(0.5) * v_ou
+
+                    # Fresh-slice gradient & Full-kick B at current th_next
+                    g_data, losses, ws = _compute_bank_data_grads(th_next, x_s, y_s, sh_s, gam_exp_t)
+                    g_prior = jax.vmap(arch.prior_grad)(th_next) / jnp.float32(lam_n)
                     g_hat = g_prior + g_data
                     s_b = beta2_s * s_b + (jnp.float32(1.0) - beta2_s) * (g_hat * g_hat)
                     d_tilde, u_rms = compute_tamed_drift(g_hat, precond_G, eta_t)
+                    v_next = v_ou - eta_t * d_tilde
 
-                    xi_noise = jax.random.normal(rk_s, shape=th_b.shape, dtype=jnp.float32)
-                    noise_std = jnp.sqrt(
-                        jnp.float32(2.0 * gamma_0) * beta_temp * eta_t / jnp.float32(lam_n)
-                    )
-                    noise = jnp.where(beta_temp > 0.0, noise_std * jnp.sqrt(precond_G) * xi_noise, 0.0)
-                    v_next = jnp.float32(1.0 - gamma_0) * v_b - eta_t * d_tilde + noise
-                    th_next = th_b + v_next
                     return (th_next, v_next, s_b, xi_b, eta_t), (losses, ws, u_rms)
 
-                # Merged BAOAB (§3.2): A -> [NH/2] -> O -> [NH/2] -> A -> B
-                th_mid1 = th_b + jnp.float32(0.5) * v_b
+                (bank_out, v_out, s_out, xi_out, eta_last), (losses_r, ws_r, urms_r) = jax.lax.scan(
+                    _inner_step,
+                    (bank, v_bank, s_ema, xi_nh, eta_prev_in),
+                    jnp.arange(r_slices, dtype=jnp.int32),
+                )
+                loss_mean = jnp.mean(losses_r)
+                w_max = jnp.max(ws_r)
+                w_mean = jnp.mean(ws_r)
+                urms_mean = jnp.mean(urms_r)
 
-                if use_sgnht:
-                    xi_b = _nh_half_step(v_b, precond_G, xi_b, eta_t, beta_temp)
-                    decay = jnp.exp(-_broadcast_xi(xi_b))
-                else:
-                    decay = jnp.float32(math.exp(-gamma_0))
-
-                ou_var_factor = jnp.float32(1.0 - math.exp(-2.0 * gamma_0))
-                noise_std = jnp.sqrt(ou_var_factor * beta_temp * eta_t / jnp.float32(lam_n))
-                xi_noise = jax.random.normal(rk_s, shape=th_b.shape, dtype=jnp.float32)
-                noise = jnp.where(beta_temp > 0.0, noise_std * jnp.sqrt(precond_G) * xi_noise, 0.0)
-                v_ou = decay * v_b + noise
-
-                if use_sgnht:
-                    xi_b = _nh_half_step(v_ou, precond_G, xi_b, eta_t, beta_temp)
-
-                th_next = th_mid1 + jnp.float32(0.5) * v_ou
-
-                # Fresh-slice gradient & Full-kick B at current th_next
-                g_data, losses, ws = _compute_bank_data_grads(th_next, x_s, y_s, sh_s, gam_exp_t)
-                g_prior = jax.vmap(arch.prior_grad)(th_next) / jnp.float32(lam_n)
-                g_hat = g_prior + g_data
-                s_b = beta2_s * s_b + (jnp.float32(1.0) - beta2_s) * (g_hat * g_hat)
-                d_tilde, u_rms = compute_tamed_drift(g_hat, precond_G, eta_t)
-                v_next = v_ou - eta_t * d_tilde
-
-                return (th_next, v_next, s_b, xi_b, eta_t), (losses, ws, u_rms)
-
-            (bank_out, v_out, s_out, xi_out, eta_last), (losses_r, ws_r, urms_r) = jax.lax.scan(
-                _inner_step,
-                (bank, v_bank, s_ema, xi_nh, eta_prev_in),
-                jnp.arange(r_slices, dtype=jnp.int32),
-            )
-
-            shadow_out = (jnp.float32(1.0) - sh_alpha) * shadow_bank + sh_alpha * bank_out
+            if method == "pro_efp":
+                shadow_out = (jnp.float32(1.0) - sh_alpha) * shadow_bank + sh_alpha * bank_out
+            else:
+                shadow_out = shadow_bank
             polyak_out = (jnp.float32(1.0) - pk_alpha) * polyak_bank + pk_alpha * bank_out
 
             return (
@@ -1098,10 +1245,10 @@ class ScreenTrainer:
                 xi_out,
                 eta_last,
                 k_next,
-                jnp.mean(losses_r),
-                jnp.max(ws_r),
-                jnp.mean(ws_r),
-                jnp.mean(urms_r),
+                loss_mean,
+                w_max,
+                w_mean,
+                urms_mean,
             )
 
         arch._compiled_cache[cache_key] = (_init_half_kick, _outer_round)
@@ -1126,6 +1273,24 @@ class ScreenTrainer:
         r_s = self.config.r_slices
         n_p = self.config.n_particles
         bsz = self.config.b_theta
+        if self.config.method == "method_c_joint":
+            # Shared batch across all N particles (§3.1 item 3)
+            idx_shared = np.asarray(
+                jax.random.randint(
+                    k_use,
+                    shape=(r_s, 1, bsz),
+                    minval=0,
+                    maxval=self.source.n_rows,
+                    dtype=jnp.int32,
+                ),
+                dtype=np.int64,
+            )
+            self.last_round_batch_indices = np.broadcast_to(idx_shared, (r_s, n_p, bsz)).copy()
+            x_flat, y_flat = self.source.get_batch_by_indices(idx_shared.reshape(-1))
+            x_r = x_flat.reshape((r_s, 1, bsz) + self.source.image_shape)
+            y_r = y_flat.reshape((r_s, 1, bsz))
+            return x_r, y_r
+
         idx = np.asarray(
             jax.random.randint(
                 k_use,
@@ -1136,6 +1301,7 @@ class ScreenTrainer:
             ),
             dtype=np.int64,
         )
+        self.last_round_batch_indices = idx.reshape((r_s, n_p, bsz))
         x_flat, y_flat = self.source.get_batch_by_indices(idx)
         x_r = x_flat.reshape((r_s, n_p, bsz) + self.source.image_shape)
         y_r = y_flat.reshape((r_s, n_p, bsz))
@@ -1147,15 +1313,26 @@ class ScreenTrainer:
         n_p = self.config.n_particles
         bsz = self.config.b_theta
         k_init_data = jax.random.fold_in(self.data_rng_key, 999_991)
-        idx = np.asarray(
-            jax.random.randint(
-                k_init_data, shape=(n_p * bsz,), minval=0, maxval=self.source.n_rows, dtype=jnp.int32
-            ),
-            dtype=np.int64,
-        )
-        x_f, y_f = self.source.get_batch_by_indices(idx)
-        x_init = jnp.asarray(x_f.reshape((n_p, bsz) + self.source.image_shape), dtype=jnp.float32)
-        y_init = jnp.asarray(y_f.reshape((n_p, bsz)), dtype=jnp.int32)
+        if self.config.method == "method_c_joint":
+            idx = np.asarray(
+                jax.random.randint(
+                    k_init_data, shape=(bsz,), minval=0, maxval=self.source.n_rows, dtype=jnp.int32
+                ),
+                dtype=np.int64,
+            )
+            x_f, y_f = self.source.get_batch_by_indices(idx)
+            x_init = jnp.asarray(x_f.reshape((1, bsz) + self.source.image_shape), dtype=jnp.float32)
+            y_init = jnp.asarray(y_f.reshape((1, bsz)), dtype=jnp.int32)
+        else:
+            idx = np.asarray(
+                jax.random.randint(
+                    k_init_data, shape=(n_p * bsz,), minval=0, maxval=self.source.n_rows, dtype=jnp.int32
+                ),
+                dtype=np.int64,
+            )
+            x_f, y_f = self.source.get_batch_by_indices(idx)
+            x_init = jnp.asarray(x_f.reshape((n_p, bsz) + self.source.image_shape), dtype=jnp.float32)
+            y_init = jnp.asarray(y_f.reshape((n_p, bsz)), dtype=jnp.int32)
         self.rng_key, rk_aug = jax.random.split(self.rng_key)
         self.v_bank = self._init_half_kick_fn(
             self.bank,
@@ -1175,7 +1352,7 @@ class ScreenTrainer:
         override_eta_steps: Optional[np.ndarray] = None,
         shared_de_batches: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None,
     ) -> Dict[str, Any]:
-        """Advance training by exactly 1 epoch (`steps_per_epoch` = 352 gradient steps)."""
+        """Advance training by exactly 1 epoch (`steps_per_epoch` = 352 gradient steps / K5 outer rounds)."""
         t0 = time.perf_counter()
         next_ep = self.epoch + 1
         sched = get_epoch_step_schedule(self.config, next_ep)
@@ -1191,21 +1368,23 @@ class ScreenTrainer:
         ema_alpha = float(sched["ema_alpha"])
 
         if sched["reset_shadow_at_start"]:
-            self.shadow_bank = jnp.array(self.bank, copy=True)
+            if self.config.method == "pro_efp":
+                self.shadow_bank = jnp.array(self.bank, copy=True)
             self.polyak_bank = jnp.array(self.bank, copy=True)
 
         self._ensure_initialized(float(eta_steps[0]), float(gamma_steps[0]))
 
         n_rounds = self.config.outer_rounds_per_epoch
-        r_s = self.config.r_slices
+        sched_per_round = 1 if self.config.integrator == "ghmc_k5" else self.config.r_slices
+        harm_offset = int(round(1.5 * n_rounds))
         losses_acc = []
         w_max_val = 0.0
         w_means = []
         urms_means = []
 
         for r_idx in range(n_rounds):
-            s_lo = r_idx * r_s
-            s_hi = s_lo + r_s
+            s_lo = r_idx * sched_per_round
+            s_hi = s_lo + sched_per_round
             eta_r = jnp.asarray(eta_steps[s_lo:s_hi], dtype=jnp.float32)
             gam_r = jnp.asarray(gamma_steps[s_lo:s_hi], dtype=jnp.float32)
 
@@ -1221,8 +1400,8 @@ class ScreenTrainer:
                 pk_a = 0.0
             elif shadow_mode == "harmonic":
                 self.harmonic_m += 1
-                sh_a = 2.0 / float(self.harmonic_m + 132)
-                pk_a = sh_a
+                pk_a = 2.0 / float(self.harmonic_m + harm_offset)
+                sh_a = pk_a if self.config.method == "pro_efp" else 0.0
             else:
                 sh_a = ema_alpha if self.config.method == "pro_efp" else 0.0
                 pk_a = ema_alpha
@@ -1286,24 +1465,35 @@ class ScreenTrainer:
                 self.s_ema, self.v_bank, self.precond_G
             )
 
-        # Lock ep250 endpoints and initialize tail SWA_8 with 1 stationary block weight (6 * 88 = 528 rounds)
+        # Lock ep250 endpoints and initialize tail SWA_8 with 1 stationary block weight (6 * R rounds)
         if self.epoch == self.config.main_end_epoch:
             if self.config.method == "pro_efp":
                 self.polyak_bank = self.shadow_bank
+                self.ep250_shadow_bank = np.array(self.shadow_bank, dtype=np.float32, copy=True)
+            else:
+                self.ep250_shadow_bank = None
             self.ep250_live_bank = np.array(self.bank, dtype=np.float32, copy=True)
             self.ep250_swa_bank = np.array(self.polyak_bank, dtype=np.float32, copy=True)
-            self.ep250_shadow_bank = np.array(self.shadow_bank, dtype=np.float32, copy=True)
             self.tail_swa_bank = jnp.array(self.polyak_bank, copy=True)
             self.tail_swa_count = 6 * self.config.outer_rounds_per_epoch
 
-        # Collect Snap40 checkpoints at {ep260, ep270, ep280, ep290, ep300} (§3.5)
+        # Collect Snap40 / Snap20 checkpoints at {ep260, ep270, ep280, ep290, ep300} (§3.5)
         if self.epoch in SNAP40_EPOCHS and self.epoch not in self.snap_epochs:
             self.snap_epochs.append(int(self.epoch))
             self.snap_banks.append(np.array(self.bank, dtype=np.float32, copy=True))
 
-        stage_temps = compute_stage_temperatures(
-            self.arch, self.v_bank, self.precond_G, self.eta_prev, self.lam_n
+        eff_eta_temp = (
+            0.75 * float(self.eta_prev)
+            if self.config.integrator == "ghmc_k5"
+            else float(self.eta_prev)
         )
+        stage_temps = compute_stage_temperatures(
+            self.arch, self.v_bank, self.precond_G, eff_eta_temp, self.lam_n
+        )
+        stage_temps_norm = {
+            g: (float(val) / float(beta_temp) if beta_temp > 0.0 else 0.0)
+            for g, val in stage_temps.items()
+        }
         wall_s = time.perf_counter() - t0
         return {
             "epoch": int(self.epoch),
@@ -1319,6 +1509,7 @@ class ScreenTrainer:
             "xi_nh_mean": float(np.mean(np.asarray(self.xi_nh, dtype=np.float64))),
             "xi_nh_max": float(np.max(np.asarray(self.xi_nh, dtype=np.float64))),
             "stage_temperatures": stage_temps,
+            "stage_temperatures_norm": stage_temps_norm,
             "wall_sec": float(wall_s),
         }
 
@@ -1835,6 +2026,7 @@ def run_resumable_arm(
             cal_m["swa_8_brier"] = cal_swa_m["mixture_brier"]
             cal_m["swa_8_acc"] = cal_swa_m["accuracy"]
             cal_m["stage_temperatures"] = ep_stat["stage_temperatures"]
+            cal_m["stage_temperatures_norm"] = ep_stat["stage_temperatures_norm"]
             telemetry["cal_1024_every5"][ep_key] = cal_m
 
             cal_mem_history[ep] = p_mem_c
