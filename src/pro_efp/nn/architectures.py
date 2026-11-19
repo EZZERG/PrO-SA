@@ -538,7 +538,7 @@ def build_tier2_resnet18_gn(num_classes: int = 10) -> ArchitectureSpec:
     return ArchitectureSpec("resnet18_gn", pb.slices, forward, num_classes=num_classes)
 
 
-def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
+def build_resnet20_frn_2x(num_classes: int = 100, use_bf16: bool = True) -> ArchitectureSpec:
     """High-dimensional ResNet-20-FRN-2x for CIFAR-100 screening:
     Identical residual topology to `resnet20_frn` (3 stages x 3 basic blocks, FRN + SiLU,
     zero BatchNorm/Dropout) with stage widths doubled from [16, 32, 64] to [32, 64, 128]
@@ -574,6 +574,8 @@ def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
     names = [s.name for s in pb.slices]
     idx_map = {n: i for i, n in enumerate(names)}
 
+    conv_prec = jax.lax.Precision.DEFAULT if use_bf16 else jax.lax.Precision.HIGHEST
+
     def _raw_conv_bf16(x_in: jnp.ndarray, w_in: jnp.ndarray, stride: int, padding) -> jnp.ndarray:
         dn = jax.lax.conv_dimension_numbers(x_in.shape, w_in.shape, ("NHWC", "HWIO", "NHWC"))
         return jax.lax.conv_general_dilated(
@@ -582,7 +584,7 @@ def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
             window_strides=(stride, stride),
             padding=padding,
             dimension_numbers=dn,
-            precision=jax.lax.Precision.DEFAULT,
+            precision=conv_prec,
         )
 
     def _frn_silu_mixed(x_in: jnp.ndarray, g_fp32: jnp.ndarray, b_fp32: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -601,7 +603,7 @@ def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
 
     def _forward_single_pytree(params: Tuple[jnp.ndarray, ...], x: jnp.ndarray) -> jnp.ndarray:
         master_dtype = params[0].dtype
-        act_dtype = jnp.bfloat16 if master_dtype == jnp.float32 else master_dtype
+        act_dtype = (jnp.bfloat16 if use_bf16 else jnp.float32) if master_dtype == jnp.float32 else master_dtype
 
         def P(n: str, dt=act_dtype) -> jnp.ndarray:
             t = params[idx_map[n]]
@@ -660,7 +662,8 @@ def build_resnet20_frn_2x(num_classes: int = 100) -> ArchitectureSpec:
     def forward(theta: jnp.ndarray, x: jnp.ndarray) -> jnp.ndarray:
         return _forward_single_pytree(unpack_pytree(theta), x)
 
-    spec = ArchitectureSpec("resnet20_frn_2x", pb.slices, forward, num_classes=num_classes)
+    arch_name = "resnet20_frn_2x" if use_bf16 else "resnet20_frn_2x_fp32"
+    spec = ArchitectureSpec(arch_name, pb.slices, forward, num_classes=num_classes)
     spec._unpack_pytree = unpack_pytree  # type: ignore[attr-defined]
     spec._forward_pytree = forward_pytree  # type: ignore[attr-defined]
     return spec
