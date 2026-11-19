@@ -23,14 +23,20 @@ PRIOR_LOG_NORM = -0.5 * float(DIM_K) * LOG_2PI
 class SgrAResolveModel:
     """Static 48x48 RESOLVE correlated sky model with L2-resident real-stacked Fourier matrices."""
 
-    def __init__(self, dataset: SgrADataset, lam: float | None = None):
+    def __init__(
+        self,
+        dataset: SgrADataset,
+        lam: float | None = None,
+        unit_flux: bool | None = None,
+    ):
         self.dataset = dataset
         self.k = DIM_K
         self.grid_n = GRID_N
         self.n_train = int(dataset.n_train)
         self.n_test = int(dataset.n_test)
-        self.F0 = float(dataset.F0)
-        self.lam = float(0.5 * self.n_train if lam is None else lam)
+        self.unit_flux = bool(dataset.unit_flux if unit_flux is None else unit_flux)
+        self.F0 = 1.0 if self.unit_flux else float(dataset.F0)
+        self.lam = float(0.25 * self.n_train if (lam is None and self.unit_flux) else (0.5 * self.n_train if lam is None else lam))
 
         # §4.1 Sky grid: 48 x 48 over FOV = 120 uas (Delta_alpha = 2.5 uas in radians)
         uas_to_rad = math.pi / (180.0 * 3600.0 * 1e6)
@@ -45,7 +51,8 @@ class SgrAResolveModel:
 
         alpha_grid, beta_grid = np.meshgrid(self.alpha_p, self.beta_q, indexing="ij")
         r_grid = np.hypot(alpha_grid, beta_grid)
-        w_fov = np.exp(-0.5 * ((r_grid / (45.0 * uas_to_rad)) ** 4))
+        log_w_fov = -0.5 * ((r_grid / (45.0 * uas_to_rad)) ** 4)
+        w_fov = np.exp(log_w_fov)
 
         # §2.3 & §4.1 Separable 48x48 symmetric orthogonal 1D discrete Hartley transform W_1d
         pm = np.outer(idx, idx)
@@ -70,13 +77,14 @@ class SgrAResolveModel:
         t_spec = sigma_fluct * raw_spec * c_norm
         t_spec[0, 0] = 0.6
 
-        # Positive windowed sky image prefactor (§4.1 Eq. 101)
+        # Positive windowed sky image prefactor (§4.1 Eq. 101, used when unit_flux=False)
         denom_flux = float(np.sum(w_fov) * math.exp(0.5 * sigma_fluct * sigma_fluct))
         scale_w = (self.F0 / denom_flux) * w_fov
 
         self.W_1d = jnp.asarray(w_1d, dtype=jnp.float64)
         self.T_spec = jnp.asarray(t_spec, dtype=jnp.float64)
         self.w_fov = jnp.asarray(w_fov, dtype=jnp.float64)
+        self.log_w_fov = jnp.asarray(log_w_fov, dtype=jnp.float64)
         self.scale_w = jnp.asarray(scale_w, dtype=jnp.float64)
 
         # §2.2 Contiguous float64 real-stacked Fourier matrices F_cat_train and F_cat_test
@@ -161,15 +169,60 @@ class SgrAResolveModel:
             te_kap_j + jnp.log(jax.scipy.special.i0e(te_kap_j)) + LOG_2PI
         )
 
+        # Follow-Up v2 / M3 device arrays (base variances and baseline lengths in Glambda)
+        self.tr_amp_base_var = jnp.asarray(np.square(dataset.train_amp_sigma), dtype=jnp.float64)
+        self.te_amp_base_var = jnp.asarray(np.square(dataset.test_amp_sigma), dtype=jnp.float64)
+        self.tr_cp_base_var = jnp.asarray(np.square(dataset.train_cp_sigma), dtype=jnp.float64)
+        self.te_cp_base_var = jnp.asarray(np.square(dataset.test_cp_sigma), dtype=jnp.float64)
+
+        tr_uv_amp = dataset.uv_uniq_train[dataset.train_amp_uv_idx]
+        te_uv_amp = dataset.uv_uniq_test[dataset.test_amp_uv_idx]
+        self.tr_amp_uvdist_gl = jnp.asarray(
+            dataset.train_amp_uvdist_gl
+            if dataset.train_amp_uvdist_gl is not None
+            else np.hypot(tr_uv_amp[:, 0], tr_uv_amp[:, 1]) / 1e9,
+            dtype=jnp.float64,
+        )
+        self.te_amp_uvdist_gl = jnp.asarray(
+            dataset.test_amp_uvdist_gl
+            if dataset.test_amp_uvdist_gl is not None
+            else np.hypot(te_uv_amp[:, 0], te_uv_amp[:, 1]) / 1e9,
+            dtype=jnp.float64,
+        )
+        self.tr_cp_leg_amp = (
+            jnp.asarray(dataset.train_cp_leg_amp, dtype=jnp.float64)
+            if dataset.train_cp_leg_amp is not None
+            else None
+        )
+        self.te_cp_leg_amp = (
+            jnp.asarray(dataset.test_cp_leg_amp, dtype=jnp.float64)
+            if dataset.test_cp_leg_amp is not None
+            else None
+        )
+        self.tr_cp_leg_uvdist_gl = (
+            jnp.asarray(dataset.train_cp_leg_uvdist_gl, dtype=jnp.float64)
+            if dataset.train_cp_leg_uvdist_gl is not None
+            else None
+        )
+        self.te_cp_leg_uvdist_gl = (
+            jnp.asarray(dataset.test_cp_leg_uvdist_gl, dtype=jnp.float64)
+            if dataset.test_cp_leg_uvdist_gl is not None
+            else None
+        )
+
     def with_lambda(self, new_lam: float) -> "SgrAResolveModel":
-        return SgrAResolveModel(self.dataset, lam=float(new_lam))
+        return SgrAResolveModel(self.dataset, lam=float(new_lam), unit_flux=self.unit_flux)
 
     # ------------------------------------------------------------------
     # Batched forward passes (pure real float64 cuBLAS dgemm)
     # ------------------------------------------------------------------
 
     def sky_images_batch(self, xi_batch: jnp.ndarray) -> jnp.ndarray:
-        """Map latent batch (B, 2304) -> positive sky images (B, 48, 48) in Jy/pixel."""
+        """Map latent batch (B, 2304) -> positive sky images (B, 48, 48).
+
+        When `unit_flux=True`, normalizes via spatial softmax so sum_{p,q} I_{p,q} == 1.0
+        (and thus zero-baseline visibility |V(0, 0)| == 1.0 to machine precision).
+        """
         bsz = xi_batch.shape[0]
         xi_2d = self.T_spec[None, :, :] * xi_batch.reshape(bsz, GRID_N, GRID_N)
         # Right multiply by W_1d^T = W_1d via single (B*48, 48) @ (48, 48) dgemm
@@ -186,7 +239,14 @@ class SgrAResolveModel:
             precision=jax.lax.Precision.HIGHEST,
         ).reshape(bsz, GRID_N, GRID_N)
         field = jnp.swapaxes(field_t, 1, 2)
+        if self.unit_flux:
+            log_raw = (self.log_w_fov[None, :, :] + field).reshape(bsz, DIM_K)
+            return jax.nn.softmax(log_raw, axis=1).reshape(bsz, GRID_N, GRID_N)
         return self.scale_w[None, :, :] * jnp.exp(field)
+
+    def zero_baseline_visibility_batch(self, xi_batch: jnp.ndarray) -> jnp.ndarray:
+        """Compute V(u=0, v=0) = sum_{p,q} I_{p,q}(xi) for batch (B, 2304)."""
+        return jnp.sum(self.sky_images_batch(xi_batch), axis=(1, 2))
 
     def _ell_from_sky_flat(
         self,
@@ -330,10 +390,12 @@ class SgrAResolveModel:
         cp_max = np.asarray(self.tr_cp_kappa - self.tr_cp_norm_const, dtype=np.float64)
         return np.concatenate([amp_max, cp_max], axis=0)
 
-    def observables_batch(
+    def observables_and_cosdiff_batch(
         self, xi_batch: jnp.ndarray, split: str = "train"
-    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
-        """Compute model visibility amplitudes (B, n_amp) in Jy and model closure phases (B, n_cp) in rad."""
+    ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        """Compute model visibility amplitudes (B, n_amp), closure phases (B, n_cp),
+        and softened cos(psi_model - psi_obs) (B, n_cp).
+        """
         img_flat = self.sky_images_batch(xi_batch).reshape(xi_batch.shape[0], DIM_K)
         if split == "train":
             f_cat_t = self.F_cat_train_T
@@ -342,6 +404,7 @@ class SgrAResolveModel:
             i1, s1 = self.tr_cp_i1, self.tr_cp_s1
             i2, s2 = self.tr_cp_i2, self.tr_cp_s2
             i3, s3 = self.tr_cp_i3, self.tr_cp_s3
+            cos_psi, sin_psi = self.tr_cp_cos_psi, self.tr_cp_sin_psi
         elif split == "test":
             f_cat_t = self.F_cat_test_T
             n_u = self.n_uniq_test
@@ -349,6 +412,7 @@ class SgrAResolveModel:
             i1, s1 = self.te_cp_i1, self.te_cp_s1
             i2, s2 = self.te_cp_i2, self.te_cp_s2
             i3, s3 = self.te_cp_i3, self.te_cp_s3
+            cos_psi, sin_psi = self.te_cp_cos_psi, self.te_cp_sin_psi
         else:
             raise ValueError(f"Unknown split: {split}")
 
@@ -367,6 +431,16 @@ class SgrAResolveModel:
         b_re = x12 * x3 - y12 * y3
         b_im = x12 * y3 + y12 * x3
         mod_cp = jnp.arctan2(b_im, b_re)
+        rot_re = b_re * cos_psi[None, :] + b_im * sin_psi[None, :]
+        b_abs = jnp.sqrt(b_re * b_re + b_im * b_im + self.cp_eps_sq)
+        cos_diff = rot_re / b_abs
+        return mod_amp, mod_cp, cos_diff
+
+    def observables_batch(
+        self, xi_batch: jnp.ndarray, split: str = "train"
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        """Compute model visibility amplitudes (B, n_amp) and model closure phases (B, n_cp) in rad."""
+        mod_amp, mod_cp, _ = self.observables_and_cosdiff_batch(xi_batch, split=split)
         return mod_amp, mod_cp
 
     # ------------------------------------------------------------------

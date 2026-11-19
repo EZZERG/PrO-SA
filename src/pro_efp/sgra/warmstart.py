@@ -288,6 +288,49 @@ def _save_bayes_cache(bayes_dir: Path, prefix: str, res: Dict[str, Any]) -> None
         json.dump(clean, f, indent=2, sort_keys=True)
 
 
+def find_static_map(
+    model: SgrAResolveModel,
+    beta_bayes: float = 1.0,
+    n_steps: int = 1200,
+    lr_init: float = 0.03,
+) -> Tuple[np.ndarray, float, float, float]:
+    """Compute MAP sky xi_map under prior N(0, I_k) and likelihood temperature beta_bayes,
+    returning (xi_map, red_chi2_total, red_chi2_amp, red_chi2_cp).
+    """
+
+    @jax.jit
+    def _opt() -> jnp.ndarray:
+        def loss_fn(xi_s: jnp.ndarray) -> jnp.ndarray:
+            u_b, _, _ = model.bayes_data_pot_and_grad_batch(xi_s[None, :], beta_bayes)
+            return 0.5 * jnp.sum(xi_s * xi_s) + u_b[0]
+
+        vg_fn = jax.value_and_grad(loss_fn)
+        z0 = jnp.zeros(model.k, dtype=jnp.float64)
+
+        def body(carry, t_f):
+            xi_c, m_c, v_c = carry
+            _, g_c = vg_fn(xi_c)
+            gn = jnp.linalg.norm(g_c)
+            g_clip = jnp.where(gn > 50.0, g_c * (50.0 / gn), g_c)
+            m_n = 0.9 * m_c + 0.1 * g_clip
+            v_n = 0.999 * v_c + 0.001 * (g_clip * g_clip)
+            t1 = t_f + 1.0
+            lr = lr_init * 0.5 * (1.0 + jnp.cos(jnp.pi * t_f / float(n_steps)))
+            m_hat = m_n / (1.0 - jnp.power(0.9, t1))
+            v_hat = v_n / (1.0 - jnp.power(0.999, t1))
+            xi_n = xi_c - lr * m_hat / (jnp.sqrt(v_hat) + 1e-8)
+            return (xi_n, m_n, v_n), None
+
+        (xi_opt, _, _), _ = jax.lax.scan(
+            body, (z0, z0, z0), jnp.arange(n_steps, dtype=jnp.float64)
+        )
+        return xi_opt
+
+    xi_j = _opt()
+    red_tot, red_amp, red_cp = model.train_chi2_single(xi_j)
+    return np.asarray(xi_j, dtype=np.float64), float(red_tot), float(red_amp), float(red_cp)
+
+
 def build_or_load_warmstart(
     model: SgrAResolveModel,
     cache_path: Path | None = None,
@@ -297,6 +340,12 @@ def build_or_load_warmstart(
     m_ref_draws: int = 72_000,
     seed: int = 20260407,
     force_recompute: bool = False,
+    allow_archive_reuse: bool = True,
+    enforce_step_assertions: bool = True,
+    mb_c_per_cohort: int = 8,
+    mb_n_warmup: int = 1500,
+    mb_n_retained: int = 4500,
+    mb_m_rep: int = 20,
 ) -> WarmStartBundle:
     """Build or load the interior-mixture warm-start bundle and frozen M_block preconditioner."""
     if cache_path is not None and cache_path.exists() and not force_recompute:
@@ -304,7 +353,8 @@ def build_or_load_warmstart(
         if (
             "q_low" in d.files
             and abs(float(d["lam"]) - model.lam) < 1e-9
-            and d["theta_pool"].shape[0] >= 512
+            and int(d["s0_pool"].shape[0]) == model.n_train
+            and d["theta_pool"].shape[0] >= 128
         ):
             bundle = WarmStartBundle(
                 lam=float(d["lam"]),
@@ -335,15 +385,16 @@ def build_or_load_warmstart(
                 burnin_accept_mb=float(d["burnin_accept_mb"]),
                 elapsed_sec=float(d["elapsed_sec"]),
             )
-            assert bundle.eps_phmc >= 0.015, f"eps_phmc={bundle.eps_phmc} < 0.015"
-            assert bundle.eps_pmala >= 0.020, f"eps_pmala={bundle.eps_pmala} < 0.020"
-            assert bundle.beta_pcn >= 0.003, f"beta_pcn={bundle.beta_pcn} < 0.003"
+            if enforce_step_assertions:
+                assert bundle.eps_phmc >= 0.015, f"eps_phmc={bundle.eps_phmc} < 0.015"
+                assert bundle.eps_pmala >= 0.020, f"eps_pmala={bundle.eps_pmala} < 0.020"
+                assert bundle.beta_pcn >= 0.003, f"beta_pcn={bundle.beta_pcn} < 0.003"
             return bundle
 
     t0 = time.perf_counter()
     beta_match = float(model.lam) / float(model.n_train)
 
-    if archive_mb_path is None and cache_path is not None:
+    if allow_archive_reuse and archive_mb_path is None and cache_path is not None:
         cand = (
             cache_path.parent.parent
             / "sgra_resolve_100k_singular_s0_archive"
@@ -353,9 +404,13 @@ def build_or_load_warmstart(
             archive_mb_path = cand
 
     loaded_mb_pool = False
-    if archive_mb_path is not None and archive_mb_path.exists():
+    if allow_archive_reuse and archive_mb_path is not None and archive_mb_path.exists():
         d_arch = np.load(archive_mb_path, allow_pickle=False)
-        if abs(float(d_arch["lam"]) - model.lam) < 1e-9 and d_arch["theta_pool"].shape[0] >= 512:
+        if (
+            abs(float(d_arch["lam"]) - model.lam) < 1e-9
+            and int(d_arch["s0_pool"].shape[0]) == model.n_train
+            and d_arch["theta_pool"].shape[0] >= 512
+        ):
             xi_map_np = np.asarray(d_arch["xi_map"], dtype=np.float64)
             red_chi2 = float(d_arch["map_red_chi2"])
             red_chi2_amp = float(d_arch["map_red_chi2_amp"])
@@ -373,37 +428,10 @@ def build_or_load_warmstart(
     if not loaded_mb_pool:
         from pro_efp.sgra.evaluator import sample_bayesian_reference_nrpt
 
-        @jax.jit
-        def _find_mb_map() -> jnp.ndarray:
-            def loss_fn(xi_s: jnp.ndarray) -> jnp.ndarray:
-                u_b, _, _ = model.bayes_data_pot_and_grad_batch(xi_s[None, :], beta_match)
-                return 0.5 * jnp.sum(xi_s * xi_s) + u_b[0]
-
-            vg_fn = jax.value_and_grad(loss_fn)
-            z0 = jnp.zeros(model.k, dtype=jnp.float64)
-
-            def body(carry, t_f):
-                xi_c, m_c, v_c = carry
-                _, g_c = vg_fn(xi_c)
-                gn = jnp.linalg.norm(g_c)
-                g_clip = jnp.where(gn > 50.0, g_c * (50.0 / gn), g_c)
-                m_n = 0.9 * m_c + 0.1 * g_clip
-                v_n = 0.999 * v_c + 0.001 * (g_clip * g_clip)
-                t1 = t_f + 1.0
-                lr = 0.03 * 0.5 * (1.0 + jnp.cos(jnp.pi * t_f / 1200.0))
-                m_hat = m_n / (1.0 - jnp.power(0.9, t1))
-                v_hat = v_n / (1.0 - jnp.power(0.999, t1))
-                xi_n = xi_c - lr * m_hat / (jnp.sqrt(v_hat) + 1e-8)
-                return (xi_n, m_n, v_n), None
-
-            (xi_opt, _, _), _ = jax.lax.scan(
-                body, (z0, z0, z0), jnp.arange(1200, dtype=jnp.float64)
-            )
-            return xi_opt
-
-        xi_map_j = _find_mb_map()
-        xi_map_np = np.asarray(xi_map_j, dtype=np.float64)
-        red_chi2, red_chi2_amp, red_chi2_cp = model.train_chi2_single(xi_map_j)
+        xi_map_np, red_chi2, red_chi2_amp, red_chi2_cp = find_static_map(
+            model, beta_bayes=beta_match
+        )
+        xi_map_j = jnp.asarray(xi_map_np, dtype=jnp.float64)
 
         k_pert, k_init_pool, k_burn = jax.random.split(jax.random.PRNGKey(int(seed)), 3)
         zeta_32 = jax.random.normal(k_pert, shape=(32, model.k), dtype=jnp.float64)
@@ -434,11 +462,13 @@ def build_or_load_warmstart(
             (xi_fin, _, _, _, _), acc_hist = jax.lax.scan(
                 step_fn, (xi_start, u0, g0, ell0, da0), jnp.arange(300, dtype=jnp.int32)
             )
-            return xi_fin, float(jnp.mean(acc_hist[-50:]))
+            return xi_fin, jnp.mean(acc_hist[-50:])
 
-        pilot_theta_j, burnin_acc = _run_mb_pilot(xi_pilot_0, k_burn)
+        pilot_theta_j, burnin_acc_j = _run_mb_pilot(xi_pilot_0, k_burn)
+        burnin_acc = float(burnin_acc_j)
         print(
-            "  [Warm-Start] Running Matched-Bayes NRPT-pHMC (M_rep=20, 1500+4500 DEO rounds)...",
+            f"  [Warm-Start] Running Matched-Bayes NRPT-pHMC (C={2 * mb_c_per_cohort}, "
+            f"M_rep={mb_m_rep}, {mb_n_warmup}+{mb_n_retained} DEO rounds)...",
             flush=True,
         )
         mb_res = sample_bayesian_reference_nrpt(
@@ -447,6 +477,10 @@ def build_or_load_warmstart(
             xi_map=xi_map_np,
             bank_theta=np.asarray(pilot_theta_j, dtype=np.float64),
             eval_seed=9101,
+            c_per_cohort=mb_c_per_cohort,
+            n_warmup=mb_n_warmup,
+            n_retained=mb_n_retained,
+            m_rep=mb_m_rep,
         )
         if bayes_cache_dir is None and cache_path is not None:
             bayes_cache_dir = cache_path.parent / "bayes"
@@ -455,6 +489,16 @@ def build_or_load_warmstart(
 
         theta_pool_np = np.asarray(mb_res["retained_xi_pool"], dtype=np.float64)
         ell_pool_np = np.asarray(mb_res["retained_ell_pool"], dtype=np.float64)
+        if theta_pool_np.shape[0] < 128 and "thinned_theta_draws" in mb_res:
+            th_alt = np.asarray(mb_res["thinned_theta_draws"], dtype=np.float64)
+            if th_alt.shape[0] > theta_pool_np.shape[0]:
+                idx_alt = np.linspace(0, th_alt.shape[0] - 1, min(720, th_alt.shape[0]), dtype=np.int64)
+                theta_pool_np = th_alt[idx_alt]
+                ell_chunks = [
+                    np.asarray(model.ell_train_batch(jnp.asarray(theta_pool_np[i0 : i0 + 256], dtype=jnp.float64)))
+                    for i0 in range(0, theta_pool_np.shape[0], 256)
+                ]
+                ell_pool_np = np.concatenate(ell_chunks, axis=0)
         s_mb_pool_np = np.asarray(mb_res["s0_full_pool"], dtype=np.float64)
 
     # -------------------------------------------------------------------------
@@ -500,12 +544,13 @@ def build_or_load_warmstart(
     # -------------------------------------------------------------------------
     s0_j = jnp.asarray(s0_pool_np, dtype=jnp.float64)
 
-    # Initial M_block fit from 360 MB pool draws + 360 Pi_ref draws (720 Q_bar_0 draws)
+    # Initial M_block fit from up to 360 MB pool draws + matching Pi_ref draws
+    n_mb_sub = min(360, int(theta_pool_np.shape[0]))
     ref_360 = xi_sym_j[None, :] + jax.random.normal(
-        k_metric_ref, shape=(360, model.k), dtype=jnp.float64
+        k_metric_ref, shape=(max(360, n_mb_sub), model.k), dtype=jnp.float64
     )
     ens_q0 = jnp.concatenate(
-        [jnp.asarray(theta_pool_np[:360], dtype=jnp.float64), ref_360], axis=0
+        [jnp.asarray(theta_pool_np[:n_mb_sub], dtype=jnp.float64), ref_360[:n_mb_sub]], axis=0
     )
     _, g_q0_init, _ = model.U_s_and_grad_batch(ens_q0, s0_j)
     q_low_0, lam_low_0, var_high_0 = fit_block_eigenspace_metric(np.asarray(g_q0_init))
@@ -513,8 +558,9 @@ def build_or_load_warmstart(
     om_high_0 = 1.0 / np.sqrt(1.0 + var_high_0)
 
     # Equilibrate 64 calibration chains on Q_{z_0} for 120 M_block HMC steps and refine M_block once
+    idx_32 = np.arange(32, dtype=np.int64) % int(theta_pool_np.shape[0])
     cal_init_64 = jnp.concatenate(
-        [jnp.asarray(theta_pool_np[:32], dtype=jnp.float64), ref_360[:32]], axis=0
+        [jnp.asarray(theta_pool_np[idx_32], dtype=jnp.float64), ref_360[:32]], axis=0
     )
 
     @jax.jit
@@ -700,16 +746,17 @@ def build_or_load_warmstart(
         elapsed_sec=elapsed,
     )
 
-    # Mandatory §3 Fix B.2 sanity assertions before launching Gate A:
-    assert bundle.eps_phmc >= 0.015, (
-        f"Step-size sanity check failed: eps_phmc={bundle.eps_phmc:.6f} < 0.015"
-    )
-    assert bundle.eps_pmala >= 0.020, (
-        f"Step-size sanity check failed: eps_pmala={bundle.eps_pmala:.6f} < 0.020"
-    )
-    assert bundle.beta_pcn >= 0.003, (
-        f"Step-size sanity check failed: beta_pcn={bundle.beta_pcn:.6f} < 0.003"
-    )
+    # Legacy §3 Fix B.2 sanity assertions (disabled in Follow-Up v2 per §0 Rule 1)
+    if enforce_step_assertions:
+        assert bundle.eps_phmc >= 0.015, (
+            f"Step-size sanity check failed: eps_phmc={bundle.eps_phmc:.6f} < 0.015"
+        )
+        assert bundle.eps_pmala >= 0.020, (
+            f"Step-size sanity check failed: eps_pmala={bundle.eps_pmala:.6f} < 0.020"
+        )
+        assert bundle.beta_pcn >= 0.003, (
+            f"Step-size sanity check failed: beta_pcn={bundle.beta_pcn:.6f} < 0.003"
+        )
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)

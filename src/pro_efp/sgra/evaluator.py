@@ -638,7 +638,7 @@ def _get_compiled_nrpt_kernels(
                 rt_acc + rt_inc,
                 sw_acc + sw_m,
                 hmc_acc + hmc_m,
-            ), (psi_top, ell_tr_top, ell_te_top, amp_te_top, dpsi_pre)
+            ), (psi_top, ell_tr_top, ell_te_top, amp_te_top, dpsi_pre, xi_top)
 
         init_c = (
             xi_all,
@@ -686,6 +686,9 @@ def _run_nrpt_pass(
     top8_ref_sd: float = 1.0,
     u8_ref_low: np.ndarray | None = None,
     eval_seed: int = 12345,
+    init_betas: np.ndarray | None = None,
+    init_eps: np.ndarray | None = None,
+    n_thin_thetas: int = 2000,
 ) -> Dict[str, Any]:
     """Execute one full NRPT-pHMC pass with fixed deterministic DEO round counts."""
     t0 = time.perf_counter()
@@ -725,8 +728,12 @@ def _run_nrpt_pass(
     top8_ref_sd_f = float(top8_ref_sd)
     top8_ref_sd_j = jnp.float64(top8_ref_sd_f)
 
-    # Initial beta schedule
-    if mode == "bayes":
+    # Initial beta schedule (warm-started from previous checkpoint if provided)
+    if init_betas is not None and len(init_betas) == m_rep + 1:
+        betas_np = np.asarray(init_betas, dtype=np.float64).copy()
+        betas_np[0] = 0.0
+        betas_np[-1] = 1.0
+    elif mode == "bayes":
         betas_np = np.empty(m_rep + 1, dtype=np.float64)
         betas_np[0] = 0.0
         betas_np[1:] = np.geomspace(8e-5, 1.0, m_rep)
@@ -766,7 +773,11 @@ def _run_nrpt_pass(
     dir_tag = jnp.zeros((n_ladders, m_rep + 1), dtype=jnp.int32).at[:, 0].set(1)
 
     eps_cap = 1.50 / float(l_eval)
-    da_state = jax.vmap(init_dual_averaging)(jnp.full((m_rep,), 0.30, dtype=jnp.float64))
+    if init_eps is not None and len(init_eps) == m_rep:
+        eps_start = jnp.clip(jnp.asarray(init_eps, dtype=jnp.float64), 1e-3, eps_cap)
+    else:
+        eps_start = jnp.full((m_rep,), 0.30, dtype=jnp.float64)
+    da_state = jax.vmap(init_dual_averaging)(eps_start)
     base_key = jax.random.PRNGKey(8_000_000 + int(eval_seed))
 
     # Warm-up epochs of 100 rounds:
@@ -858,16 +869,21 @@ def _run_nrpt_pass(
     lam_low_j = jnp.asarray(lam_low_np, dtype=jnp.float64)
     var_high_j = jnp.asarray(var_high_np, dtype=jnp.float64)
 
-    # Retained DEO rounds in blocks of 100 (pure 2-level scan)
+    # Retained DEO rounds in blocks of up to 100 (handles arbitrary n_retained such as 1,250)
     ret_blk = 100
-    n_ret_blks = n_retained // ret_blk
+    n_full_blks = n_retained // ret_blk
+    rem_ret = n_retained % ret_blk
+    blk_sizes = [ret_blk] * n_full_blks + ([rem_ret] if rem_ret > 0 else [])
+
+    round_stride = max(1, n_retained // max(n_thin_thetas // max(n_ladders, 1), 1))
     psi_list, ell_tr_list, ell_te_list, amp_te_list, dpsi_list = [], [], [], [], []
-    xi_pool_list, ell_pool_list = [], []
+    xi_pool_list, ell_pool_list, xi_thin_list = [], [], []
     rt_total = np.zeros(n_ladders, dtype=np.int64)
     sw_sum = np.zeros(m_rep, dtype=np.float64)
     hmc_sum = np.zeros(m_rep, dtype=np.float64)
 
-    for _ in range(n_ret_blks):
+    global_r = 0
+    for blk_len in blk_sizes:
         (
             xi_all,
             u_all,
@@ -880,7 +896,7 @@ def _run_nrpt_pass(
             outs_b,
         ) = ret_jit(
             jnp.int32(cur_round),
-            ret_blk,
+            blk_len,
             base_key,
             xi_all,
             u_all,
@@ -897,7 +913,7 @@ def _run_nrpt_pass(
             top8_ref_sd_j,
             aux_j,
         )
-        psi_b, ell_tr_b, ell_te_b, amp_te_b, dpsi_b = outs_b
+        psi_b, ell_tr_b, ell_te_b, amp_te_b, dpsi_b, xi_top_b = outs_b
         psi_list.append(np.asarray(psi_b))
         ell_tr_list.append(np.asarray(ell_tr_b))
         ell_te_list.append(np.asarray(ell_te_b))
@@ -905,32 +921,45 @@ def _run_nrpt_pass(
         dpsi_list.append(np.asarray(dpsi_b))
         xi_pool_list.append(np.asarray(xi_all[:, -1, :]))
         ell_pool_list.append(np.asarray(ell_all[:, -1, :]))
+
+        keep_local = [r for r in range(blk_len) if (global_r + r) % round_stride == 0]
+        if keep_local:
+            xi_thin_list.append(np.asarray(xi_top_b)[keep_local].reshape(-1, model.k))
+
         rt_total += np.asarray(rt_b, dtype=np.int64)
-        sw_sum += np.asarray(sw_b, dtype=np.float64)
-        hmc_sum += np.asarray(hmc_b, dtype=np.float64)
-        cur_round += ret_blk
+        sw_sum += float(blk_len) * np.asarray(sw_b, dtype=np.float64)
+        hmc_sum += float(blk_len) * np.asarray(hmc_b, dtype=np.float64)
+        cur_round += blk_len
+        global_r += blk_len
 
     elapsed = time.perf_counter() - t0
 
-    psi_draws = np.concatenate(psi_list, axis=0)          # (R, 16)
-    ell_tr_draws = np.concatenate(ell_tr_list, axis=0)    # (R, 16, n_train)
-    ell_te_draws = np.concatenate(ell_te_list, axis=0)    # (R, 16, n_test)
-    amp_te_draws = np.concatenate(amp_te_list, axis=0)    # (R, 16, n_amp_test)
-    dpsi_draws = np.concatenate(dpsi_list, axis=0)        # (R, 16, M+1)
-    retained_xi_pool = np.concatenate(xi_pool_list, axis=0)    # (720, 2304)
-    retained_ell_pool = np.concatenate(ell_pool_list, axis=0)  # (720, n_train)
+    psi_draws = np.concatenate(psi_list, axis=0)          # (R, C)
+    ell_tr_draws = np.concatenate(ell_tr_list, axis=0)    # (R, C, n_train)
+    ell_te_draws = np.concatenate(ell_te_list, axis=0)    # (R, C, n_test)
+    amp_te_draws = np.concatenate(amp_te_list, axis=0)    # (R, C, n_amp_test)
+    dpsi_draws = np.concatenate(dpsi_list, axis=0)        # (R, C, M+1)
+    retained_xi_pool = np.concatenate(xi_pool_list, axis=0)
+    retained_ell_pool = np.concatenate(ell_pool_list, axis=0)
+    if xi_thin_list:
+        thinned_theta_draws = np.concatenate(xi_thin_list, axis=0)
+        if thinned_theta_draws.shape[0] > n_thin_thetas:
+            sel_t = np.linspace(0, thinned_theta_draws.shape[0] - 1, n_thin_thetas, dtype=np.int64)
+            thinned_theta_draws = thinned_theta_draws[sel_t]
+    else:
+        thinned_theta_draws = retained_xi_pool
 
     # Subsample up to 256 evenly spaced sky draws for posterior sky visualization
-    n_pool_xi = retained_xi_pool.shape[0]
+    n_pool_xi = thinned_theta_draws.shape[0]
     sky_idx = np.linspace(0, n_pool_xi - 1, min(256, n_pool_xi), dtype=np.int64)
-    sky_draws = retained_xi_pool[sky_idx]
+    sky_draws = thinned_theta_draws[sky_idx]
 
-    psi_chains = psi_draws.T  # (16, R)
+    psi_chains = psi_draws.T  # (C, R)
     rhat_psi, ess_psi = compute_rank_split_rhat_and_bulk_ess(psi_chains)
     rt_coh1 = int(np.sum(rt_total[:c_per_cohort]))
     rt_coh2 = int(np.sum(rt_total[c_per_cohort:]))
-    swap_rates = sw_sum / float(n_ret_blks)
-    hmc_rates = hmc_sum / float(n_ret_blks)
+    swap_rates = sw_sum / float(max(n_retained, 1))
+    hmc_rates = hmc_sum / float(max(n_retained, 1))
     min_swap = float(np.min(swap_rates))
 
     log_z_bar, log_z_ss = estimate_log_z_bar_and_ss(dpsi_draws, betas_np)
@@ -941,6 +970,7 @@ def _run_nrpt_pass(
         "ell_te_draws": ell_te_draws,
         "amp_te_draws": amp_te_draws,
         "sky_draws": sky_draws,
+        "thinned_theta_draws": thinned_theta_draws,
         "retained_xi_pool": retained_xi_pool,
         "retained_ell_pool": retained_ell_pool,
         "betas": betas_np,
@@ -1452,11 +1482,15 @@ def sample_bayesian_reference_nrpt(
     xi_map: np.ndarray | None = None,
     bank_theta: np.ndarray | None = None,
     eval_seed: int = 9001,
+    c_per_cohort: int = 8,
+    n_warmup: int = 1500,
+    n_retained: int = 4500,
+    m_rep: int = 20,
+    n_thin_thetas: int = 2000,
 ) -> Dict[str, Any]:
     """Sample Matched-Bayes (lambda_bayes = lam) or Original-Bayes (lambda_bayes = n_train)
-    using deterministic step-based NRPT-pHMC: M_rep = 20, 1,500 warm-up + 4,500 retained DEO rounds
-    (L_eval = 4 leapfrog steps/round). Also returns `s0_full_pool` (logmeanexp over all 72,000
-    retained draws across cohorts) and `retained_xi_pool` / `retained_ell_pool` for warm-starting PrO.
+    using deterministic step-based NRPT-pHMC (default: C=16, M_rep=20, 1,500+4,500 DEO rounds).
+    Also returns `s0_full_pool`, `thinned_theta_draws`, `retained_xi_pool`, `retained_ell_pool`.
     """
     use_xi_map = xi_map if xi_map is not None else bundle.xi_map  # type: ignore[union-attr]
     use_bank = bank_theta if bank_theta is not None else bundle.theta_pool  # type: ignore[union-attr]
@@ -1468,30 +1502,30 @@ def sample_bayesian_reference_nrpt(
         mode="bayes",
         aux_param=beta_b,
         bank_theta=use_bank,
-        n_warmup=1500,
-        n_retained=4500,
-        m_rep=20,
+        n_warmup=n_warmup,
+        n_retained=n_retained,
+        m_rep=m_rep,
         l_eval=4,
+        c_per_cohort=c_per_cohort,
         eval_seed=eval_seed,
+        n_thin_thetas=n_thin_thetas,
     )
 
     pred = _predictive_metrics_from_draws(
         model, raw["ell_tr_draws"], raw["ell_te_draws"], raw["amp_te_draws"]
     )
 
-    # Full retained draw pool s_{0,i} = logsumexp_r ell_i(xi_MB^(r)) - log(M_pool) across all 72,000 draws!
     flat_ell_all = raw["ell_tr_draws"].reshape(-1, model.n_train)
     m_pool_total = flat_ell_all.shape[0]
     s0_full_pool = logsumexp(flat_ell_all, axis=0) - math.log(float(m_pool_total))
 
-    # Inter-cohort Z-score on Bayesian Train NLL for resolution flag
     log_mu_ch = pred["log_mu_tr_chains"]
     nll_ch = -np.mean(log_mu_ch, axis=1)
     c_half = len(nll_ch) // 2
     nll_c1 = float(np.mean(nll_ch[:c_half]))
     nll_c2 = float(np.mean(nll_ch[c_half:]))
-    se_c1 = float(np.std(nll_ch[:c_half], ddof=1) / math.sqrt(float(c_half)))
-    se_c2 = float(np.std(nll_ch[c_half:], ddof=1) / math.sqrt(float(c_half)))
+    se_c1 = float(np.std(nll_ch[:c_half], ddof=1) / math.sqrt(float(c_half))) if c_half > 1 else 0.0
+    se_c2 = float(np.std(nll_ch[c_half:], ddof=1) / math.sqrt(float(c_half))) if c_half > 1 else 0.0
     coh_z_score = abs(nll_c1 - nll_c2) / max(math.hypot(se_c1, se_c2), 1e-12)
     unresolved = bool((coh_z_score > 2.5) or (raw["min_swap_accept"] < 0.20))
 
@@ -1530,6 +1564,7 @@ def sample_bayesian_reference_nrpt(
         "coh_z_score": coh_z_score,
         "unresolved": unresolved,
         "gates_passed": not unresolved,
+        "n_chains": raw["n_chains"],
         "m_rep": raw["m_rep"],
         "l_eval": raw["l_eval"],
         "n_warmup": raw["n_warmup"],
@@ -1537,7 +1572,176 @@ def sample_bayesian_reference_nrpt(
         "m_pool_total": int(m_pool_total),
         "elapsed_sec": raw["elapsed_sec"],
         "sky_draws": raw["sky_draws"],
+        "thinned_theta_draws": raw["thinned_theta_draws"],
         "s0_full_pool": s0_full_pool,
         "retained_xi_pool": raw["retained_xi_pool"],
         "retained_ell_pool": raw["retained_ell_pool"],
+    }
+
+
+NRPT_BUDGET_SPECS: Dict[str, Dict[str, Any]] = {
+    "full": {"c_per_cohort": 16, "n_warmup": 1000, "n_retained": 5000, "m_rep": 12, "top8_ref_sd": 1.5},
+    "full_t0": {"c_per_cohort": 16, "n_warmup": 1000, "n_retained": 5000, "m_rep": 16, "top8_ref_sd": 1.5},
+    "half": {"c_per_cohort": 16, "n_warmup": 500, "n_retained": 2000, "m_rep": 12, "top8_ref_sd": 1.5},
+    "quarter": {"c_per_cohort": 8, "n_warmup": 400, "n_retained": 1250, "m_rep": 12, "top8_ref_sd": 1.5},
+}
+
+
+def evaluate_checkpoint_nrpt_budget(
+    model: SgrAResolveModel,
+    bundle: WarmStartBundle,
+    s_ckpt: np.ndarray,
+    theta_ckpt: np.ndarray,
+    budget: str = "full",
+    eval_seed: int = 1001,
+    init_betas: np.ndarray | None = None,
+    init_eps: np.ndarray | None = None,
+    n_thin_thetas: int = 2000,
+    n_warmup_override: int | None = None,
+    n_retained_override: int | None = None,
+) -> Dict[str, Any]:
+    """Evaluate a PrO checkpoint (s_t, theta_t) under an explicit Follow-Up v2 NRPT budget
+    (`full`, `full_t0`, `half`, `quarter`), with optional ladder warm-starting (§7.1–7.2).
+    """
+    if budget not in NRPT_BUDGET_SPECS:
+        raise ValueError(f"Unknown NRPT budget '{budget}'; expected one of {sorted(NRPT_BUDGET_SPECS)}")
+    spec = NRPT_BUDGET_SPECS[budget]
+    s_vec = np.asarray(s_ckpt, dtype=np.float64)
+    th_bank = np.asarray(theta_ckpt, dtype=np.float64)
+
+    n_warm = spec["n_warmup"] if n_warmup_override is None else int(n_warmup_override)
+    n_ret = spec["n_retained"] if n_retained_override is None else int(n_retained_override)
+
+    raw = _run_nrpt_pass(
+        model=model,
+        xi_map=bundle.xi_map,
+        mode="tilt",
+        aux_param=s_vec,
+        bank_theta=th_bank,
+        n_warmup=n_warm,
+        n_retained=n_ret,
+        m_rep=spec["m_rep"],
+        l_eval=4,
+        c_per_cohort=spec["c_per_cohort"],
+        top8_ref_sd=spec["top8_ref_sd"],
+        u8_ref_low=bundle.q_low[:, -8:],
+        eval_seed=eval_seed,
+        init_betas=init_betas,
+        init_eps=init_eps,
+        n_thin_thetas=n_thin_thetas,
+    )
+
+    pred = _predictive_metrics_from_draws(
+        model, raw["ell_tr_draws"], raw["ell_te_draws"], raw["amp_te_draws"]
+    )
+    log_mu_ch = pred["log_mu_tr_chains"]
+    g_deb, g_plug, g_uquad, r_dual = _gap_stats_from_chain_log_mu(log_mu_ch, s_vec)
+    g_se = _jackknife_se_gap(log_mu_ch, s_vec)
+
+    c_half = log_mu_ch.shape[0] // 2
+    g_coh1, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[:c_half], s_vec)
+    g_coh2, _, _, _ = _gap_stats_from_chain_log_mu(log_mu_ch[c_half:], s_vec)
+    se_coh1 = _jackknife_se_gap(log_mu_ch[:c_half], s_vec)
+    se_coh2 = _jackknife_se_gap(log_mu_ch[c_half:], s_vec)
+    se_diff = math.sqrt(se_coh1 * se_coh1 + se_coh2 * se_coh2)
+    coh_diff = abs(g_coh1 - g_coh2)
+    coh_z_score = coh_diff / max(se_diff, 1e-12)
+    unresolved = bool((coh_z_score > 2.5) or (raw["min_swap_accept"] < 0.20))
+
+    a_hat = float(raw["log_z_bar"])
+    lam = float(model.lam)
+    dual_obj = -a_hat + lam - (lam / float(model.n_train)) * float(np.sum(s_vec))
+    primal_obj = dual_obj + lam * g_deb
+
+    bank_metrics = compute_direct_bank_metrics(model, th_bank)
+
+    return {
+        "budget": budget,
+        "gap_debiased": g_deb,
+        "gap_plugin": g_plug,
+        "gap_u_quad": g_uquad,
+        "gap_se": g_se,
+        "r_dual": r_dual,
+        "A_hat_bar": a_hat,
+        "A_hat_ss": float(raw["log_z_ss"]),
+        "dual_obj": dual_obj,
+        "primal_obj": primal_obj,
+        "train_nll": pred["train_nll_debiased"],
+        "train_nll_plugin": pred["train_nll_plugin"],
+        **bank_metrics,
+        "test_nll_nrpt_raw": pred["test_nll"],
+        "test_nll_amp_nrpt_raw": pred["test_nll_amp"],
+        "test_nll_cp_nrpt_raw": pred["test_nll_cp"],
+        "rhat_psi": raw["rhat_psi"],
+        "ess_psi": raw["ess_psi"],
+        "round_trips_coh1": raw["round_trips_coh1"],
+        "round_trips_coh2": raw["round_trips_coh2"],
+        "round_trips_total": raw["round_trips_total"],
+        "min_swap_accept": raw["min_swap_accept"],
+        "coh1_gap": g_coh1,
+        "coh2_gap": g_coh2,
+        "coh_gap_diff": coh_diff,
+        "coh_gap_se": se_diff,
+        "coh_z_score": coh_z_score,
+        "unresolved": unresolved,
+        "n_chains": raw["n_chains"],
+        "m_rep": raw["m_rep"],
+        "n_warmup": raw["n_warmup"],
+        "n_retained": raw["n_retained"],
+        "elapsed_sec": raw["elapsed_sec"],
+        "betas": raw["betas"],
+        "eps_frozen": raw["eps_frozen"],
+        "thinned_theta_draws": raw["thinned_theta_draws"],
+        "sky_draws": raw["sky_draws"],
+    }
+
+
+def sample_posterior_pt4(
+    model: SgrAResolveModel,
+    bundle: WarmStartBundle,
+    mode: str,
+    aux_param: np.ndarray | float,
+    bank_theta: np.ndarray | None = None,
+    n_warmup: int = 500,
+    n_retained: int = 1500,
+    m_rep: int | None = None,
+    n_thin_thetas: int = 2000,
+    eval_seed: int = 33001,
+) -> Dict[str, Any]:
+    """Fast lightweight 4-ladder PT sampler (C = 4, 500 warm-up + 1,500 rounds) for predictive
+    evaluation without running 32-ladder NRPT (§5.2). Returns S = 2,000 thinned beta = 1 draws.
+    """
+    use_bank = bank_theta if bank_theta is not None else bundle.theta_pool
+    use_m_rep = (12 if mode == "tilt" else 16) if m_rep is None else int(m_rep)
+    top8_sd = 1.5 if mode == "tilt" else 1.0
+
+    raw = _run_nrpt_pass(
+        model=model,
+        xi_map=bundle.xi_map,
+        mode=mode,
+        aux_param=aux_param,
+        bank_theta=use_bank,
+        n_warmup=n_warmup,
+        n_retained=n_retained,
+        m_rep=use_m_rep,
+        l_eval=4,
+        n_cohorts=2,
+        c_per_cohort=2,
+        top8_ref_sd=top8_sd,
+        u8_ref_low=bundle.q_low[:, -8:],
+        eval_seed=eval_seed,
+        n_thin_thetas=n_thin_thetas,
+    )
+    return {
+        "thinned_theta_draws": raw["thinned_theta_draws"],
+        "sky_draws": raw["sky_draws"],
+        "rhat_psi": raw["rhat_psi"],
+        "ess_psi": raw["ess_psi"],
+        "min_swap_accept": raw["min_swap_accept"],
+        "round_trips_total": raw["round_trips_total"],
+        "n_chains": raw["n_chains"],
+        "m_rep": raw["m_rep"],
+        "n_warmup": raw["n_warmup"],
+        "n_retained": raw["n_retained"],
+        "elapsed_sec": raw["elapsed_sec"],
     }

@@ -37,6 +37,19 @@ SUBBLOCK_STEPS = 500
 TAIL_AVG_START_EXCLUSIVE = 50_000
 TAIL_AVG_END_INCLUSIVE = 100_000
 
+# Exact per-particle per-outer-step (forward_only_evals, value_and_grad_evals) (§7.4)
+KERNEL_COST_PER_PARTICLE_STEP: Dict[str, Tuple[int, int]] = {
+    "efp_pcn": (4, 0),
+    "efp_phmc": (0, 3),
+    "restarted_efp_phmc": (0, 3),
+    "efp_sghmc": (0, 3),
+    "efp_pmala_r2": (0, 3),
+    "efp_pmala_r1": (0, 2),
+    "efp_ula": (1, 2),
+    "mfld": (1, 2),
+    "efp_hybrid_r4": (1, 9),  # expected cost: 0.75 * 4 * 3 vg + 0.25 * 4 * 1 fwd
+}
+
 _CHUNK_JIT_CACHE: Dict[Tuple[Any, ...], Any] = {}
 
 
@@ -738,10 +751,13 @@ def get_compiled_chunk_runner(
                 last_log_mu = bank_log_mu_hat(ell_full_end)
 
             mean_acc = acc_sum / float(subblock_steps)
-            rel_res = 0.5 * jnp.mean(jnp.square(jnp.expm1(last_log_mu - last_s_prev)))
+            diff_log = last_log_mu - last_s_prev
+            rel_res = 0.5 * jnp.mean(jnp.square(jnp.expm1(diff_log)))
             feat_res = jnp.mean(
                 jnp.square(jnp.exp(last_log_mu) - jnp.exp(last_s_prev))
             )
+            log_ratio_res = jnp.mean(jnp.square(diff_log))
+            bregman_res = jnp.mean(jnp.expm1(jnp.clip(diff_log, -500.0, 50.0)) - diff_log)
             bank_train_nll = -jnp.mean(last_log_mu)
 
             ell_te, _ = model.ell_test_and_amps_batch(end_st.theta)
@@ -753,6 +769,11 @@ def get_compiled_chunk_runner(
                 "mean_accept": mean_acc,
                 "online_rel_res": rel_res,
                 "online_feat_res": feat_res,
+                "online_log_ratio_res": log_ratio_res,
+                "online_bregman_res": bregman_res,
+                "s_min": jnp.min(end_st.s),
+                "s_median": jnp.median(end_st.s),
+                "s_max": jnp.max(end_st.s),
                 "online_bank_train_nll": bank_train_nll,
                 "online_bank_test_nll": bank_test_nll,
                 "s_snapshot": end_st.s,
