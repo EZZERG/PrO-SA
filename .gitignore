@@ -9,6 +9,10 @@ __pycache__/
 # JAX Compilation Cache
 .jax_cache/
 .jax_cache_det/
+.jax_cache_field_level/
+
+# External Cloned Repositories
+external/
 
 # Untracked Plans, Reports, Data, Results, Figures, Snapshots, Logs, and Archives
 markdowns/
