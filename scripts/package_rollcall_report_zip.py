@@ -152,6 +152,51 @@ def build_unified_csv() -> None:
                     nrpt_ess=nr["med_ess_inv"] if nr else "",
                 )
 
+        # Block-EFP Push (Exact Block-Gibbs + HMC)
+        bp_dir = root / "block_efp_push"
+        if bp_dir.exists():
+            for sp in sorted(bp_dir.glob("*_full_summary.json")):
+                bs = json.loads(sp.read_text(encoding="utf-8"))
+                em = bs["efp_meta"]
+                cl = bs["cloud_last_third"]
+                sn = bs["cloud_final_snapshot"]
+                fz = bs.get("frozen_Qz", {})
+                # Pick primary certified frozen entry if available
+                nr = None
+                if "z_bar" in fz:
+                    for ck in ("block_nrpt", "block_gibbs_priorK32", "block_nrpt_tau0p02_R120", "block_gibbs"):
+                        if ck in fz["z_bar"]:
+                            nr = fz["z_bar"][ck]
+                            break
+                add_row(
+                    chamber=chamber, bpv=1.0, group="block_efp", method=bs["slug"], N=em["N"], T=em["T"],
+                    pred_type="cloud_last_third", wall_s=em["wall_seconds"],
+                    nll=cl["nll"], brier=cl["brier"], ece=cl["ece"], acc=cl["test_acc"],
+                    snap_nll=sn["nll"],
+                    nrpt_gap=nr["gap_plugin"] if nr else "",
+                    nrpt_split_gap=nr["gap_split_prod"] if nr else "",
+                    nrpt_qz_nll=nr["nll"] if nr else "",
+                    nrpt_qz_ece=nr["ece"] if nr else "",
+                    nrpt_rhat_lq=nr["rhat_logq"] if nr else "",
+                    nrpt_max_rhat=nr["max_rhat_inv"] if nr else "",
+                    nrpt_ess=nr["med_ess_inv"] if nr else "",
+                )
+        if chamber == "house":
+            ctrl_p = bp_dir / "house_prior_bg_comparison" / "house_prior_bg_summary.json"
+            if ctrl_p.exists():
+                ctrl = json.loads(ctrl_p.read_text(encoding="utf-8"))
+                for cname, cent in ctrl.items():
+                    add_row(
+                        chamber="house", bpv=1.0, group="house_prior_bg_control", method=cname,
+                        N=cent.get("n_chains", ""), T="", pred_type="frozen_Qz_prior_bg",
+                        wall_s=cent.get("wall_seconds", ""),
+                        nll="", brier="", ece="", acc="", snap_nll="",
+                        nrpt_gap=cent["gap_plugin"], nrpt_split_gap=cent["gap_split_prod"],
+                        nrpt_qz_nll=cent["nll"], nrpt_qz_ece=cent["ece"],
+                        nrpt_rhat_lq=cent["rhat_logq"], nrpt_max_rhat=cent["max_rhat_inv"],
+                        nrpt_ess=cent["med_ess_inv"],
+                    )
+
     fieldnames = list(rows[0].keys())
     with open(UNIFIED_CSV, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -167,6 +212,7 @@ def build_zip() -> None:
     portable_report = report_txt.replace("../figures/rollcall/", "figures/")
 
     fig_stems = [
+        "paper_block_efp_qz_breakthrough",
         "paper_senate_prediction_anatomy",
         "paper_house_prediction_anatomy",
         "paper_matched_N_comparison",
@@ -187,6 +233,9 @@ def build_zip() -> None:
         (RESULTS_ROOT / "senate_bpv1p0/phase1b_stabilized_qz/phase1b_summary.json", "results/senate_bpv1p0/phase1b_summary.json"),
         (RESULTS_ROOT / "senate_bpv1p0/phase2_efp_shootout/phase2_summary.json", "results/senate_bpv1p0/phase2_efp_summary.json"),
         (RESULTS_ROOT / "senate_bpv1p0/n1_ablation/n1_summary.json", "results/senate_bpv1p0/n1_summary.json"),
+        (RESULTS_ROOT / "senate_bpv1p0/block_qz_validation/validation_summary.json", "results/senate_bpv1p0/block_qz_validation_summary.json"),
+        (RESULTS_ROOT / "senate_bpv1p0/block_efp_push/block_efp_N8_T20k_blk2_L8_full_summary.json", "results/senate_bpv1p0/block_efp_N8_T20k_summary.json"),
+        (RESULTS_ROOT / "senate_bpv1p0/block_efp_push/block_efp_N64_T20k_blk2_L8_full_summary.json", "results/senate_bpv1p0/block_efp_N64_T20k_summary.json"),
         # House bpv=1.0
         (RESULTS_ROOT / "house_bpv1p0/summary.json", "results/house_bpv1p0/summary.json"),
         (RESULTS_ROOT / "house_bpv1p0/results_table_full.csv", "results/house_bpv1p0/results_table_full.csv"),
@@ -194,6 +243,9 @@ def build_zip() -> None:
         (RESULTS_ROOT / "house_bpv1p0/phase3_house_nrpt_cert/house_nrpt_summary.json", "results/house_bpv1p0/phase3a_nrpt_summary.json"),
         (RESULTS_ROOT / "house_bpv1p0/phase3_house_efp/phase2_summary.json", "results/house_bpv1p0/phase3b_efp_summary.json"),
         (RESULTS_ROOT / "house_bpv1p0/n1_ablation/n1_summary.json", "results/house_bpv1p0/n1_summary.json"),
+        (RESULTS_ROOT / "house_bpv1p0/block_efp_push/block_efp_N8_T20k_blk4_L4_full_summary.json", "results/house_bpv1p0/block_efp_N8_T20k_summary.json"),
+        (RESULTS_ROOT / "house_bpv1p0/block_efp_push/block_efp_N8_T200k_blk4_L4_full_summary.json", "results/house_bpv1p0/block_efp_N8_T200k_summary.json"),
+        (RESULTS_ROOT / "house_bpv1p0/block_efp_push/house_prior_bg_comparison/house_prior_bg_summary.json", "results/house_bpv1p0/house_prior_bg_controls_summary.json"),
         # Earlier baselines (bpv=0.04 & lambda ablation)
         (RESULTS_ROOT / "senate_bpv0p04/summary.json", "results/earlier_baselines/senate_bpv0p04_summary.json"),
         (RESULTS_ROOT / "house_bpv0p04/summary.json", "results/earlier_baselines/house_bpv0p04_summary.json"),
