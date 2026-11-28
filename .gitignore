@@ -10,6 +10,7 @@ __pycache__/
 .jax_cache/
 .jax_cache_det/
 .jax_cache_field_level/
+.jax_cache_ml1m/
 
 # External Cloned Repositories
 external/
