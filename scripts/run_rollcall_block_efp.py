@@ -52,6 +52,9 @@ def main() -> None:
     parser.add_argument("--z-floor", type=float, default=1e-3)
     parser.add_argument("--lam-ramp-start", type=float, default=0.30)
     parser.add_argument("--lam-ramp-frac", type=float, default=0.20)
+    parser.add_argument("--gain-a", type=float, default=2.0)
+    parser.add_argument("--gain-b", type=float, default=500.0)
+    parser.add_argument("--gain-power", type=float, default=1.0)
     parser.add_argument("--particle-block", type=int, default=8)
     parser.add_argument("--z-variants", type=str, default="z_bar,z_short_avg,z_final,z_cont_final,z_cont_avg")
     parser.add_argument("--certifier", type=str, default="block_nrpt", choices=["none", "block_nrpt", "block_gibbs", "both"])
@@ -103,6 +106,9 @@ def main() -> None:
             z_floor=args.z_floor,
             lam_ramp_start=args.lam_ramp_start,
             lam_ramp_frac=args.lam_ramp_frac,
+            gain_a=args.gain_a,
+            gain_b=args.gain_b,
+            gain_power=args.gain_power,
             particle_block=min(args.N, args.particle_block),
             log_every=max(2_000, args.T // 10),
             seed=args.seed,

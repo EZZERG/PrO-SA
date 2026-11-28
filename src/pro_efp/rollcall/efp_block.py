@@ -52,6 +52,7 @@ class BlockEFPConfig:
     z0_floor: float = 0.05
     gain_a: float = 2.0
     gain_b: float = 500.0
+    gain_power: float = 1.0          # alpha_t = gain_a / (t + gain_b)^gain_power
     item_prec: float = 1.0
     n_grid: int = 512
     grid_chunk: int = 64
@@ -263,6 +264,7 @@ def run_block_efp(
     log_step_hi = math.log(2.0)
     gain_a = float(config.gain_a)
     gain_b = float(config.gain_b)
+    gain_power = float(config.gain_power)
     target_acc = float(config.target_accept)
 
     @jax.jit
@@ -284,7 +286,7 @@ def run_block_efp(
             )
 
             # Dual coordinate update
-            alpha_t = gain_a / (t_f + gain_b)
+            alpha_t = gain_a / jnp.power(t_f + gain_b, gain_power)
             z_next = jnp.where(train_mask, (1.0 - alpha_t) * st.z_mat + alpha_t * mu_hat_n, 1.0)
 
             # Online Welford metric adaptation AFTER lambda ramp completes (adapt_start <= t < adapt_end)
@@ -390,7 +392,7 @@ def run_block_efp(
             inv_z_mat = jnp.where(train_mask, lam_target / z_safe, 0.0)
             do_block = (s % block_every) == 0
             bk_n, mu_n, ap = _move_bank(bk, inv_z_mat, sigma, eps_val, do_block, jr.fold_in(rng_key, local_idx))
-            alpha_s = gain_a / (t_eff + gain_b)
+            alpha_s = gain_a / jnp.power(t_eff + gain_b, gain_power)
             z_n = jnp.where(train_mask, (1.0 - alpha_s) * zm + alpha_s * mu_n, 1.0)
             in_ca = (s + 1) > cont_avg_start
             return (
@@ -512,6 +514,9 @@ def run_block_efp(
         "z_floor": z_floor,
         "lam_ramp_start": lam_start,
         "lam_ramp_frac": float(config.lam_ramp_frac),
+        "gain_a": gain_a,
+        "gain_b": gain_b,
+        "gain_power": gain_power,
         "step_size_frozen": float(jnp.exp(state.log_step)),
         "sigma_x_med_frozen": float(np.median(np.asarray(state.sigma[:I]))),
         "z_bar_min": float(np.min(z_bar_obs)),
