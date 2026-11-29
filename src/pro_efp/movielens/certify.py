@@ -30,10 +30,18 @@ import jax.random as jr
 from pro_efp.movielens.data import MovieLensDataset
 from pro_efp.movielens.kernels import (
     DualAvgState,
+    bipartite_block_hmc_step_pro_tilt,
     bipartite_grid_and_gauge_sweep_pro,
+    finalize_welford_sigma,
+    gauge_move3_shift_and_translations,
+    gauge_move4_per_factor_scale,
     hmc_step_pro_tilt,
     init_dual_avg,
+    init_dual_avg_vec,
+    init_welford_per_particle,
     update_dual_avg,
+    update_dual_avg_vec,
+    update_welford_per_particle,
 )
 from pro_efp.movielens.model import (
     DeviceEdges,
@@ -728,6 +736,296 @@ def run_prior_bg_certification(
     )
     print(
         f"[{label}] DONE (K={K}, keep={config.n_keep}, init={extra['init_source']}) | "
+        f"Rhat_lq={res['rhat_logq']:.4f} maxRhat32={res['max_rhat_probe32']:.4f} | "
+        f"G_plug={res['gap_plug']:.3e} G_split={res['gap_split']:.3e} G_quad={res['gap_quad']:.3e} | "
+        f"test NLL={res['test_nll']:.5f} | wall={wall:.1f}s",
+        flush=True,
+    )
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 3. Bipartite Block-HMC Frozen-Q_z Certifier (Prior Starts & Cloud Starts)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BipartiteFrozenQZConfig:
+    n_chains: int = 16
+    n_warmup: int = 1_000
+    n_keep: int = 500
+    lam_over_n: float = 1.0
+    z_floor: float = 1e-4
+    hmc_leapfrog: int = 3
+    jitter: float = 0.15
+    k_gauge: int = 4
+    target_accept: float = 0.65
+    eps_init: float = 0.50
+    use_welford: bool = True
+    welford_emp_weight: float = 0.50
+    chunk_size: int = 100
+    seed: int = 0
+
+
+def run_bipartite_frozen_qz(
+    ds: MovieLensDataset,
+    prior: PriorSpec,
+    sigma_map: OrdinalParams,
+    z_target: np.ndarray,
+    config: BipartiteFrozenQZConfig = BipartiteFrozenQZConfig(),
+    init_draws: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]] = None,
+    init_tag: Optional[str] = None,
+    label: str = "Bipartite-FrozenQz",
+) -> Dict[str, Any]:
+    """Sample frozen Q_z with K independent chains using per-user/per-item 11D Block-HMC + Moves 3--4.
+
+    Supports two-start certification (init_draws=None for prior starts vs init_draws=cloud bank).
+    Uses two-stage warmup (first half adapts within-chain Welford RMS; second half adapts per-node
+    step sizes eps_u (I,), eps_v (J,) with fixed metric), then runs production strictly frozen.
+    """
+    t0 = time.perf_counter()
+    tr, va, te = build_train_val_test_edges(ds)
+    I, J = ds.I, ds.J
+    K = int(config.n_chains)
+    assert K >= 2 and K % 2 == 0
+    assert config.n_warmup % 100 == 0 and config.n_keep % config.chunk_size == 0
+
+    z_eff = jnp.maximum(jnp.asarray(z_target, dtype=jnp.float64), config.z_floor)
+    inv_z_sc = float(config.lam_over_n) / z_eff
+
+    probe_idx = jnp.asarray(ds.rhat_probe_idx, dtype=jnp.int32)
+    probe_i = te.i_idx[probe_idx]
+    probe_j = te.j_idx[probe_idx]
+    probe_y = te.y_int[probe_idx]
+
+    @jax.jit
+    def init_mp(th_k: OrdinalParams):
+        def body(_, th1):
+            m = latent_scores(th1, tr)
+            p = ordinal_prob_from_scores(m, tr, sigma0=prior.sigma0)
+            return None, (m, p)
+
+        _, (m_k, p_k) = jax.lax.scan(body, None, th_k)
+        return m_k, p_k
+
+    def _step_chains(
+        th_k: OrdinalParams,
+        m_k: jnp.ndarray,
+        p_k: jnp.ndarray,
+        sigma_act: OrdinalParams,
+        eps_u: jnp.ndarray,
+        eps_v: jnp.ndarray,
+        do_gauge: jnp.ndarray,
+        key: jax.Array,
+    ):
+        ks = jr.split(key, K)
+
+        def one_chain(_, inp):
+            th1, m1, p1, ki = inp
+            k_h, k_g3, k_g4 = jr.split(ki, 3)
+            th_n, m_n, p_n, ap_u, ap_v = bipartite_block_hmc_step_pro_tilt(
+                th1, m1, p1, inv_z_sc, sigma_act, eps_u, eps_v,
+                tr, prior, k_h, n_leapfrog=config.hmc_leapfrog, jitter=config.jitter,
+            )
+
+            def apply_g(th_in):
+                th_g = gauge_move3_shift_and_translations(th_in, prior, k_g3)
+                th_g, _ = gauge_move4_per_factor_scale(th_g, prior, k_g4)
+                return th_g
+
+            th_n = jax.lax.cond(do_gauge, apply_g, lambda x: x, th_n)
+            lq_n = jnp.sum(p_n * inv_z_sc) + log_prior(th_n, prior)
+            return None, (th_n, m_n, p_n, lq_n, ap_u, ap_v)
+
+        _, (th_o, m_o, p_o, lq_o, apu_o, apv_o) = jax.lax.scan(one_chain, None, (th_k, m_k, p_k, ks))
+        return th_o, m_o, p_o, lq_o, jnp.mean(apu_o, axis=0), jnp.mean(apv_o, axis=0)
+
+    @partial(jax.jit, static_argnames=("n_steps",))
+    def run_warmup_chunk(
+        th0: OrdinalParams,
+        m0: jnp.ndarray,
+        p0: jnp.ndarray,
+        sigma_act: OrdinalParams,
+        da_u0: DualAvgState,
+        da_v0: DualAvgState,
+        wf0,
+        do_wf: jnp.ndarray,
+        key: jax.Array,
+        step_offset: jnp.ndarray,
+        n_steps: int = 100,
+    ):
+        def body(carry, local_i):
+            th, mc, pc, dau, dav, wf = carry
+            step_i = step_offset + local_i
+            eu = jnp.exp(dau.log_eps)
+            ev = jnp.exp(dav.log_eps)
+            do_g = ((step_i + 1) % config.k_gauge) == 0
+            th_n, m_n, p_n, lq_n, apu, apv = _step_chains(th, mc, pc, sigma_act, eu, ev, do_g, jr.fold_in(key, local_i))
+            dau_n = update_dual_avg_vec(dau, apu, target_accept=config.target_accept)
+            dav_n = update_dual_avg_vec(dav, apv, target_accept=config.target_accept)
+            wf_upd = update_welford_per_particle(wf, th_n)
+            wf_n = jax.tree_util.tree_map(lambda a, b: jnp.where(do_wf, a, b), wf_upd, wf)
+            return (th_n, m_n, p_n, dau_n, dav_n, wf_n), (jnp.mean(lq_n), jnp.mean(apu), jnp.mean(apv))
+
+        (th_f, m_f, p_f, dau_f, dav_f, wf_f), (lqs, apus, apvs) = jax.lax.scan(
+            body, (th0, m0, p0, da_u0, da_v0, wf0), jnp.arange(n_steps)
+        )
+        return th_f, m_f, p_f, dau_f, dav_f, wf_f, lqs[-1], jnp.mean(apus), jnp.mean(apvs)
+
+    class _Acc(NamedTuple):
+        th: OrdinalParams
+        m_k: jnp.ndarray
+        p_k: jnp.ndarray
+        sum_p: jnp.ndarray
+        sum_P_val: jnp.ndarray
+        sum_P_test: jnp.ndarray
+
+    @jax.jit
+    def run_prod_chunk(
+        acc0: _Acc,
+        sigma_act: OrdinalParams,
+        eu_frozen: jnp.ndarray,
+        ev_frozen: jnp.ndarray,
+        key: jax.Array,
+        step_offset: jnp.ndarray,
+    ):
+        def body(acc: _Acc, local_i):
+            step_i = step_offset + local_i
+            do_g = ((step_i + 1) % config.k_gauge) == 0
+            th_n, m_n, p_n, lq_n, apu, apv = _step_chains(
+                acc.th, acc.m_k, acc.p_k, sigma_act, eu_frozen, ev_frozen, do_g, jr.fold_in(key, local_i)
+            )
+
+            def eval_one(_, inp):
+                th1, lq1 = inp
+                P_va = ordinal_all_class_probs(latent_scores(th1, va), sigma0=prior.sigma0)
+                P_te = ordinal_all_class_probs(latent_scores(th1, te), sigma0=prior.sigma0)
+                m_pr = te.mu0 + th1.a[probe_i] + th1.b[probe_j] + jnp.sum(th1.U[probe_i] * th1.V[probe_j], axis=-1)
+                P_pr = ordinal_all_class_probs(m_pr, sigma0=prior.sigma0)
+                p_pr = P_pr[jnp.arange(32), probe_y - 1]
+                dv = jnp.concatenate([jnp.array([lq1], dtype=jnp.float64), p_pr])
+                return None, (P_va, P_te, dv)
+
+            _, (P_va_k, P_te_k, dv_k) = jax.lax.scan(eval_one, None, (th_n, lq_n))
+            acc_n = _Acc(
+                th=th_n, m_k=m_n, p_k=p_n,
+                sum_p=acc.sum_p + p_n,
+                sum_P_val=acc.sum_P_val + P_va_k,
+                sum_P_test=acc.sum_P_test + P_te_k,
+            )
+            return acc_n, (dv_k, jnp.mean(apu), jnp.mean(apv))
+
+        acc_f, (diag_c, apus, apvs) = jax.lax.scan(body, acc0, jnp.arange(config.chunk_size))
+        return acc_f, diag_c, jnp.mean(apus), jnp.mean(apvs)
+
+    root_key = jr.key(900_000 + int(config.seed) * 1000 + K * 13 + int(round(config.lam_over_n * 100)))
+    k_init, k_w, k_p = jr.split(root_key, 3)
+    if init_draws is None:
+        th = sample_prior(k_init, I, J, prior, batch=K)
+        src_name = init_tag or "prior"
+    else:
+        idx = np.arange(K) % len(init_draws)
+        th = OrdinalParams(
+            a=jnp.asarray(np.stack([init_draws[i][0] for i in idx], axis=0), dtype=jnp.float64),
+            b=jnp.asarray(np.stack([init_draws[i][1] for i in idx], axis=0), dtype=jnp.float64),
+            U=jnp.asarray(np.stack([init_draws[i][2] for i in idx], axis=0), dtype=jnp.float64),
+            V=jnp.asarray(np.stack([init_draws[i][3] for i in idx], axis=0), dtype=jnp.float64),
+        )
+        src_name = init_tag or "cloud"
+
+    m_k, p_k = init_mp(th)
+    sigma_act = sigma_map
+    da_u = init_dual_avg_vec(config.eps_init, (I,))
+    da_v = init_dual_avg_vec(config.eps_init, (J,))
+    wf = init_welford_per_particle(th)
+
+    n_wc = config.n_warmup // 100
+    half_wc = max(1, n_wc // 2)
+    lq_trace: List[Dict[str, float]] = []
+
+    for wc in range(n_wc):
+        do_wf = config.use_welford and (wc >= 1) and (wc < half_wc)
+        th, m_k, p_k, da_u, da_v, wf, lq_end, apu_w, apv_w = run_warmup_chunk(
+            th, m_k, p_k, sigma_act, da_u, da_v, wf, jnp.bool_(do_wf),
+            jr.fold_in(k_w, wc), jnp.int32(wc * 100), n_steps=100,
+        )
+        jax.block_until_ready(lq_end)
+        sw = (wc + 1) * 100
+        lq_trace.append({"sweep": float(sw), "mean_log_q": float(lq_end), "acc_u": float(apu_w), "acc_v": float(apv_w)})
+        if (wc + 1) == half_wc:
+            if config.use_welford and float(wf.count) > 20.0:
+                sigma_act = finalize_welford_sigma(wf, sigma_map, emp_weight=config.welford_emp_weight)
+            da_u = init_dual_avg_vec(jnp.exp(da_u.log_eps), (I,))
+            da_v = init_dual_avg_vec(jnp.exp(da_v.log_eps), (J,))
+
+    eu_frozen = jnp.exp(da_u.log_eps_bar)
+    ev_frozen = jnp.exp(da_v.log_eps_bar)
+    t_warm = time.perf_counter() - t0
+    print(
+        f"  [{label}] warmup done ({config.n_warmup} sw, init={src_name}) | "
+        f"eps_u_med={float(jnp.median(eu_frozen)):.4f} eps_v_med={float(jnp.median(ev_frozen)):.4f} | "
+        f"log_q={lq_trace[-1]['mean_log_q']:.1f} | t={t_warm:.1f}s",
+        flush=True,
+    )
+
+    acc = _Acc(
+        th=th, m_k=m_k, p_k=p_k,
+        sum_p=jnp.zeros((K, tr.n), dtype=jnp.float64),
+        sum_P_val=jnp.zeros((K, va.n, 5), dtype=jnp.float64),
+        sum_P_test=jnp.zeros((K, te.n, 5), dtype=jnp.float64),
+    )
+    diag_list = []
+    apu_p_list, apv_p_list = [], []
+    n_chunks = config.n_keep // config.chunk_size
+    for ch_i in range(n_chunks):
+        acc, d_c, apu_c, apv_c = run_prod_chunk(
+            acc, sigma_act, eu_frozen, ev_frozen,
+            jr.fold_in(k_p, ch_i), jnp.int32(config.n_warmup + ch_i * config.chunk_size),
+        )
+        jax.block_until_ready(apu_c)
+        d_np = np.asarray(d_c, dtype=np.float64)
+        diag_list.append(d_np)
+        apu_p_list.append(float(apu_c))
+        apv_p_list.append(float(apv_c))
+        sw = config.n_warmup + (ch_i + 1) * config.chunk_size
+        lq_trace.append({
+            "sweep": float(sw),
+            "mean_log_q": float(np.mean(d_np[-1, :, 0])),
+            "acc_u": float(apu_c),
+            "acc_v": float(apv_c),
+        })
+
+    wall = time.perf_counter() - t0
+    diag_chains = np.concatenate(diag_list, axis=0).transpose(1, 0, 2)  # (K, n_keep, 33)
+    mu_chains = np.asarray(acc.sum_p, dtype=np.float64) / float(config.n_keep)
+    P_val_chains = np.asarray(acc.sum_P_val, dtype=np.float64) / float(config.n_keep)
+    P_test_chains = np.asarray(acc.sum_P_test, dtype=np.float64) / float(config.n_keep)
+
+    mean_lq_prod = float(np.mean(diag_chains[:, :, 0]))
+    sd_lq_prod = float(np.std(np.mean(diag_chains[:, :, 0], axis=1)))
+    extra = {
+        "sampler": "bipartite_block_hmc",
+        "lam_over_n": float(config.lam_over_n),
+        "n_warmup": int(config.n_warmup),
+        "n_keep": int(config.n_keep),
+        "total_draws": int(K * config.n_keep),
+        "eps_u_med": float(jnp.median(eu_frozen)),
+        "eps_v_med": float(jnp.median(ev_frozen)),
+        "acc_u_prod": float(np.mean(apu_p_list)),
+        "acc_v_prod": float(np.mean(apv_p_list)),
+        "mean_log_q_prod": mean_lq_prod,
+        "between_chain_sd_log_q": sd_lq_prod,
+        "init_source": src_name,
+        "warmup_seconds": float(t_warm),
+        "log_q_trace": lq_trace,
+    }
+    res = summarize_certification(
+        ds, z_target, config.z_floor, mu_chains, P_val_chains, P_test_chains, diag_chains,
+        label=label, wall_seconds=wall, extra=extra,
+    )
+    print(
+        f"[{label}] DONE (K={K}, keep={config.n_keep}, init={src_name}) | "
+        f"log_q={mean_lq_prod:.1f}±{sd_lq_prod:.1f} | "
         f"Rhat_lq={res['rhat_logq']:.4f} maxRhat32={res['max_rhat_probe32']:.4f} | "
         f"G_plug={res['gap_plug']:.3e} G_split={res['gap_split']:.3e} G_quad={res['gap_quad']:.3e} | "
         f"test NLL={res['test_nll']:.5f} | wall={wall:.1f}s",

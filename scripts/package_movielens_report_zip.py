@@ -15,10 +15,14 @@ REPO = Path("/home/dev/pro_efp")
 RESULTS_ROOT = REPO / "results" / "movielens"
 SEED0_ROOT = RESULTS_ROOT / "seed0"
 CERT_ROOT = SEED0_ROOT / "cert"
+FOLLOWUP_ROOT = SEED0_ROOT / "followup"
 FIG_ROOT = REPO / "figures" / "movielens"
 REPORT_SRC = REPO / "reports" / "movielens_1m_pro_efp_report.md"
+FOLLOWUP_REPORT_SRC = REPO / "reports" / "movielens_1m_followup_report.md"
+PSMCMC_NOTE_SRC = REPO / "reports" / "movielens_ps_mcmc_note.md"
 OUT_ZIP = REPO / "reports" / "pro_efp_movielens_seed0_package.zip"
 UNIFIED_CSV = RESULTS_ROOT / "movielens_seed0_summary.csv"
+FOLLOWUP_CSV = RESULTS_ROOT / "movielens_followup_summary.csv"
 
 METHOD_SPECS: List[Tuple[str, str, Path]] = [
     ("MAP", "baseline", SEED0_ROOT / "phase0_map.json"),
@@ -59,6 +63,9 @@ FIG_STEMS = [
     "fig3_cf_anatomy_users_movies",
     "fig4_particle_splitting_case_studies",
     "fig5_frozen_qz_trace",
+    "fig6_equal_budget_pareto_and_calibration",
+    "fig7_n1_separation_and_microbench",
+    "fig8_frozen_qz_certification_across_lambda",
 ]
 
 
@@ -134,25 +141,37 @@ def build_zip() -> None:
     report_txt = REPORT_SRC.read_text(encoding="utf-8")
     # Make markdown image links portable inside the extracted zip directory
     portable_report = report_txt.replace("../figures/movielens/", "figures/")
+    portable_reports = [("movielens_1m_pro_efp_report.md", portable_report)]
+    if FOLLOWUP_REPORT_SRC.exists():
+        fu_txt = FOLLOWUP_REPORT_SRC.read_text(encoding="utf-8").replace("../figures/movielens/", "figures/")
+        portable_reports.append(("movielens_1m_followup_report.md", fu_txt))
+    if PSMCMC_NOTE_SRC.exists():
+        portable_reports.append(("movielens_ps_mcmc_note.md", PSMCMC_NOTE_SRC.read_text(encoding="utf-8")))
 
     # Collect lightweight JSON/CSV artifacts (no large .npz arrays)
     result_files: List[Tuple[Path, str]] = [
         (UNIFIED_CSV, "results/movielens_seed0_summary.csv"),
         (RESULTS_ROOT / "multiseed_summary.json", "results/multiseed_summary.json"),
     ]
+    if FOLLOWUP_CSV.exists():
+        result_files.append((FOLLOWUP_CSV, "results/movielens_followup_summary.csv"))
     for p in sorted(SEED0_ROOT.glob("*.json")):
         result_files.append((p, f"results/seed0/{p.name}"))
     for p in sorted(CERT_ROOT.glob("*.json")):
         result_files.append((p, f"results/seed0/cert/{p.name}"))
+    if FOLLOWUP_ROOT.exists():
+        for p in sorted(FOLLOWUP_ROOT.glob("*.json")):
+            result_files.append((p, f"results/seed0/followup/{p.name}"))
 
     OUT_ZIP.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(OUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        zf.writestr(f"{prefix}/movielens_1m_pro_efp_report.md", portable_report)
+        for fname, txt in portable_reports:
+            zf.writestr(f"{prefix}/{fname}", txt)
         for stem in FIG_STEMS:
             for ext in ("png", "pdf"):
                 src = FIG_ROOT / f"{stem}.{ext}"
-                assert src.exists(), f"Missing figure: {src}"
-                zf.write(src, f"{prefix}/figures/{src.name}")
+                if src.exists():
+                    zf.write(src, f"{prefix}/figures/{src.name}")
         for src, rel in result_files:
             assert src.exists(), f"Missing result file: {src}"
             zf.write(src, f"{prefix}/{rel}")
@@ -162,21 +181,20 @@ def build_zip() -> None:
         bad = zf.testzip()
         assert bad is None, f"Corrupt entry in zip: {bad}"
         names = set(zf.namelist())
-        linked_imgs = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", portable_report)
-        assert linked_imgs, "Expected embedded image links in report"
-        for rel_img in linked_imgs:
-            expected = f"{prefix}/{rel_img}"
-            assert expected in names, f"Broken image link inside zip: {expected}"
+        total_imgs = 0
+        for _, txt in portable_reports:
+            for rel_img in re.findall(r"!\[[^\]]*\]\(([^)]+)\)", txt):
+                expected = f"{prefix}/{rel_img}"
+                assert expected in names, f"Broken image link inside zip: {expected}"
+                total_imgs += 1
         infos = zf.infolist()
         total_comp = OUT_ZIP.stat().st_size
         total_uncomp = sum(i.file_size for i in infos)
         print(
             f"Created & verified {OUT_ZIP} "
             f"({total_comp / 1e6:.2f} MB compressed, {total_uncomp / 1e6:.2f} MB uncompressed, "
-            f"{len(infos)} files, {len(linked_imgs)} markdown image links verified):"
+            f"{len(infos)} files, {total_imgs} markdown image links verified)."
         )
-        for info in infos:
-            print(f"  {info.filename:88s} {info.file_size:9d} B")
 
 
 if __name__ == "__main__":

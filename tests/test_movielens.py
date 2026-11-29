@@ -17,6 +17,8 @@ import jax.random as jr
 
 from pro_efp.movielens.data import load_movielens_1m
 from pro_efp.movielens.kernels import (
+    bipartite_block_hmc_step_pro_tilt,
+    bipartite_block_hmc_step_ps_cond,
     bipartite_grid_and_gauge_sweep_pro,
     bipartite_grid_and_gauge_sweep_ps_cond,
     bipartite_grid_and_gauge_sweep_tempered_bayes,
@@ -227,3 +229,125 @@ def test_movielens_1m_support_filter_and_split_invariants():
     p_te = np.bincount(ds.test_y - 1, minlength=5) / ds.n_test
     assert np.max(np.abs(p_tr - p_va)) < 0.005
     assert np.max(np.abs(p_tr - p_te)) < 0.005
+
+
+def test_bipartite_block_hmc_pro_and_ps_exact_detailed_balance():
+    """Verify exact edge-cache consistency (< 1e-13) and exact stationary moments vs
+    importance sampling on a toy ordinal PMF for both PrO-tilt and PS-MCMC-PiG kernels.
+    """
+    # 1. Exact edge-cache & acceptance check on mini problem (D=4, I=18, J=12)
+    edges, prior, theta, z = _make_mini_problem(I=18, J=12, n=120, D=4, seed=7)
+    sigma = compute_curvature_metric(theta, edges, prior)
+    inv_z = 1.0 / z
+    m0 = latent_scores(theta, edges)
+    p0 = ordinal_prob_from_scores(m0, edges, sigma0=prior.sigma0)
+
+    eu = jnp.full((edges.I,), 0.45, dtype=jnp.float64)
+    ev = jnp.full((edges.J,), 0.45, dtype=jnp.float64)
+
+    th1, m1, p1, apu1, apv1 = bipartite_block_hmc_step_pro_tilt(
+        theta, m0, p0, inv_z, sigma, eu, ev, edges, prior, jr.key(101), n_leapfrog=3, jitter=0.15
+    )
+    assert np.max(np.abs(np.asarray(m1) - np.asarray(latent_scores(th1, edges)))) < 1e-13
+    assert np.max(np.abs(np.asarray(p1) - np.asarray(ordinal_prob_from_scores(m1, edges, prior.sigma0)))) < 1e-13
+    assert float(jnp.mean(apu1)) > 0.40 and float(jnp.mean(apv1)) > 0.40
+
+    S_other = jnp.ones((edges.n,), dtype=jnp.float64) * 2.5
+    th2, m2, p2, apu2, apv2 = bipartite_block_hmc_step_ps_cond(
+        theta, m0, p0, S_other, 8.0, sigma, eu, ev, edges, prior, jr.key(102), n_leapfrog=3, jitter=0.15
+    )
+    assert np.max(np.abs(np.asarray(m2) - np.asarray(latent_scores(th2, edges)))) < 1e-13
+    assert np.max(np.abs(np.asarray(p2) - np.asarray(ordinal_prob_from_scores(m2, edges, prior.sigma0)))) < 1e-13
+    assert float(jnp.mean(apu2)) > 0.40 and float(jnp.mean(apv2)) > 0.40
+
+    # 2. Exact stationary distribution test on tiny (I=2, J=2, D=1, n=4) ordinal PMF vs 500k prior IS
+    i_np = np.array([0, 0, 1, 1], dtype=np.int32)
+    j_np = np.array([0, 1, 0, 1], dtype=np.int32)
+    y_np = np.array([5, 1, 2, 4], dtype=np.int32)
+    ed_toy = make_device_edges(i_np, j_np, y_np, 2, 2, mu0=3.0)
+    pr_toy = PriorSpec(rank=1, sigma_b=0.7, sigma_lat=0.7, sigma0=0.80)
+    z_toy = jnp.array([0.20, 0.25, 0.30, 0.22], dtype=jnp.float64)
+    inv_z_toy = 0.6 / z_toy
+    S_other_toy = jnp.array([0.35, 0.40, 0.50, 0.30], dtype=jnp.float64)
+    coeff_toy = 1.6
+
+    # Importance sampling reference (500,000 exact draws from prior)
+    n_is = 500_000
+    th_is = sample_prior(jr.key(200), 2, 2, pr_toy, batch=n_is)
+    m_is = (
+        ed_toy.mu0
+        + th_is.a[:, ed_toy.i_idx]
+        + th_is.b[:, ed_toy.j_idx]
+        + jnp.sum(th_is.U[:, ed_toy.i_idx, :] * th_is.V[:, ed_toy.j_idx, :], axis=-1)
+    )
+    p_is = jax.vmap(lambda m1: ordinal_prob_from_scores(m1, ed_toy, sigma0=pr_toy.sigma0))(m_is)
+
+    def _is_moments(log_w):
+        lw = log_w - jnp.max(log_w)
+        w = jnp.exp(lw)
+        w = w / jnp.sum(w)
+        return np.array([
+            float(jnp.sum(w * th_is.a[:, 0])),
+            float(jnp.sum(w * (th_is.a[:, 1] ** 2))),
+            float(jnp.sum(w * th_is.b[:, 0])),
+            float(jnp.sum(w * (th_is.U[:, 0, 0] ** 2))),
+            float(jnp.sum(w * (th_is.U[:, 0, 0] * th_is.V[:, 0, 0]))),
+            float(jnp.sum(w * p_is[:, 0])),
+        ])
+
+    ref_pro = _is_moments(jnp.sum(p_is * inv_z_toy[None, :], axis=-1))
+    ref_ps = _is_moments(coeff_toy * jnp.sum(jnp.log(jnp.maximum(S_other_toy[None, :] + p_is, 1e-300)), axis=-1))
+
+    # Run 32 independent chains x 2,500 steps (500 burn-in + 2,000 kept = 64,000 draws) for each kernel
+    sig_toy = OrdinalParams(
+        a=jnp.full((2,), 0.6, dtype=jnp.float64),
+        b=jnp.full((2,), 0.6, dtype=jnp.float64),
+        U=jnp.full((2, 1), 0.6, dtype=jnp.float64),
+        V=jnp.full((2, 1), 0.6, dtype=jnp.float64),
+    )
+    eu_toy = jnp.array([0.45, 0.55], dtype=jnp.float64)  # intentionally distinct per-user eps!
+    ev_toy = jnp.array([0.50, 0.40], dtype=jnp.float64)  # intentionally distinct per-item eps!
+
+    def _run_toy_chains(kind: str):
+        K = 32
+        th0 = sample_prior(jr.key(300 if kind == "pro" else 400), 2, 2, pr_toy, batch=K)
+        m0_k = jax.vmap(lambda t: latent_scores(t, ed_toy))(th0)
+        p0_k = jax.vmap(lambda m: ordinal_prob_from_scores(m, ed_toy, pr_toy.sigma0))(m0_k)
+
+        @jax.jit
+        def run_all(th_in, m_in, p_in, key):
+            def step_body(carry, idx):
+                thc, mc, pc = carry
+                ks = jr.split(jr.fold_in(key, idx), K)
+
+                def one(t1, m1, p1, ki):
+                    if kind == "pro":
+                        tn, mn, pn, _, _ = bipartite_block_hmc_step_pro_tilt(
+                            t1, m1, p1, inv_z_toy, sig_toy, eu_toy, ev_toy, ed_toy, pr_toy, ki, n_leapfrog=3, jitter=0.15
+                        )
+                    else:
+                        tn, mn, pn, _, _ = bipartite_block_hmc_step_ps_cond(
+                            t1, m1, p1, S_other_toy, coeff_toy, sig_toy, eu_toy, ev_toy, ed_toy, pr_toy, ki, n_leapfrog=3, jitter=0.15
+                        )
+                    return tn, mn, pn
+
+                thn, mn, pn = jax.vmap(one)(thc, mc, pc, ks)
+                obs = jnp.stack([
+                    thn.a[:, 0],
+                    thn.a[:, 1] ** 2,
+                    thn.b[:, 0],
+                    thn.U[:, 0, 0] ** 2,
+                    thn.U[:, 0, 0] * thn.V[:, 0, 0],
+                    pn[:, 0],
+                ], axis=-1)  # (K, 6)
+                return (thn, mn, pn), obs
+
+            _, obs_all = jax.lax.scan(step_body, (th_in, m_in, p_in), jnp.arange(2_500))
+            return jnp.mean(obs_all[500:], axis=(0, 1))
+
+        return np.asarray(run_all(th0, m0_k, p0_k, jr.key(500 if kind == "pro" else 600)))
+
+    est_pro = _run_toy_chains("pro")
+    est_ps = _run_toy_chains("ps")
+    assert np.max(np.abs(est_pro - ref_pro)) < 0.015, f"PrO moment mismatch: {est_pro} vs {ref_pro}"
+    assert np.max(np.abs(est_ps - ref_ps)) < 0.015, f"PS-cond moment mismatch: {est_ps} vs {ref_ps}"
