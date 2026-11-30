@@ -59,9 +59,10 @@ def load_all_json():
     scout = json.loads(Path("results/tomography_scout/scout_summary.json").read_text())
     gain = json.loads(Path("results/tomography_m64/gain_decay_ablation.json").read_text())
     st_cal = json.loads(Path("results/stempo_m64/stempo_calibration.json").read_text())
-    st_m64 = json.loads(Path("results/stempo_m64/stempo_m64_benchmark.json").read_text())
-    st_fup = json.loads(Path("results/stempo_m64/stempo_followup_matched_sigma_and_nrpt64.json").read_text())
-    return m64, m512, scout, gain, st_cal, st_m64, st_fup
+    st_old = json.loads(Path("results/stempo_m64/stempo_m64_benchmark.json").read_text())
+    st_exp = json.loads(Path("results/stempo_m64/stempo_convergence_exploration.json").read_text())
+    st_conv = json.loads(Path("results/stempo_m64/stempo_m64_converged.json").read_text())
+    return m64, m512, scout, gain, st_cal, st_old, st_exp, st_conv
 
 
 def make_fig1_synthetic_phantom_and_continuum(m64, m512, scout):
@@ -339,10 +340,10 @@ def make_fig4_synthetic_gain_decay_and_lambda(m64, gain):
     _save(fig, "fig4_synthetic_gain_decay_and_lambda")
 
 
-def make_fig5_stempo_data_and_geometry(st_cal):
+def make_fig5_stempo_data_and_geometry(st_cal, st_exp, st_conv):
     raw = load_stempo_raw("data/stempo")
-    fig = plt.figure(figsize=(15.4, 4.5))
-    gs = fig.add_gridspec(1, 4, width_ratios=[1.15, 1.15, 1.15, 1.45], wspace=0.55)
+    fig = plt.figure(figsize=(15.8, 4.5))
+    gs = fig.add_gridspec(1, 4, width_ratios=[1.1, 1.1, 1.1, 1.65], wspace=0.52)
 
     # Panel A: Real STEMPO sinogram at rotation k=0
     ax0 = fig.add_subplot(gs[0, 0])
@@ -353,11 +354,11 @@ def make_fig5_stempo_data_and_geometry(st_cal):
     ax0.grid(False)
     plt.colorbar(im0, ax=ax0, fraction=0.046, pad=0.03)
 
-    # Panel B: Inter-rotation std across k=0..7 (strong monotonic motion signal!)
+    # Panel B: Inter-rotation std across k=0..7 (strong monotonic motion signal)
     ax1 = fig.add_subplot(gs[0, 1])
     std_rot = raw.sino_dyn_8x45.std(axis=0)
     im1 = ax1.imshow(std_rot.T, aspect="auto", origin="lower", cmap="magma")
-    ax1.set_title(f"B. Inter-Rotation Std (max={std_rot.max():.2f})")
+    ax1.set_title(f"B. Inter-Rot Std (max={std_rot.max():.2f})")
     ax1.set_xlabel("Direction index (0..44)")
     ax1.set_ylabel("Detector element")
     ax1.grid(False)
@@ -378,223 +379,311 @@ def make_fig5_stempo_data_and_geometry(st_cal):
     ax2.grid(False)
     plt.colorbar(im2, ax=ax2, fraction=0.046, pad=0.03)
 
-    # Panel D: Dynamic lambda validation curve
+    # Panel D: Lambda convergence phase diagram (Sparse & Full: RTs and PT-EFP rescue!)
     ax3 = fig.add_subplot(gs[0, 3])
-    lams = st_cal["dynamic_lam_validation"]
-    fracs = [r["lam_over_n"] for r in lams]
-    v_nll = [r["val_nll"] for r in lams]
-    t_nll = [r["test_nll"] for r in lams]
-    ax3.plot(fracs, v_nll, "o-", color="#2171b5", lw=2.0, label="EFP Val NLL (5 unseen dirs)")
-    ax3.plot(fracs, t_nll, "s-", color="#08306b", lw=2.0, label="EFP Test NLL (9 unseen dirs)")
-    ax3.axhline(st_cal["dynamic_bayes_quick"]["test_nll"], color="#cb181d", ls="--", lw=1.4, label=f"Bayes Test ({st_cal['dynamic_bayes_quick']['test_nll']:.3f})")
-    ax3.set_xscale("log", base=2)
-    ax3.set_xticks(fracs)
-    ax3.set_xticklabels(["1/16", "1/8", "1/4", "1/2", "1"])
-    ax3.set_xlabel("$\\lambda / n$ ($n = 17{,}360$)")
-    ax3.set_ylabel("Unseen-Direction NLL")
-    ax3.set_title("D. Dynamic $\\lambda$ Validation ($\\lambda = n$ Wins)")
-    ax3.legend(loc="upper right", fontsize=7.5)
+    sp_sw = st_exp["part1_sparse_lambda"]
+    fl_sw = st_exp["part3_full_lambda"]
+    lams_sp = [r["lam"] for r in sp_sw]
+    rts_sp = [max(r["rts"], 0.8) for r in sp_sw]
+    lams_fl = [r["lam"] for r in fl_sw]
+    rts_fl = [max(r["rts"], 0.8) for r in fl_sw]
+    ax3.plot(lams_sp, rts_sp, "o-", color="#2171b5", lw=2.0, label="Sparse (n=3,360): DEO-NRPT RTs")
+    ax3.plot(lams_fl, rts_fl, "s-", color="#08306b", lw=2.0, label="Full (n=17,360): DEO-NRPT RTs")
+    ax3.axhline(10.0, color="#cb181d", ls="--", lw=1.2, label="Min convergence gate (RTs = 10)")
+    ax3.axvspan(45, 600, color="#deebf7", alpha=0.55, label="Certifiable window ($\\sqrt{n}$ to $4\\sqrt{n}$)")
+    ax3.set_xscale("log")
+    ax3.set_yscale("log")
+    ax3.set_ylim(0.5, 900)
+    ax3.set_xlabel("$\\lambda$ (log scale)")
+    ax3.set_ylabel("DEO-NRPT Round Trips (log)")
+    ax3.set_title("D. Certifiability vs. $\\lambda$ (Ballistic NRPT)")
+    ax3.annotate(
+        "RTs=0\n(stiff)",
+        xy=(3360, 0.8),
+        xytext=(1350, 4.2),
+        arrowprops=dict(arrowstyle="->", color="#a50f15", lw=1.1),
+        fontsize=7.4,
+        color="#a50f15",
+        fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="#a50f15", alpha=0.92),
+    )
+    ax3.legend(loc="lower left", fontsize=6.9, framealpha=0.95)
 
-    fig.suptitle("STEMPO Real Laboratory X-Ray Tomography: Data, Motion Signal, Geometry Verification & $\\lambda$ Curve", y=1.03, fontsize=11.5, fontweight="bold")
+    fig.suptitle("STEMPO Real Laboratory X-Ray Tomography: Data, Motion Signal, Geometry Verification & $\\lambda$ Certifiability", y=1.03, fontsize=11.5, fontweight="bold")
     _save(fig, "fig5_stempo_data_and_geometry")
 
 
-def make_fig6_stempo_sparse_and_full_nll(st_m64):
-    fig, axes = plt.subplots(1, 2, figsize=(13.8, 4.8))
+def make_fig6_stempo_sparse_and_full_nll(st_conv):
+    """Honest Cloud vs. Certified Frozen-Qz Held-Out Test NLL on Converged Sparse & Full STEMPO."""
+    fig, axes = plt.subplots(2, 2, figsize=(14.4, 8.6), gridspec_kw={"hspace": 0.38, "wspace": 0.24})
 
-    # Panel A: Small-n Sparse-Angle Dynamic STEMPO (n=3,360 < p_theta=4,096)
-    ax = axes[0]
-    sp = st_m64["regimes"]["sparse_n3360"]["methods"]
-    keys_s = [
-        "Bayes", "Bayes-LearnSigma", "EFP-Gaussian-Match", "PS-MCMC(N=1)",
-        "EFP-GHMC(N=1)", "PS-MCMC-Joint(N=8)", "PS-MCMC-Gibbs(N=8)", "PS-MCMC-Joint(N=64)",
-        "EFP-GHMC(N=8)", "PT-EFP(N=1,R=16)", "EFP-GHMC(N=64)",
+    specs = [
+        (axes[0, 0], "sparse_sqrt_n", "sparse_meta", "A. Sparse STEMPO ($n = 3{,}360$, $\\lambda = \\sqrt{n} = 58.0$)", "PT-EFP(4x16)"),
+        (axes[0, 1], "sparse_4sqrt_n", "sparse_meta", "B. Sparse STEMPO ($n = 3{,}360$, $\\lambda = 4\\sqrt{n} = 231.9$)", "PT-EFP(4x16)"),
+        (axes[1, 0], "full_sqrt_n", "full_meta", "C. Full STEMPO ($n = 17{,}360$, $\\lambda = \\sqrt{n} = 131.8$)", "PT-EFP(4x16)"),
+        (axes[1, 1], "full_4sqrt_n", "full_meta", "D. Full STEMPO ($n = 17{,}360$, $\\lambda = 4\\sqrt{n} = 527.0$)", "PT-EFP(4x24)"),
     ]
-    lbls_s = [
-        "Bayes", "Bayes-\nLearnSig", "EFP-G\nMatch", "PS\n(N=1)",
-        "EFP\n(N=1)", "PS-J\n(N=8)", "PS-G\n(N=8)", "PS-J\n(N=64)",
-        "EFP\n(N=8)", "PT-EFP\n(1x16)", "EFP\n(N=64)",
-    ]
-    n_all = [sp[k]["nll"] for k in keys_s]
-    n_bnd = [sp[k]["nll_boundary"] for k in keys_s]
-    x = np.arange(len(keys_s))
-    w = 0.36
-    ax.bar(x - w / 2, n_all, width=w, color="#4292c6", label="Overall Test NLL")
-    ax.bar(x + w / 2, n_bnd, width=w, color="#08306b", label="Motion-Boundary NLL")
-    ax.axhline(sp["Bayes-Per-Rotation"]["nll"], color="#d95f02", ls="--", lw=1.4, label=f"Bayes-Per-Rotation ref ({sp['Bayes-Per-Rotation']['nll']:.3f})")
-    ax.axhline(0.0, color="#666", lw=0.7)
-    ax.set_xticks(x)
-    ax.set_xticklabels(lbls_s, fontsize=7.2)
-    ax.set_ylabel("Unseen-Angle Test NLL (lower is better)")
-    ax.set_title("A. Sparse-Angle STEMPO ($n = 3{,}360 < p_\\theta = 4{,}096$)\nEFP Beats Bayes, Time-Labeled Ref, and PS-MCMC at All N")
-    ax.legend(loc="upper right", fontsize=7.6)
 
-    # Panel B: Full Dynamic STEMPO (n=17,360, fixed sigma=0.09935)
-    ax2 = axes[1]
-    fl = st_m64["regimes"]["full_n17360"]["methods"]
-    keys_f = [
-        "Bayes", "Bayes-LearnSigma", "EFP-Gaussian-Match", "PS-MCMC(N=1)",
-        "PS-MCMC-Gibbs(N=8)", "PS-MCMC-Joint(N=32)", "PS-MCMC-Joint(N=8)",
-        "EFP-GHMC(N=32)", "EFP-GHMC(N=8)", "PT-EFP(N=1,R=16)",
-    ]
-    lbls_f = [
-        "Bayes", "Bayes-\nLearnSig", "EFP-G\nMatch", "PS\n(N=1)",
-        "PS-G\n(N=8)", "PS-J\n(N=32)", "PS-J\n(N=8)",
-        "EFP\n(N=32)", "EFP\n(N=8)", "PT-EFP\n(1x16)",
-    ]
-    nf_all = [fl[k]["nll"] for k in keys_f]
-    nf_bnd = [fl[k]["nll_boundary"] for k in keys_f]
-    xf = np.arange(len(keys_f))
-    ax2.bar(xf - w / 2, nf_all, width=w, color="#4292c6", label="Overall Test NLL")
-    ax2.bar(xf + w / 2, nf_bnd, width=w, color="#08306b", label="Motion-Boundary NLL")
-    ax2.axhline(fl["Bayes-Per-Rotation"]["nll"], color="#d95f02", ls="--", lw=1.4, label=f"Bayes-Per-Rotation ref ({fl['Bayes-Per-Rotation']['nll']:.3f})")
-    ax2.axhline(-0.8901, color="#238b45", ls=":", lw=1.3, label="Hard Gaussian floor at $\\sigma=0.099$ (-0.890)")
-    ax2.axhline(0.0, color="#666", lw=0.7)
-    ax2.set_xticks(xf)
-    ax2.set_xticklabels(lbls_f, fontsize=7.3)
-    ax2.set_ylabel("Unseen-Angle Test NLL (lower is better)")
-    ax2.set_title("B. Full Dynamic STEMPO ($n = 17{,}360, \\lambda = 17{,}360$)\nPT-EFP(1x16) Leads Nonlinear Models (-1.09 vs. Bayes on Boundary)")
-    ax2.legend(loc="upper right", fontsize=7.3)
+    for ax, rkey, mkey, title, pt_key in specs:
+        reg = st_conv["regimes"][rkey]
+        sh = st_conv[mkey]["shared_methods"]
+        ms = reg["methods"]
+        cs = reg["certs"]
+        is_low = "4sqrt" not in rkey
 
-    fig.suptitle("Real Laboratory STEMPO Tomography ($M = 64$, $p_\\theta = 4{,}096$): Held-Out Unseen-Direction NLL", y=1.02, fontsize=11.5, fontweight="bold")
+        if is_low:
+            items = [
+                ("Bayes", sh["Bayes"]["nll"], None),
+                ("Temp-\nBayes", ms["Tempered-Bayes"]["nll"], None),
+                ("EFP-G\nMatch", ms["EFP-Gaussian-Match"]["nll"], None),
+                ("PS\n(N=1)", ms["PS-MCMC(N=1)"]["nll"], None),
+                ("EFP\n(N=1)", ms["EFP-GHMC(N=1)"]["nll"], cs["EFP-GHMC(N=1)"]["frozen_nll"]),
+                ("EFP\n(N=8)", ms["EFP-GHMC(N=8)"]["nll"], cs["EFP-GHMC(N=8)"]["frozen_nll"]),
+                ("PT-EFP", ms[pt_key]["nll"], cs[pt_key]["frozen_nll"]),
+                ("PS-J\n(N=8)", ms["PS-MCMC-Joint(N=8)"]["nll"], cs["PS-MCMC-Joint(N=8)"]["frozen_nll"]),
+                ("PS-G\n(N=8)", ms["PS-MCMC-Gibbs(N=8)"]["nll"], cs["PS-MCMC-Gibbs(N=8)"]["frozen_nll"]),
+                ("PS-J\n(N=32)", ms["PS-MCMC-Joint(N=32)"]["nll"], cs["PS-MCMC-Joint(N=32)"]["frozen_nll"]),
+            ]
+        else:
+            items = [
+                ("Bayes", sh["Bayes"]["nll"], None),
+                ("Temp-\nBayes", ms["Tempered-Bayes"]["nll"], None),
+                ("Bayes-\nLSig", sh["Bayes-LearnSigma"]["nll"], None),
+                ("EFP-G\nMatch", ms["EFP-Gaussian-Match"]["nll"], None),
+                ("EFP\n(N=8)", ms["EFP-GHMC(N=8)"]["nll"], cs["EFP-GHMC(N=8)"]["frozen_nll"]),
+                ("PT-EFP", ms[pt_key]["nll"], cs[pt_key]["frozen_nll"]),
+                ("PS-J\n(N=8)", ms["PS-MCMC-Joint(N=8)"]["nll"], cs["PS-MCMC-Joint(N=8)"]["frozen_nll"]),
+                ("PS-G\n(N=8)", ms["PS-MCMC-Gibbs(N=8)"]["nll"], cs["PS-MCMC-Gibbs(N=8)"]["frozen_nll"]),
+                ("PS-J\n(N=32)", ms["PS-MCMC-Joint(N=32)"]["nll"], cs["PS-MCMC-Joint(N=32)"]["frozen_nll"]),
+            ]
+
+        x = np.arange(len(items))
+        w = 0.37
+        for i, (lbl, c_nll, f_nll) in enumerate(items):
+            is_ps = lbl.startswith("PS")
+            is_efp = lbl.startswith("EFP\n") or lbl.startswith("PT-EFP")
+            c_col = "#969696" if not (is_ps or is_efp) else ("#ef3b2c" if is_ps else "#2171b5")
+            f_col = "#a50f15" if is_ps else "#08306b"
+            if f_nll is None:
+                ax.bar(i, c_nll, width=w * 1.35, color=c_col, alpha=0.85)
+            else:
+                ax.bar(i - w / 2, c_nll, width=w, color=c_col, alpha=0.55, edgecolor=c_col, lw=0.8)
+                ax.bar(i + w / 2, f_nll, width=w, color=f_col, alpha=0.95)
+        ax.axhline(0.0, color="#444", lw=0.7)
+        ax.set_xticks(x)
+        ax.set_xticklabels([it[0] for it in items], fontsize=7.6)
+        ax.set_ylabel("Unseen-Angle Test NLL (lower is better)")
+        ax.set_title(title)
+
+    # Shared custom legend on top
+    from matplotlib.patches import Patch
+    handles = [
+        Patch(facecolor="#969696", alpha=0.85, label="Baselines (Bayes / Temp-Bayes / LearnSigma / Gaussian-Match)"),
+        Patch(facecolor="#2171b5", alpha=0.55, edgecolor="#2171b5", label="PrO-EFP Raw Cloud NLL"),
+        Patch(facecolor="#08306b", label="PrO-EFP Certified Frozen-$Q_{\\bar{z}}$ NLL"),
+        Patch(facecolor="#ef3b2c", alpha=0.55, edgecolor="#ef3b2c", label="PS-MCMC Raw Cloud NLL (tied at $N \\geq 8$)"),
+        Patch(facecolor="#a50f15", label="PS-MCMC Certified Frozen-$Q_{\\bar{z}}$ NLL (collapses under $O(\\lambda/N)$ bias!)"),
+    ]
+    fig.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.99), ncol=3, fontsize=8.3, framealpha=0.95)
+    fig.suptitle("Converged STEMPO ($M = 64$): Raw Cloud NLL Ties at $N \\geq 8$, While Certified Frozen-$Q_{\\bar{z}}$ Separates PrO-EFP from PS-MCMC", y=1.035, fontsize=11.5, fontweight="bold")
     _save(fig, "fig6_stempo_sparse_and_full_nll")
 
 
-def make_fig7_stempo_matched_sigma_and_calibration(st_m64, st_fup):
-    fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.7))
+def make_fig7_stempo_frozen_qz_gaps_and_calibration(st_conv):
+    """Crown-Jewel STEMPO Figure: Certified Duality Gaps (with RTs) & Frozen-Qz Calibration."""
+    fig, axes = plt.subplots(1, 2, figsize=(14.6, 5.0), gridspec_kw={"wspace": 0.28})
 
-    # Panel A: Matched-sigma comparison vs PrO-GP (Sinogram & Radon) on Full STEMPO
+    # Panel A: Certified Duality Gap |G_split| across all 4 regimes (log scale)
     ax = axes[0]
-    ms = st_fup["matched_sigma_full_n17360"]
-    sel = [
-        ("PrO-GP\n(Sino)\nσ=0.099", ms[0]["nll"], ms[0]["nll_boundary"]),
-        ("PrO-GP\n(Radon)\nσ=0.099", ms[1]["nll"], ms[1]["nll_boundary"]),
-        ("PT-EFP\n(linear)\nσ=0.099", ms[2]["nll"], ms[2]["nll_boundary"]),
-        ("PrO-GP\n(Sino)\nσ=0.034", ms[3]["nll"], ms[3]["nll_boundary"]),
-        ("PT-EFP\n(linear)\nσ=0.035", ms[5]["nll"], ms[5]["nll_boundary"]),
-        ("PT-EFP\n(lin_sig)\nσ=0.035", ms[6]["nll"], ms[6]["nll_boundary"]),
+    regimes = [
+        ("sparse_sqrt_n", "Sparse\n$\\lambda=\\sqrt{n}$\n(58)", "PT-EFP(4x16)"),
+        ("sparse_4sqrt_n", "Sparse\n$\\lambda=4\\sqrt{n}$\n(232)", "PT-EFP(4x16)"),
+        ("full_sqrt_n", "Full\n$\\lambda=\\sqrt{n}$\n(132)", "PT-EFP(4x16)"),
+        ("full_4sqrt_n", "Full\n$\\lambda=4\\sqrt{n}$\n(527)", "PT-EFP(4x24)"),
     ]
-    x = np.arange(len(sel))
-    w = 0.36
-    ax.bar(x - w / 2, [s[1] for s in sel], width=w, color="#6baed6", label="Overall Test NLL")
-    ax.bar(x + w / 2, [s[2] for s in sel], width=w, color="#08306b", label="Motion-Boundary NLL")
-    ax.axvline(2.5, color="gray", ls=":", lw=1.2)
-    ax.set_xticks(x)
-    ax.set_xticklabels([s[0] for s in sel], fontsize=7.8)
-    ax.set_ylabel("Unseen-Direction Test NLL (lower is better)")
-    ax.set_title("A. Matched-$\\sigma$ Comparison vs. PrO-GP (Full STEMPO)")
-    ax.text(0.10, 0.05, "Matched $\\sigma = 0.09935$", transform=ax.transAxes, fontsize=8, fontweight="bold", color="#333")
-    ax.text(0.58, 0.05, "Matched $\\sigma \\approx 0.035$", transform=ax.transAxes, fontsize=8, fontweight="bold", color="#08306b")
-    for xi, na, nb in zip(x, [s[1] for s in sel], [s[2] for s in sel]):
-        ax.text(xi + w / 2, nb + 0.025, f"{nb:.2f}", ha="center", va="bottom", fontsize=7.2, color="white", fontweight="bold")
-    ax.legend(loc="lower left", bbox_to_anchor=(0.0, 0.14), fontsize=7.8)
+    series = [
+        ("PT-EFP", "#08306b"),
+        ("EFP-GHMC(N=8)", "#2171b5"),
+        ("PS-MCMC-Joint(N=32)", "#fb6a4a"),
+        ("PS-MCMC-Joint(N=8)", "#cb181d"),
+        ("PS-MCMC-Gibbs(N=8)", "#67000d"),
+    ]
+    x = np.arange(len(regimes))
+    w = 0.16
+    for s_idx, (sname, scol) in enumerate(series):
+        vals = []
+        rts_lbls = []
+        for rkey, _, pt_k in regimes:
+            k_use = pt_k if sname == "PT-EFP" else sname
+            c = st_conv["regimes"][rkey]["certs"][k_use]
+            # Plot max(|G_split|, 5e-4) if noise-level negative so it displays cleanly on log axis
+            v = abs(c["gap_split"]) if c["gap_split"] > 0 else max(abs(c["gap_split"]), 9e-4)
+            vals.append(v)
+            rts_lbls.append((c["gap_split"], c["total_round_trips"]))
+        offs = (s_idx - 2.0) * w
+        bars = ax.bar(x + offs, vals, width=w * 0.92, color=scol, label=sname.replace("PS-MCMC-", "PS-"))
+        for xi, v, (gs, rt) in zip(x + offs, vals, rts_lbls):
+            if sname in ("PT-EFP", "PS-MCMC-Joint(N=8)", "PS-MCMC-Joint(N=32)"):
+                txt = "~0" if gs <= 0 else (f"{gs:.1e}".replace("e-0", "e-").replace("e+0", "e") if gs < 0.02 else f"{gs:.2f}")
+                ax.text(xi, v * 1.15, txt, ha="center", va="bottom", fontsize=6.4, rotation=90, color=scol, fontweight="bold")
 
-    # Panel B: Sparse-Angle STEMPO Calibration (ECE_PIT, HPD90, Tail1SR)
+    ax.set_yscale("log")
+    ax.set_ylim(1.5e-4, 4.5)
+    ax.set_xticks(x)
+    ax.set_xticklabels([r[1] for r in regimes], fontsize=8.5)
+    ax.set_ylabel("Certified Split Duality Gap $|\\widehat{\\overline{\\mathcal{G}}}_{\\mathrm{split}}|$ (log)")
+    ax.set_title("A. Certified Fixed-Point Duality Gap (All RTs = 74–756!)")
+    ax.legend(loc="upper left", ncol=2, fontsize=7.5, framealpha=0.95)
+    fig.text(
+        0.29,
+        -0.06,
+        "*PT-EFP on Full 4√n has G_split = -9.0e-4 (noise-level zero; plug-in = 9.9e-3 ± 6.6e-3, plotted at 9e-4).",
+        ha="center",
+        fontsize=7.5,
+        style="italic",
+        color="#333",
+    )
+
+    # Panel B: Certified Frozen-Qz Calibration on Full Dynamic STEMPO (lam = 4*sqrt(n) = 527)
     ax2 = axes[1]
-    sp = st_m64["regimes"]["sparse_n3360"]["methods"]
-    ckeys = ["Bayes", "Bayes-LearnSigma", "Bayes-Per-Rotation", "EFP-Gaussian-Match", "PS-MCMC(N=1)", "EFP-GHMC(N=1)", "EFP-GHMC(N=8)", "PT-EFP(N=1,R=16)", "EFP-GHMC(N=64)"]
-    clbls = ["Bayes", "Bayes-\nLSig", "Bayes-\nPerRot", "EFP-G\nMatch", "PS(1)", "EFP(1)", "EFP(8)", "PT-EFP\n(1x16)", "EFP(64)"]
-    eces = [sp[k]["ece_pit"] for k in ckeys]
-    hpds = [sp[k]["cov90_hpd_all"] for k in ckeys]
-    tails = [sp[k]["tail1_sr"] for k in ckeys]
-    xc = np.arange(len(ckeys))
-    ax2.bar(xc - w / 2, eces, width=w, color="#ef3b2c", alpha=0.85, label="$\\mathrm{ECE}_{\\mathrm{PIT}}$ (lower better)")
+    reg_f4 = st_conv["regimes"]["full_4sqrt_n"]
+    sh_f = st_conv["full_meta"]["shared_methods"]
+    cal_items = [
+        ("Bayes", sh_f["Bayes"]["ece_pit"], sh_f["Bayes"]["cov90_hpd_all"], sh_f["Bayes"]["cov90_hpd_boundary"]),
+        ("Temp-\nBayes", reg_f4["methods"]["Tempered-Bayes"]["ece_pit"], reg_f4["methods"]["Tempered-Bayes"]["cov90_hpd_all"], reg_f4["methods"]["Tempered-Bayes"]["cov90_hpd_boundary"]),
+        ("PS-J(8)\nFrozen", reg_f4["certs"]["PS-MCMC-Joint(N=8)"]["frozen_ece_pit"], reg_f4["certs"]["PS-MCMC-Joint(N=8)"]["frozen_cov90_hpd_all"], reg_f4["certs"]["PS-MCMC-Joint(N=8)"]["frozen_cov90_hpd_boundary"]),
+        ("PS-G(8)\nFrozen", reg_f4["certs"]["PS-MCMC-Gibbs(N=8)"]["frozen_ece_pit"], reg_f4["certs"]["PS-MCMC-Gibbs(N=8)"]["frozen_cov90_hpd_all"], reg_f4["certs"]["PS-MCMC-Gibbs(N=8)"]["frozen_cov90_hpd_boundary"]),
+        ("PS-J(32)\nFrozen", reg_f4["certs"]["PS-MCMC-Joint(N=32)"]["frozen_ece_pit"], reg_f4["certs"]["PS-MCMC-Joint(N=32)"]["frozen_cov90_hpd_all"], reg_f4["certs"]["PS-MCMC-Joint(N=32)"]["frozen_cov90_hpd_boundary"]),
+        ("EFP(8)\nFrozen", reg_f4["certs"]["EFP-GHMC(N=8)"]["frozen_ece_pit"], reg_f4["certs"]["EFP-GHMC(N=8)"]["frozen_cov90_hpd_all"], reg_f4["certs"]["EFP-GHMC(N=8)"]["frozen_cov90_hpd_boundary"]),
+        ("PT-EFP\nFrozen", reg_f4["certs"]["PT-EFP(4x24)"]["frozen_ece_pit"], reg_f4["certs"]["PT-EFP(4x24)"]["frozen_cov90_hpd_all"], reg_f4["certs"]["PT-EFP(4x24)"]["frozen_cov90_hpd_boundary"]),
+    ]
+    xc = np.arange(len(cal_items))
+    w2 = 0.27
+    ax2.bar(xc - w2, [c[1] for c in cal_items], width=w2, color="#ef3b2c", alpha=0.88, label="$\\mathrm{ECE}_{\\mathrm{PIT}}$ (lower better)")
     ax2_r = ax2.twinx()
     ax2_r.spines["top"].set_visible(False)
     ax2_r.grid(False)
-    ax2_r.bar(xc + w / 2, hpds, width=w, color="#3182bd", alpha=0.85, label="90% HPD Cov (target=0.90)")
-    ax2_r.axhline(0.90, color="#08306b", ls="--", lw=1.2)
+    ax2_r.bar(xc, [c[2] for c in cal_items], width=w2, color="#4292c6", alpha=0.88, label="90% HPD All (target=0.90)")
+    ax2_r.bar(xc + w2, [c[3] for c in cal_items], width=w2, color="#08306b", alpha=0.92, label="90% HPD Boundary")
+    ax2_r.axhline(0.90, color="#08306b", ls="--", lw=1.1)
     ax2.set_xticks(xc)
-    ax2.set_xticklabels(clbls, fontsize=7.3)
+    ax2.set_xticklabels([c[0] for c in cal_items], fontsize=7.8)
     ax2.set_ylabel("$\\mathrm{ECE}_{\\mathrm{PIT}}$", color="#b30000")
     ax2_r.set_ylabel("90% HPD Coverage", color="#08306b")
-    ax2.set_ylim(0, 0.165)
-    ax2_r.set_ylim(0.45, 1.16)
-    ax2.set_title("B. Sparse-Angle STEMPO Calibration & Tail Surprise")
-    for xi, ts in zip(xc, tails):
-        ax2.text(xi, 0.147, f"{ts:.1f}x", ha="center", va="bottom", fontsize=7.0,
-                 color="#b30000" if ts > 3.0 else "#222", fontweight="bold" if ts > 3.0 else "normal")
+    ax2.set_ylim(0, 0.24)
+    ax2_r.set_ylim(0.45, 1.12)
+    ax2.set_title("B. Full STEMPO ($\\lambda = 4\\sqrt{n}$): Frozen-$Q_{\\bar{z}}$ Calibration")
     l1, lb1 = ax2.get_legend_handles_labels()
     l2, lb2 = ax2_r.get_legend_handles_labels()
-    ax2.legend(l1 + l2, lb1 + lb2, loc="upper center", bbox_to_anchor=(0.5, 0.90), ncol=2, fontsize=7.4, framealpha=0.95)
+    ax2.legend(l1 + l2, lb1 + lb2, loc="upper right", fontsize=7.3, framealpha=0.95)
 
-    fig.suptitle("STEMPO Matched-$\\sigma$ PrO-GP Resolution & Predictive Calibration", y=1.02, fontsize=11.5, fontweight="bold")
-    _save(fig, "fig7_stempo_matched_sigma_and_calibration")
+    fig.suptitle("STEMPO Certified Frozen-$Q_{\\bar{z}}$ Advantage (117x–390x Smaller Gap at N=8, 8x–19x at N=32) & Calibration", y=1.02, fontsize=11.5, fontweight="bold")
+    _save(fig, "fig7_stempo_frozen_qz_gaps_and_calibration")
 
 
-def make_fig8_stempo_frozen_qz_cert_and_step(st_m64, st_fup):
-    fig, axes = plt.subplots(1, 2, figsize=(14.0, 4.7), gridspec_kw={"wspace": 0.42})
+def make_fig8_stempo_convergence_audit_and_scaling(st_old, st_conv):
+    """Before-vs-After Convergence Audit & Sampler Step-Size Scaling."""
+    fig, axes = plt.subplots(1, 2, figsize=(14.4, 4.8), gridspec_kw={"wspace": 0.34})
 
-    # Panel A: 64-rung DEO-NRPT certification on Sparse-Angle STEMPO (n=3,360)
+    # Panel A: Before vs After Convergence Diagnostics (max_Rhat_16 and RTs)
     ax = axes[0]
-    certs = st_fup["nrpt64_sparse_n3360"]
-    names = [c["target"].replace("PS-MCMC-", "PS-") for c in certs]
-    gaps = [c["gap_split"] for c in certs]
-    fnlls = [c["frozen_nll"] for c in certs]
-    x = np.arange(len(names))
-    w = 0.36
-    ax.bar(x - w / 2, gaps, width=w, color=["#08306b", "#2171b5", "#cb181d"], label="Split Gap $G_{\\mathrm{split}}$ (lower better)")
-    ax_r = ax.twinx()
-    ax_r.spines["top"].set_visible(False)
-    ax_r.grid(False)
-    ax_r.bar(x + w / 2, fnlls, width=w, color="#74c476", edgecolor="#238b45", alpha=0.85, label="Frozen-$Q_{\\bar{z}}$ NLL (lower better)")
-    ax_r.axhline(-0.3081, color="#d95f02", ls="--", lw=1.2, label="Bayes-Per-Rot ref (-0.308)")
-    ax.set_xticks(x)
-    ax.set_xticklabels(names, fontsize=9)
-    ax.set_ylabel("Certified Split Duality Gap $G_{\\mathrm{split}}$")
-    ax_r.set_ylabel("Frozen-$Q_{\\bar{z}}$ Test NLL", color="#1a6e2d")
-    ax.set_ylim(0, 0.56)
-    ax_r.set_ylim(-0.42, 0.14)
-    ax.set_title("A. Sparse-Angle STEMPO: 64-Rung DEO-NRPT Certification")
-    for xi, g, fn in zip(x, gaps, fnlls):
-        ax.text(xi - w / 2, g + 0.014, f"{g:.3f}", ha="center", va="bottom", fontsize=8, fontweight="bold")
-        ax_r.text(xi + w / 2, fn - 0.015, f"{fn:.3f}", ha="center", va="top", fontsize=8, fontweight="bold", color="#14521d")
-    l1, lb1 = ax.get_legend_handles_labels()
-    l2, lb2 = ax_r.get_legend_handles_labels()
-    ax.legend(l1 + l2, lb1 + lb2, loc="upper left", fontsize=7.3, framealpha=0.95)
+    audit_labels = [
+        "Initial\nSparse\n(λ=n)\nEFP(64)",
+        "Initial\nSparse\n(λ=n)\nPS-J(64)",
+        "Initial\nFull\n(λ=n)\nEFP(32)",
+        "Fixed\nSparse\n(√n)\nEFP(8)",
+        "Fixed\nSparse\n(4√n)\nPT-EFP",
+        "Fixed\nFull\n(√n)\nEFP(8)",
+        "Fixed\nFull\n(4√n)\nPT-EFP",
+    ]
+    old_sp_c = st_old["regimes"]["sparse_n3360"]["certs"]
+    old_fl_c = st_old["regimes"]["full_n17360"]["certs"]
+    r16_vals = [
+        old_sp_c["EFP-GHMC(N=64)"]["max_rhat_16"],
+        old_sp_c["PS-MCMC-Joint(N=64)"]["max_rhat_16"],
+        old_fl_c["EFP-GHMC(N=32)"]["max_rhat_16"],
+        st_conv["regimes"]["sparse_sqrt_n"]["certs"]["EFP-GHMC(N=8)"]["max_rhat_16"],
+        st_conv["regimes"]["sparse_4sqrt_n"]["certs"]["PT-EFP(4x16)"]["max_rhat_16"],
+        st_conv["regimes"]["full_sqrt_n"]["certs"]["EFP-GHMC(N=8)"]["max_rhat_16"],
+        st_conv["regimes"]["full_4sqrt_n"]["certs"]["PT-EFP(4x24)"]["max_rhat_16"],
+    ]
+    rts_vals = [
+        old_sp_c["EFP-GHMC(N=64)"]["total_round_trips"],
+        old_sp_c["PS-MCMC-Joint(N=64)"]["total_round_trips"],
+        old_fl_c["EFP-GHMC(N=32)"]["total_round_trips"],
+        st_conv["regimes"]["sparse_sqrt_n"]["certs"]["EFP-GHMC(N=8)"]["total_round_trips"],
+        st_conv["regimes"]["sparse_4sqrt_n"]["certs"]["PT-EFP(4x16)"]["total_round_trips"],
+        st_conv["regimes"]["full_sqrt_n"]["certs"]["EFP-GHMC(N=8)"]["total_round_trips"],
+        st_conv["regimes"]["full_4sqrt_n"]["certs"]["PT-EFP(4x24)"]["total_round_trips"],
+    ]
+    xa = np.arange(len(audit_labels))
+    cols_a = ["#cb181d", "#cb181d", "#cb181d", "#2171b5", "#08306b", "#2171b5", "#08306b"]
+    ax.bar(xa, r16_vals, width=0.58, color=cols_a, alpha=0.90)
+    ax.axhline(1.10, color="#238b45", ls="--", lw=1.3, label="Strict convergence gate ($\\max\\hat{R}_{16} = 1.10$)")
+    ax.axvline(2.5, color="#555", ls=":", lw=1.2)
+    ax.set_xticks(xa)
+    ax.set_xticklabels(audit_labels, fontsize=7.3)
+    ax.set_ylabel("Certifier $\\max\\hat{R}_{16}$ (lower is better)")
+    ax.set_ylim(0.95, 4.55)
+    ax.set_title("A. Before vs. After Convergence Fix (Annotated with DEO-NRPT RTs)")
+    for xi, r16, rt in zip(xa, r16_vals, rts_vals):
+        ax.text(xi, r16 + 0.08, f"R16={r16:.2f}\nRTs={rt}", ha="center", va="bottom", fontsize=6.9,
+                color="#a50f15" if rt == 0 else "#08306b", fontweight="bold")
+    ax.legend(loc="upper right", fontsize=7.8)
 
-    # Panel B: Sampler Step Size delta across Sparse & Full STEMPO
+    # Panel B: Sampler Step Size delta across Sparse & Full STEMPO at lambda = sqrt(n)
     ax2 = axes[1]
-    sp = st_m64["regimes"]["sparse_n3360"]["methods"]
-    fl = st_m64["regimes"]["full_n17360"]["methods"]
-    s_lbls = ["PT-EFP\n(1x16)", "EFP\n(N=8)", "EFP\n(N=64/32)", "PS-Joint\n(N=8)", "PS-Gibbs\n(N=8)", "PS-Joint\n(N=64/32)", "PS-Joint-HMC\n(Vanilla)"]
+    sp = st_conv["regimes"]["sparse_sqrt_n"]["methods"]
+    fl = st_conv["regimes"]["full_sqrt_n"]["methods"]
+    s_lbls = ["EFP\n(N=1)", "EFP\n(N=8)", "EFP\n(N=32)", "PT-EFP\n(4x16)", "PS-Gibbs\n(N=8)", "PS-Joint\n(N=8)", "PS-Joint\n(N=32)", "PS-Joint-HMC\n(Vanilla)"]
     d_sp = [
-        sp["PT-EFP(N=1,R=16)"]["delta"], sp["EFP-GHMC(N=8)"]["delta"], sp["EFP-GHMC(N=64)"]["delta"],
-        sp["PS-MCMC-Joint(N=8)"]["delta"], sp["PS-MCMC-Gibbs(N=8)"]["delta"], sp["PS-MCMC-Joint(N=64)"]["delta"],
-        sp["PS-MCMC-Joint-HMC-Zeta(N=8)"]["delta"],
+        sp["EFP-GHMC(N=1)"]["delta"], sp["EFP-GHMC(N=8)"]["delta"], sp["EFP-GHMC(N=32)"]["delta"],
+        sp["PT-EFP(4x16)"]["delta"], sp["PS-MCMC-Gibbs(N=8)"]["delta"],
+        sp["PS-MCMC-Joint(N=8)"]["delta"], sp["PS-MCMC-Joint(N=32)"]["delta"],
+        sp["PS-Joint-HMC-Zeta(N=8)"]["delta"],
     ]
     d_fl = [
-        fl["PT-EFP(N=1,R=16)"]["delta"], fl["EFP-GHMC(N=8)"]["delta"], fl["EFP-GHMC(N=32)"]["delta"],
-        fl["PS-MCMC-Joint(N=8)"]["delta"], fl["PS-MCMC-Gibbs(N=8)"]["delta"], fl["PS-MCMC-Joint(N=32)"]["delta"],
-        fl["PS-MCMC-Joint-HMC-Zeta(N=8)"]["delta"],
+        fl["EFP-GHMC(N=1)"]["delta"], fl["EFP-GHMC(N=8)"]["delta"], fl["EFP-GHMC(N=32)"]["delta"],
+        fl["PT-EFP(4x16)"]["delta"], fl["PS-MCMC-Gibbs(N=8)"]["delta"],
+        fl["PS-MCMC-Joint(N=8)"]["delta"], fl["PS-MCMC-Joint(N=32)"]["delta"],
+        fl["PS-Joint-HMC-Zeta(N=8)"]["delta"],
     ]
     xb = np.arange(len(s_lbls))
-    ax2.bar(xb - w / 2, d_sp, width=w, color="#4292c6", label="Sparse-Angle (n=3,360)")
-    ax2.bar(xb + w / 2, d_fl, width=w, color="#08306b", label="Full Dynamic (n=17,360)")
+    w = 0.36
+    ax2.bar(xb - w / 2, d_sp, width=w, color="#4292c6", label="Sparse-Angle ($\\lambda = \\sqrt{n} = 58$)")
+    ax2.bar(xb + w / 2, d_fl, width=w, color="#08306b", label="Full Dynamic ($\\lambda = \\sqrt{n} = 132$)")
     ax2.set_yscale("log")
-    ax2.set_ylim(0.002, 0.60)
+    ax2.set_ylim(0.03, 1.6)
     ax2.set_xticks(xb)
-    ax2.set_xticklabels(s_lbls, fontsize=7.8)
+    ax2.set_xticklabels(s_lbls, fontsize=7.4)
     ax2.set_ylabel("Frozen Step Size $\\delta$ (log scale)")
-    ax2.set_title("B. STEMPO Step-Size Scaling: EFP/PT-EFP vs. PS-MCMC")
-    ax2.legend(loc="upper right", fontsize=8)
-    ax2.annotate("43x smaller\nstep size!", xy=(6 + w / 2, d_fl[6]), xytext=(3.1, 0.012),
-                 arrowprops=dict(arrowstyle="->", color="#a50f15", lw=1.2), fontsize=8, color="#a50f15", fontweight="bold")
+    ax2.set_title("B. Converged Step-Size Scaling ($N$-Invariant EFP vs. PS-MCMC)")
+    ax2.legend(loc="lower left", fontsize=7.8)
+    ax2.annotate(
+        "14.1x smaller\nstep size!",
+        xy=(7 + w / 2, d_fl[7]),
+        xytext=(5.75, 0.19),
+        arrowprops=dict(arrowstyle="->", color="#a50f15", lw=1.2),
+        fontsize=7.8,
+        color="#a50f15",
+        fontweight="bold",
+        bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#a50f15", alpha=0.94),
+    )
 
-    fig.suptitle("STEMPO Certified Frozen-$Q_{\\bar{z}}$ Advantage (7.2x Smaller Gap) & Sampler Step-Size Scaling", y=1.02, fontsize=11.5, fontweight="bold")
-    _save(fig, "fig8_stempo_frozen_qz_cert_and_step")
+    fig.suptitle("STEMPO Convergence Remediation Audit (RTs: 0 $\\to$ 99–725) & High-Dimensional Step-Size Scaling", y=1.02, fontsize=11.5, fontweight="bold")
+    _save(fig, "fig8_stempo_convergence_audit_and_scaling")
 
 
 def main():
-    m64, m512, scout, gain, st_cal, st_m64, st_fup = load_all_json()
+    m64, m512, scout, gain, st_cal, st_old, st_exp, st_conv = load_all_json()
     make_fig1_synthetic_phantom_and_continuum(m64, m512, scout)
     make_fig2_synthetic_frozen_qz_gap_vs_nll(m64, m512)
     make_fig3_synthetic_calibration_and_scaling(m512)
     make_fig4_synthetic_gain_decay_and_lambda(m64, gain)
-    make_fig5_stempo_data_and_geometry(st_cal)
-    make_fig6_stempo_sparse_and_full_nll(st_m64)
-    make_fig7_stempo_matched_sigma_and_calibration(st_m64, st_fup)
-    make_fig8_stempo_frozen_qz_cert_and_step(st_m64, st_fup)
+    make_fig5_stempo_data_and_geometry(st_cal, st_exp, st_conv)
+    make_fig6_stempo_sparse_and_full_nll(st_conv)
+    make_fig7_stempo_frozen_qz_gaps_and_calibration(st_conv)
+    make_fig8_stempo_convergence_audit_and_scaling(st_old, st_conv)
     print("All 8 figures generated successfully.")
 
 

@@ -817,8 +817,16 @@ def build_subspace_precond(
     eig_thresh: float = 0.25,
     scale: float = 1.0,
     damping: float = 1.0,
+    precond_mode: Literal["map", "prior", "blended"] = "map",
 ) -> SubspacePrecond:
-    """Build exact low-frequency K x K Gauss-Newton eigen-preconditioner at Bayes MAP.
+    """Build exact low-frequency K x K Gauss-Newton eigen-preconditioner.
+
+    Modes:
+      - "map" (default): H_GN evaluated at Bayes MAP theta_MAP.
+      - "prior": H_GN evaluated at theta = 0 (uniform Radon Gram matrix across all pixels,
+        avoiding zero-weight blind spots on air/moving-block regions).
+      - "blended": 0.5 * H_GN(theta = 0) + 0.5 * H_GN(theta_MAP), capturing both sharp
+        object curvature and uniform Radon curvature for air/moving regions.
 
     Retains the top r <= max_rank orthonormal eigenvectors of H_GN,low with
     eigenvalue >= eig_thresh, yielding M(c) = I + Q_r diag(c * d_r) Q_r^T.
@@ -827,39 +835,49 @@ def build_subspace_precond(
     K = min(M, int(K_max))
     zeta_map_np = fit_bayes_map(model)
     zeta_map = jnp.asarray(zeta_map_np, dtype=jnp.float64)
-    theta_map = model.zeta_to_theta(zeta_map)
-    F_map = model.forward_from_theta(theta_map, split="train")  # (J_tr,)
-    exp_th_map = np.asarray(jnp.exp(jnp.clip(theta_map, -30.0, 20.0)), dtype=np.float64).ravel()
-    F_map_np = np.asarray(F_map, dtype=np.float64)
     sqrt_lam_low = np.asarray(model.sqrt_lam[:K, :K], dtype=np.float64)
-
     J_tr = model.j_train
-    if model.forward_mode == "linear_signed":
-        W_scaled = model.W_train_csr
-    else:
-        W_scaled = model.W_train_csr.multiply(exp_th_map[None, :]).tocsr()
-    J_low = np.empty((J_tr, K * K), dtype=np.float64)
 
     @jax.jit
     def _rows_to_dct_low(rows_2d: jnp.ndarray) -> jnp.ndarray:
         d = dct2_ortho(rows_2d)
         return d[:, :K, :K]
 
-    batch = 64
-    for s in range(0, J_tr, batch):
-        e = min(J_tr, s + batch)
-        dense_rows = W_scaled[s:e].toarray().reshape((e - s, M, M))
-        d_low = np.asarray(_rows_to_dct_low(jnp.asarray(dense_rows, dtype=jnp.float64)))
-        if model.forward_mode == "beer_lambert":
-            coeff = (-model.mu0 * float(M) / model.sigma) * F_map_np[s:e, None, None]
+    def _compute_H_at_zeta(z_ref: jnp.ndarray) -> np.ndarray:
+        th_ref = model.zeta_to_theta(z_ref)
+        F_ref = model.forward_from_theta(th_ref, split="train")
+        exp_th = np.asarray(jnp.exp(jnp.clip(th_ref, -30.0, 20.0)), dtype=np.float64).ravel()
+        F_np = np.asarray(F_ref, dtype=np.float64)
+        if model.forward_mode == "linear_signed":
+            W_scaled = model.W_train_csr
         else:
-            coeff = model.mu0 * float(M) / model.sigma
-        J_low[s:e] = (coeff * sqrt_lam_low[None, :, :] * d_low).reshape((e - s, K * K))
+            W_scaled = model.W_train_csr.multiply(exp_th[None, :]).tocsr()
+        J_low = np.empty((J_tr, K * K), dtype=np.float64)
+        batch = 64
+        for s in range(0, J_tr, batch):
+            e = min(J_tr, s + batch)
+            dense_rows = W_scaled[s:e].toarray().reshape((e - s, M, M))
+            d_low = np.asarray(_rows_to_dct_low(jnp.asarray(dense_rows, dtype=jnp.float64)))
+            if model.forward_mode == "beer_lambert":
+                coeff = (-model.mu0 * float(M) / model.sigma) * F_np[s:e, None, None]
+            else:
+                coeff = model.mu0 * float(M) / model.sigma
+            J_low[s:e] = (coeff * sqrt_lam_low[None, :, :] * d_low).reshape((e - s, K * K))
+        H = (float(model.s_train) * float(damping)) * (J_low.T @ J_low)
+        return 0.5 * (H + H.T)
 
-    H_low = (float(model.s_train) * float(damping)) * (J_low.T @ J_low)
-    H_low = 0.5 * (H_low + H_low.T)
+    if precond_mode == "map":
+        H_low = _compute_H_at_zeta(zeta_map)
+    elif precond_mode == "prior":
+        H_low = _compute_H_at_zeta(jnp.zeros((M, M), dtype=jnp.float64))
+    elif precond_mode == "blended":
+        H_low = 0.5 * _compute_H_at_zeta(zeta_map) + 0.5 * _compute_H_at_zeta(
+            jnp.zeros((M, M), dtype=jnp.float64)
+        )
+    else:
+        raise ValueError(f"Unknown precond_mode: {precond_mode}")
+
     eigvals, Q = np.linalg.eigh(H_low)
-    # Sort descending and retain top r <= max_rank modes with eigval >= eig_thresh
     order = np.argsort(-eigvals)
     eigvals = np.maximum(eigvals[order], 0.0)
     Q = Q[:, order]

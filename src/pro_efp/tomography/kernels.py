@@ -105,22 +105,34 @@ def inf_ghmc_step_batched(
     l_lf: int = 3,
     gamma_mom: float = 0.8,
     scale_override: Optional[jnp.ndarray] = None,
+    step_jitter: float = 0.0,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Batched independent exact-prior-split inf-GHMC step for B particles.
 
     Targets q(zeta) proportional to exp(psi(zeta) - 0.5*||zeta||^2) independently
-    for each particle b = 0..B-1.
+    for each particle b = 0..B-1. When `step_jitter > 0`, draws an independent
+    multiplicative step-size factor U(1 - jitter, 1 + jitter) per trajectory
+    (mixture of exact detailed-balance kernels -> strictly exact detailed balance).
     Returns: (zeta_new, p_new, accept_prob (B,), accepted (B,)).
     """
-    k_ref, k_mh = jr.split(key)
+    k_ref, k_mh, k_jit = jr.split(key, 3)
     xi = jr.normal(k_ref, shape=p.shape, dtype=jnp.float64)
     p0 = gamma_mom * p + math.sqrt(max(0.0, 1.0 - gamma_mom * gamma_mom)) * xi
 
     psi0, g0 = potential_and_grad_fn(zeta)  # (B,), (B, M, M)
     h0 = 0.5 * jnp.sum(zeta * zeta + p0 * p0, axis=(-1, -2)) - psi0
 
-    # Broadcast delta if scalar
+    # Broadcast delta if scalar, with optional symmetric jitter to prevent harmonic resonance
     d = jnp.asarray(delta, dtype=jnp.float64)
+    if step_jitter > 0.0:
+        jf = jr.uniform(
+            k_jit,
+            shape=(zeta.shape[0],),
+            minval=1.0 - float(step_jitter),
+            maxval=1.0 + float(step_jitter),
+            dtype=jnp.float64,
+        )
+        d = d * jf
     d_grid = d if d.ndim == 0 else d[:, None, None]
 
     # Leapfrog splitting: L_lf iterations of (half-kick, exact prior rot, half-kick)
@@ -692,6 +704,9 @@ def run_efp_ghmc(
     z_floor: float = 1e-4,
     l_lf: int = 3,
     gamma_mom: float = 0.8,
+    n_inner: int = 1,
+    step_jitter: float = 0.0,
+    post_ramp_adapt: bool = False,
     hop_every: int = 0,
     r_hop: int = 48,
     r_hop_wide: Optional[int] = None,
@@ -704,10 +719,11 @@ def run_efp_ghmc(
 ) -> EFPResult:
     """Run Algorithm 1 (`EFP-GHMC`) in strict float64 with exact-prior-split inf-GHMC.
 
-    When `hop_every > 0` and `N >= 4`, applies the strictly Q_{z_t}^{otimes N}-invariant
-    red-black Subspace Ensemble-IMH + Subspace DE-MC move every `hop_every` steps
-    (zero extra gradients), alternating focused `r_hop` (high-acceptance phase hops)
-    and wide `r_hop_wide` (full data-basin rescue of dead flat-tail prior particles).
+    Supports `n_inner >= 1` inner inf-GHMC transitions per outer dual update (with
+    Rao-Blackwellized inner-chain averaging of normalized features phi_tilde to slash
+    Markovian SA bias and gradient variance), optional trajectory step jitter, and
+    optional `post_ramp_adapt=True` (resets dual averaging after the lambda ramp so
+    step size freezes at stationary acceptance ~0.65).
     """
     t0 = time.perf_counter()
     if lam is None:
@@ -715,6 +731,7 @@ def run_efp_ghmc(
     lam_ratio = float(lam) / float(model.n_train)
     pc = precond.with_scale(lam_ratio)
     M = model.M
+    n_in = max(1, int(n_inner))
     use_hop = (hop_every > 0) and (N >= 4)
     r_max = int(pc.Q.shape[1])
     r_narrow = min(int(r_hop), r_max)
@@ -743,7 +760,7 @@ def run_efp_ghmc(
     da0 = init_dual_avg(0.35)
 
     t_ramp = max(1, int(0.10 * T))
-    t_adapt = max(1, int(0.20 * T))
+    t_adapt = max(1, int(0.40 * T)) if post_ramp_adapt else max(1, int(0.20 * T))
     t_tail_start = int((2 * T) // 3)
     t_tail_len = T - t_tail_start
 
@@ -760,15 +777,46 @@ def run_efp_ghmc(
         k, ks, kh = jr.split(k, 3)
         frac = jnp.minimum(1.0, (t_idx.astype(jnp.float64) + 1.0) / float(t_ramp))
         lam_t = lam * (0.2 + 0.8 * frac)
+        if post_ramp_adapt:
+            # Reset dual averaging cleanly once lambda ramp finishes so transient never pollutes delta
+            da_reset = DualAvgState(
+                log_eps=da.log_eps,
+                log_eps_bar=da.log_eps,
+                H_bar=jnp.asarray(0.0, dtype=jnp.float64),
+                mu=da.log_eps + math.log(10.0),
+                t=jnp.asarray(0, dtype=jnp.int64),
+            )
+            da = jax.tree.map(lambda a, b: jnp.where(t_idx == t_ramp, a, b), da_reset, da)
         eps = jnp.where(t_idx < t_adapt, jnp.exp(da.log_eps), jnp.exp(da.log_eps_bar))
 
         def _pot_grad(zb):
             psi, g, _ = m.efp_tilt_and_grad(zb, z_dual, lam_t, z_floor=z_floor)
             return psi, g
 
-        zn, pn, acc_p, _ = inf_ghmc_step_batched(
-            zc, pm, _pot_grad, eps, pc_in, ks, l_lf=l_lf, gamma_mom=gamma_mom
-        )
+        if n_in == 1:
+            zn, pn, acc_p, _ = inf_ghmc_step_batched(
+                zc, pm, _pot_grad, eps, pc_in, ks, l_lf=l_lf, gamma_mom=gamma_mom, step_jitter=step_jitter
+            )
+            mean_acc = jnp.mean(acc_p)
+            F_n = m.forward_from_zeta(zn, split="train")
+            mu_hat = jnp.mean(m.normalized_phi_from_F(F_n), axis=0)
+        else:
+            def _inner_mcmc(ic, _):
+                za, pa, ki, mu_acc, a_acc = ic
+                ki, k_step = jr.split(ki)
+                zb, pb, ap, _ = inf_ghmc_step_batched(
+                    za, pa, _pot_grad, eps, pc_in, k_step, l_lf=l_lf, gamma_mom=gamma_mom, step_jitter=step_jitter
+                )
+                Fb = m.forward_from_zeta(zb, split="train")
+                mb = jnp.mean(m.normalized_phi_from_F(Fb), axis=0)
+                return (zb, pb, ki, mu_acc + mb, a_acc + jnp.mean(ap)), None
+
+            mu0_acc = jnp.zeros_like(z_dual)
+            (zn, pn, _, mu_tot, acc_tot), _ = jax.lax.scan(
+                _inner_mcmc, (zc, pm, ks, mu0_acc, jnp.asarray(0.0, dtype=jnp.float64)), None, length=n_in
+            )
+            mu_hat = mu_tot / float(n_in)
+            mean_acc = acc_tot / float(n_in)
 
         if use_hop:
             def _do_hop(operand):
@@ -793,19 +841,20 @@ def run_efp_ghmc(
             do_it = ((t_idx + 1) % hop_every) == 0
             hop_num = (t_idx + 1) // hop_every
             zn, acc_imh, acc_de = jax.lax.cond(do_it, _do_hop, _no_hop, (zn, kh, hop_num))
+            if n_in == 1:
+                F_n = m.forward_from_zeta(zn, split="train")
+                mu_hat = jnp.mean(m.normalized_phi_from_F(F_n), axis=0)
         else:
             acc_imh = jnp.asarray(0.0, dtype=jnp.float64)
             acc_de = jnp.asarray(0.0, dtype=jnp.float64)
 
-        F_n = m.forward_from_zeta(zn, split="train")
-        mu_hat = jnp.mean(m.normalized_phi_from_F(F_n), axis=0)
         gamma_t = gain_c * ((t_idx.astype(jnp.float64) + gain_b) ** (-gain_beta))
         gamma_t = jnp.minimum(gamma_t, 1.0)
         z_dual_new = (1.0 - gamma_t) * z_dual + gamma_t * mu_hat
 
-        da_new = update_dual_avg(da, jnp.mean(acc_p), target_accept=0.65)
+        da_new = update_dual_avg(da, mean_acc, target_accept=0.65)
         da = jax.tree.map(lambda a, b: jnp.where(t_idx < t_adapt, a, b), da_new, da)
-        return (zn, pn, z_dual_new, da, k), (jnp.mean(acc_p), acc_imh, acc_de)
+        return (zn, pn, z_dual_new, da, k), (mean_acc, acc_imh, acc_de)
 
     @jax.jit
     def _run_prefix(zc, pm, z_dual, da, k, d, pc_in):
@@ -906,10 +955,27 @@ def run_efp_ghmc(
         min_z_bar=float(np.min(z_bar_np)),
         n_floored_z_bar=int(np.sum(z_bar_np < z_floor)),
         wall_time=wall,
-        grad_evals=int(N * T * (l_lf + 1)),
+        grad_evals=int(N * T * n_in * (l_lf + 1)),
         hop_imh_acc=float(acc_imh_t),
         hop_demc_acc=float(acc_de_t),
     )
+
+
+def _adapt_pt_ladder_taus(taus: np.ndarray, mean_reject_rates: np.ndarray) -> np.ndarray:
+    """Syed et al. (2022) monotone communication-barrier quantile update for tau_0=0..tau_{R-1}=1."""
+    R = len(taus)
+    rej = np.clip(mean_reject_rates, 1e-4, 1.0 - 1e-4)
+    cum = np.concatenate([[0.0], np.cumsum(rej)])
+    total = float(cum[-1])
+    if total <= 1e-8 or not np.isfinite(total):
+        return taus
+    targets = np.linspace(0.0, total, R)
+    new_taus = np.interp(targets, cum, taus)
+    new_taus[0] = 0.0
+    new_taus[-1] = 1.0
+    for i in range(1, R - 1):
+        new_taus[i] = max(new_taus[i], new_taus[i - 1] + 1e-6)
+    return new_taus
 
 
 def run_pt_efp_ghmc(
@@ -925,6 +991,10 @@ def run_pt_efp_ghmc(
     z_floor: float = 1e-4,
     l_lf: int = 3,
     gamma_mom: float = 0.8,
+    n_inner: int = 1,
+    step_jitter: float = 0.0,
+    adapt_ladder: bool = False,
+    n_ladder_rounds: int = 5,
     m_draw: int = 512,
     init_mode: Literal["prior", "bayes"] = "prior",
     bayes_init_zetas: Optional[np.ndarray] = None,
@@ -936,10 +1006,10 @@ def run_pt_efp_ghmc(
     Runs `n_cold` independent DEO-NRPT ladders of `n_rungs` temperatures
     (tau_0 = 0.0 exact i.i.d. prior regeneration -> tau_{R-1} = 1.0) targeting
     q_{z_t, tau}(zeta) proportional to exp(tau * psi_{z_t}(zeta)) P_0(zeta).
-    Only the cold (tau = 1) particles update z_t: every step is strictly
-    Q_{z_t}-invariant on the cold rung, eliminates flat-tail dead prior particles,
-    and equilibrates Boltzmann weights across disconnected modes in single-particle
-    space (cost O(R * p_theta), vs O(N^{3/2} * p_theta) to temper PS-MCMC on Theta^N!).
+    When `adapt_ladder=True`, adapts the temperature ladder via Syed et al. (2022)
+    communication-barrier rounds during the adaptation window and freezes it strictly
+    for the rest of the run. Supports `n_inner >= 1` local inf-GHMC steps per swap
+    to decorrelate energies and restore ballistic DEO round trips.
     """
     t0 = time.perf_counter()
     if lam is None:
@@ -948,13 +1018,12 @@ def run_pt_efp_ghmc(
     M = model.M
     R = int(n_rungs)
     L_lad = int(n_cold)
+    n_in = max(1, int(n_inner))
 
-    # Smooth power ladder denser near tau=0
     u_grid = np.linspace(0.0, 1.0, R)
-    taus_np = u_grid**2.2
+    taus_np = u_grid**2.5
     taus_np[0] = 0.0
     taus_np[-1] = 1.0
-    taus = jnp.asarray(taus_np, dtype=jnp.float64)
 
     key = jr.PRNGKey(seed)
     k_z0, k_init, k_p, k_run = jr.split(key, 4)
@@ -976,7 +1045,7 @@ def run_pt_efp_ghmc(
     log_eps0 = jnp.full((R,), math.log(0.45), dtype=jnp.float64)
 
     t_ramp = max(1, int(0.10 * T))
-    t_adapt = max(1, int(0.20 * T))
+    t_adapt = max(1, int(0.40 * T)) if adapt_ladder else max(1, int(0.20 * T))
     t_tail_start = int((2 * T) // 3)
     t_tail_len = T - t_tail_start
     n_snaps = max(1, (m_draw + L_lad - 1) // L_lad)
@@ -984,14 +1053,13 @@ def run_pt_efp_ghmc(
     n_tail_chunks = max(1, t_tail_len // tail_stride)
     t_prefix = T - n_tail_chunks * tail_stride
 
-    d_tau = taus[1:] - taus[:-1]
     pair_idx = jnp.arange(R - 1)
     base_idx = jnp.broadcast_to(jnp.arange(R)[None, :], (L_lad, R))
     lad_rows = jnp.arange(L_lad)[:, None]
 
     dyn = model.dyn
 
-    def _step_one(m, pc_in, carry, t_idx):
+    def _step_one(m, pc_in, taus_in, carry, t_idx):
         zeta_lr, p_lr, z_dual, log_eps_r, k = carry
         k, k_reg, k_hmc, k_sw = jr.split(k, 4)
 
@@ -1009,23 +1077,41 @@ def run_pt_efp_ghmc(
                 psi, g, _ = m.efp_tilt_and_grad(zb, z_dual, lam_t, z_floor=z_floor)
                 return tau_r * psi, tau_r * g
 
-            zn, pn, acc_p, _ = inf_ghmc_step_batched(
-                z_l, p_l, _pot_r, d_r, pc_in, kr,
-                l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r,
-            )
+            if n_in == 1:
+                zn, pn, acc_p, _ = inf_ghmc_step_batched(
+                    z_l, p_l, _pot_r, d_r, pc_in, kr,
+                    l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r, step_jitter=step_jitter,
+                )
+                acc_m = jnp.mean(acc_p)
+            else:
+                def _inner_r(ic, _):
+                    za, pa, ki, a_acc = ic
+                    ki, ks = jr.split(ki)
+                    zb, pb, ap, _ = inf_ghmc_step_batched(
+                        za, pa, _pot_r, d_r, pc_in, ks,
+                        l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r, step_jitter=step_jitter,
+                    )
+                    return (zb, pb, ki, a_acc + jnp.mean(ap)), None
+
+                (zn, pn, _, a_tot), _ = jax.lax.scan(
+                    _inner_r, (z_l, p_l, kr, jnp.asarray(0.0, dtype=jnp.float64)), None, length=n_in
+                )
+                acc_m = a_tot / float(n_in)
+
             is_zero = tau_r == 0.0
             zn = jnp.where(is_zero, z_l, zn)
-            acc_out = jnp.where(is_zero, jnp.ones_like(acc_p), acc_p)
+            acc_out = jnp.where(is_zero, jnp.asarray(1.0, dtype=jnp.float64), acc_m)
             psi_base = m.efp_tilt_only(zn, z_dual, lam_t, z_floor=z_floor)
-            return zn, pn, psi_base, jnp.mean(acc_out)
+            return zn, pn, psi_base, acc_out
 
         zn_rl, pn_rl, psi_rl, acc_r = jax.vmap(_upd_rung)(
-            jnp.swapaxes(zeta_lr, 0, 1), jnp.swapaxes(p_lr, 0, 1), taus, eps_r, keys_r
+            jnp.swapaxes(zeta_lr, 0, 1), jnp.swapaxes(p_lr, 0, 1), taus_in, eps_r, keys_r
         )
         zeta_lr = jnp.swapaxes(zn_rl, 0, 1)
         p_lr = jnp.swapaxes(pn_rl, 0, 1)
         psi_lr = jnp.swapaxes(psi_rl, 0, 1)
 
+        d_tau = taus_in[1:] - taus_in[:-1]
         parity = t_idx % 2
         log_alpha = d_tau[None, :] * (psi_lr[:, :-1] - psi_lr[:, 1:])
         sw_prob = jnp.exp(jnp.minimum(0.0, log_alpha))
@@ -1043,26 +1129,27 @@ def run_pt_efp_ghmc(
         gamma_t = jnp.minimum(1.0, gain_c * ((t_idx.astype(jnp.float64) + gain_b) ** (-gain_beta)))
         z_dual_new = (1.0 - gamma_t) * z_dual + gamma_t * mu_hat
 
-        eta = 0.08 / jnp.sqrt(1.0 + t_idx.astype(jnp.float64) / 25.0)
+        eta = 0.08 / jnp.sqrt(1.0 + jnp.maximum(0.0, (t_idx - t_ramp).astype(jnp.float64)) / 25.0)
         le_cand = jnp.clip(log_eps_r + eta * (acc_r - 0.65), math.log(1e-4), math.log(2.5))
         log_eps_new = jnp.where(t_idx < t_adapt, le_cand, log_eps_r)
         mean_sw = jnp.sum(jnp.mean(sw_prob, axis=0) * active.astype(jnp.float64)) / jnp.maximum(
             jnp.sum(active.astype(jnp.float64)), 1.0
         )
-        return (zeta_lr, p_lr, z_dual_new, log_eps_new, k), (acc_r[R - 1], mean_sw)
+        return (zeta_lr, p_lr, z_dual_new, log_eps_new, k), (acc_r[R - 1], mean_sw, jnp.mean(sw_prob, axis=0), active.astype(jnp.float64))
 
     @jax.jit
-    def _run_prefix(zc, pm, zd, le, k, d, pc_in):
+    def _run_segment(zc, pm, zd, le, k, t_start, n_steps_arr, taus_in, d, pc_in):
         m = model.rebind(d)
-        (zf, pf, zdf, lef, kf), _ = jax.lax.scan(
-            lambda c, t: _step_one(m, pc_in, c, t),
+        (zf, pf, zdf, lef, kf), (_, _, sw_h, act_h) = jax.lax.scan(
+            lambda c, off: _step_one(m, pc_in, taus_in, c, t_start + off),
             (zc, pm, zd, le, k),
-            jnp.arange(t_prefix, dtype=jnp.int64),
+            n_steps_arr,
         )
-        return zf, pf, zdf, lef, kf
+        sw_per_pair = jnp.sum(sw_h * act_h, axis=0) / jnp.maximum(jnp.sum(act_h, axis=0), 1.0)
+        return zf, pf, zdf, lef, kf, sw_per_pair
 
     @jax.jit
-    def _run_tail(zc, pm, zd, le, k, d, pc_in):
+    def _run_tail(zc, pm, zd, le, k, taus_in, d, pc_in):
         m = model.rebind(d)
 
         def _chunk(carry, c_idx):
@@ -1071,8 +1158,8 @@ def run_pt_efp_ghmc(
 
             def _inner(ic, off):
                 za, pa, zda, lea, ka, zsa = ic
-                (zb, pb, zdb, leb, kb), (acc_c, sw_m) = _step_one(
-                    m, pc_in, (za, pa, zda, lea, ka), t_start + off
+                (zb, pb, zdb, leb, kb), (acc_c, sw_m, _, _) = _step_one(
+                    m, pc_in, taus_in, (za, pa, zda, lea, ka), t_start + off
                 )
                 return (zb, pb, zdb, leb, kb, zsa + zdb), (acc_c, sw_m)
 
@@ -1095,9 +1182,42 @@ def run_pt_efp_ghmc(
         z_bar = z_sum_tot / float(n_tail_chunks * tail_stride)
         return zf[:, R - 1], zdf, z_bar, jnp.exp(lef[R - 1]), fv, ft, jnp.mean(accs), jnp.mean(sws)
 
-    zp, pp, zdp, lep, kp = _run_prefix(zeta0, p0, z0, log_eps0, k_run, dyn, precond)
+    zp, pp, zdp, lep, kp = zeta0, p0, z0, log_eps0, k_run
+    if adapt_ladder and t_adapt > t_ramp:
+        # First run through t_ramp, then adapt ladder in n_ladder_rounds over [t_ramp, t_adapt], then run [t_adapt, t_prefix]
+        zp, pp, zdp, lep, kp, _ = _run_segment(
+            zp, pp, zdp, lep, kp, jnp.asarray(0, dtype=jnp.int64),
+            jnp.arange(t_ramp, dtype=jnp.int64), jnp.asarray(taus_np, dtype=jnp.float64), dyn, precond,
+        )
+        adapt_len = t_adapt - t_ramp
+        rd_steps = max(20, adapt_len // n_ladder_rounds)
+        t_cur = t_ramp
+        for rd in range(n_ladder_rounds):
+            n_st = rd_steps if rd < n_ladder_rounds - 1 else (t_adapt - t_cur)
+            if n_st <= 0:
+                break
+            zp, pp, zdp, lep, kp, sw_pair = _run_segment(
+                zp, pp, zdp, lep, kp, jnp.asarray(t_cur, dtype=jnp.int64),
+                jnp.arange(n_st, dtype=jnp.int64), jnp.asarray(taus_np, dtype=jnp.float64), dyn, precond,
+            )
+            t_cur += n_st
+            if rd < n_ladder_rounds - 1:
+                taus_np = _adapt_pt_ladder_taus(taus_np, 1.0 - np.asarray(sw_pair, dtype=np.float64))
+        rem_prefix = t_prefix - t_cur
+        if rem_prefix > 0:
+            zp, pp, zdp, lep, kp, _ = _run_segment(
+                zp, pp, zdp, lep, kp, jnp.asarray(t_cur, dtype=jnp.int64),
+                jnp.arange(rem_prefix, dtype=jnp.int64), jnp.asarray(taus_np, dtype=jnp.float64), dyn, precond,
+            )
+    else:
+        zp, pp, zdp, lep, kp, _ = _run_segment(
+            zp, pp, zdp, lep, kp, jnp.asarray(0, dtype=jnp.int64),
+            jnp.arange(t_prefix, dtype=jnp.int64), jnp.asarray(taus_np, dtype=jnp.float64), dyn, precond,
+        )
+
+    taus_frozen = jnp.asarray(taus_np, dtype=jnp.float64)
     bank_cold, zdf, z_bar, delta_frozen, fv, ft, acc_tail, mean_sw_tail = _run_tail(
-        zp, pp, zdp, lep, kp, dyn, precond
+        zp, pp, zdp, lep, kp, taus_frozen, dyn, precond
     )
     z_bar.block_until_ready()
     wall = time.perf_counter() - t0
@@ -1129,7 +1249,7 @@ def run_pt_efp_ghmc(
         min_z_bar=float(np.min(z_bar_np)),
         n_floored_z_bar=int(np.sum(z_bar_np < z_floor)),
         wall_time=wall,
-        grad_evals=int(L_lad * (R - 1) * T * (l_lf + 1)),
+        grad_evals=int(L_lad * (R - 1) * T * n_in * (l_lf + 1)),
         hop_imh_acc=float(mean_sw_tail),
         hop_demc_acc=0.0,
     )
@@ -1201,6 +1321,8 @@ def run_ps_mcmc_joint(
     l_lf: int = 3,
     gamma_mom: float = 0.8,
     target_accept: float = 0.70,
+    post_ramp_adapt: bool = False,
+    step_jitter: float = 0.0,
     m_draw: int = 512,
     use_exact_prior_split: bool = True,
     seed: int = 0,
@@ -1221,6 +1343,7 @@ def run_ps_mcmc_joint(
     lam_ratio = float(lam) / float(model.n_train)
     pc = precond.with_scale(lam_ratio) if use_exact_prior_split else make_identity_precond(model.M)
     M = model.M
+    n_in = 1
 
     key = jr.PRNGKey(seed)
     k_init, k_p, k_run = jr.split(key, 3)
@@ -1229,7 +1352,8 @@ def run_ps_mcmc_joint(
     eps0 = 0.25 if use_exact_prior_split else min(0.05, 0.5 / ((N * M * M) ** 0.25))
     da0 = init_dual_avg(eps0)
 
-    t_adapt = max(1, int(0.25 * T))
+    t_burn_reset = max(1, int(0.15 * T))
+    t_adapt = max(1, int(0.45 * T)) if post_ramp_adapt else max(1, int(0.25 * T))
     t_tail_start = int((2 * T) // 3)
     t_tail_len = T - t_tail_start
     n_snaps = max(1, (m_draw + N - 1) // N)
@@ -1314,9 +1438,23 @@ def run_ps_mcmc_joint(
 
     def _step_one(m, pc_in, carry, t_idx):
         zc, pm, da, k = carry
-        k, ks = jr.split(k)
+        k, ks, kj = jr.split(k, 3)
+        if post_ramp_adapt:
+            da_reset = DualAvgState(
+                log_eps=da.log_eps,
+                log_eps_bar=da.log_eps,
+                H_bar=jnp.asarray(0.0, dtype=jnp.float64),
+                mu=da.log_eps + math.log(10.0),
+                t=jnp.asarray(0, dtype=jnp.int64),
+            )
+            da = jax.tree.map(lambda a, b: jnp.where(t_idx == t_burn_reset, a, b), da_reset, da)
         eps = jnp.where(t_idx < t_adapt, jnp.exp(da.log_eps), jnp.exp(da.log_eps_bar))
-        zn, pn, acc_p, mu_n = step_kernel(m, pc_in, zc, pm, eps, ks)
+        if step_jitter > 0.0:
+            jf = jr.uniform(kj, minval=1.0 - float(step_jitter), maxval=1.0 + float(step_jitter), dtype=jnp.float64)
+            eps_use = eps * jf
+        else:
+            eps_use = eps
+        zn, pn, acc_p, mu_n = step_kernel(m, pc_in, zc, pm, eps_use, ks)
         da_new = update_dual_avg(da, acc_p, target_accept=target_accept)
         da = jax.tree.map(lambda a, b: jnp.where(t_idx < t_adapt, a, b), da_new, da)
         return (zn, pn, da, k), (acc_p, mu_n)
@@ -1396,7 +1534,7 @@ def run_ps_mcmc_joint(
         accept_tail=float(acc_tail),
         min_z_bar=float(np.min(z_bar_np)),
         wall_time=wall,
-        grad_evals=int(N * T * (l_lf + 1)),
+        grad_evals=int(N * T * n_in * (l_lf + 1)),
     )
 
 
@@ -1409,6 +1547,8 @@ def run_ps_mcmc_gibbs(
     l_lf: int = 3,
     gamma_mom: float = 0.8,
     target_accept: float = 0.65,
+    post_ramp_adapt: bool = False,
+    step_jitter: float = 0.0,
     m_draw: int = 512,
     seed: int = 0,
     name: Optional[str] = None,
@@ -1428,6 +1568,7 @@ def run_ps_mcmc_gibbs(
     inv_s2 = 1.0 / (model.sigma * model.sigma)
     pc = precond.with_scale(lam_ratio)
     M = model.M
+    n_in = 1
 
     key = jr.PRNGKey(seed)
     k_init, k_p, k_run = jr.split(key, 3)
@@ -1438,7 +1579,8 @@ def run_ps_mcmc_gibbs(
     F0 = model.forward_from_zeta(zeta0, split="train")
     log_phi0 = model.log_normalized_phi_from_F(F0)  # (N, S, J)
 
-    t_adapt = max(1, int(0.25 * T))
+    t_burn_reset = max(1, int(0.15 * T))
+    t_adapt = max(1, int(0.45 * T)) if post_ramp_adapt else max(1, int(0.25 * T))
     t_tail_start = int((2 * T) // 3)
     t_tail_len = T - t_tail_start
     n_snaps = max(1, (m_draw + N - 1) // N)
@@ -1499,6 +1641,15 @@ def run_ps_mcmc_gibbs(
 
     def _sweep_one(m, pc_in, carry, t_idx):
         z_bank, p_bank, lp_bank, da, k = carry
+        if post_ramp_adapt:
+            da_reset = DualAvgState(
+                log_eps=da.log_eps,
+                log_eps_bar=da.log_eps,
+                H_bar=jnp.asarray(0.0, dtype=jnp.float64),
+                mu=da.log_eps + math.log(10.0),
+                t=jnp.asarray(0, dtype=jnp.int64),
+            )
+            da = jax.tree.map(lambda a, b: jnp.where(t_idx == t_burn_reset, a, b), da_reset, da)
         eps = jnp.where(t_idx < t_adapt, jnp.exp(da.log_eps), jnp.exp(da.log_eps_bar))
 
         neg_inf = jnp.full((model.s_train, model.j_train), -jnp.inf, dtype=jnp.float64)
@@ -1512,9 +1663,14 @@ def run_ps_mcmc_gibbs(
         def _p_body(p_carry, inputs):
             prefix, ki = p_carry
             z_p, p_p, lp_p, suf_p = inputs
-            ki, ks = jr.split(ki)
+            ki, ks, kj = jr.split(ki, 3)
+            eps_use = (
+                eps * jr.uniform(kj, minval=1.0 - float(step_jitter), maxval=1.0 + float(step_jitter), dtype=jnp.float64)
+                if step_jitter > 0.0
+                else eps
+            )
             log_S_other = jnp.logaddexp(prefix, suf_p)
-            zn, pn, lpn, acc_p = _single_inf_ghmc(m, pc_in, z_p, p_p, log_S_other, lp_p, eps, ks)
+            zn, pn, lpn, acc_p = _single_inf_ghmc(m, pc_in, z_p, p_p, log_S_other, lp_p, eps_use, ks)
             prefix_new = jnp.logaddexp(prefix, lpn)
             return (prefix_new, ki), (zn, pn, lpn, acc_p)
 
@@ -1601,5 +1757,5 @@ def run_ps_mcmc_gibbs(
         accept_tail=float(acc_tail),
         min_z_bar=float(np.min(z_bar_np)),
         wall_time=wall,
-        grad_evals=int(N * T * (l_lf + 1)),
+        grad_evals=int(N * T * n_in * (l_lf + 1)),
     )

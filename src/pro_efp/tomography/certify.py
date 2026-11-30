@@ -342,6 +342,8 @@ def certify_deo_nrpt(
     n_ladder_rounds: int = 5,
     l_lf: int = 3,
     gamma_mom: float = 0.8,
+    n_inner: int = 1,
+    step_jitter: float = 0.0,
     m_draw: int = 512,
     seed: int = 0,
     target_name: str = "target",
@@ -355,12 +357,15 @@ def certify_deo_nrpt(
         and per-rung dual-averaged step sizes delta_r.
       - Syed et al. (2022) communication-barrier rung adaptation during `n_adapt`,
         frozen strictly for all `n_keep` retained sweeps.
+      - Supports `n_inner >= 1` local inf-GHMC steps per rung between DEO swaps
+        to decorrelate energies and restore ballistic round-trip transport.
     """
     t0 = time.perf_counter()
     lam_ratio = float(lam) / float(model.n_train)
     M = model.M
     R = int(n_rungs)
     L_lad = int(n_ladders)
+    n_in = max(1, int(n_inner))
     z_j = jnp.asarray(z_target, dtype=jnp.float64)
 
     # Initial geometric-power ladder from 0.0 to 1.0 (dense near tau=0)
@@ -404,15 +409,32 @@ def certify_deo_nrpt(
                 psi, g, _ = m.efp_tilt_and_grad(zb, z_tgt, lam, z_floor=z_floor)
                 return tau_r * psi, tau_r * g
 
-            zn, pn, acc_p, _ = inf_ghmc_step_batched(
-                z_l, p_l, _pot_r, d_r, pc_in, kr,
-                l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r,
-            )
+            if n_in == 1:
+                zn, pn, acc_p, _ = inf_ghmc_step_batched(
+                    z_l, p_l, _pot_r, d_r, pc_in, kr,
+                    l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r, step_jitter=step_jitter,
+                )
+                acc_m = jnp.mean(acc_p)
+            else:
+                def _inner_r(ic, _):
+                    za, pa, ki, a_acc = ic
+                    ki, ks_i = jr.split(ki)
+                    zb, pb, ap, _ = inf_ghmc_step_batched(
+                        za, pa, _pot_r, d_r, pc_in, ks_i,
+                        l_lf=l_lf, gamma_mom=gamma_mom, scale_override=scale_r, step_jitter=step_jitter,
+                    )
+                    return (zb, pb, ki, a_acc + jnp.mean(ap)), None
+
+                (zn, pn, _, a_tot), _ = jax.lax.scan(
+                    _inner_r, (z_l, p_l, kr, jnp.asarray(0.0, dtype=jnp.float64)), None, length=n_in
+                )
+                acc_m = a_tot / float(n_in)
+
             is_zero = tau_r == 0.0
             zn = jnp.where(is_zero, z_l, zn)
-            acc_out = jnp.where(is_zero, jnp.ones_like(acc_p), acc_p)
+            acc_out = jnp.where(is_zero, jnp.asarray(1.0, dtype=jnp.float64), acc_m)
             psi_base = m.efp_tilt_only(zn, z_tgt, lam, z_floor=z_floor)
-            return zn, pn, psi_base, jnp.mean(acc_out)
+            return zn, pn, psi_base, acc_out
 
         z_rl = jnp.swapaxes(zeta_lr, 0, 1)
         p_rl = jnp.swapaxes(p_lr, 0, 1)

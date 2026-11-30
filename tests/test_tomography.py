@@ -357,3 +357,85 @@ def test_stempo_fanbeam_mesh_invariance_and_linear_gradients():
         assert float(jnp.max(jnp.abs(g_e - g_e_ad))) < 1e-8
 
 
+def test_upgraded_precond_jitter_detailed_balance_and_inner_steps():
+    """Verify blended/prior precond modes, step-jitter HMC detailed balance, and n_inner / adapt_ladder smoke."""
+    from pro_efp.tomography.certify import certify_deo_nrpt
+    from pro_efp.tomography.kernels import run_efp_ghmc, run_pt_efp_ghmc
+
+    # 1. Exact stationary distribution check for jittered full-refresh HMC (gamma_mom=0.0, step_jitter=0.2)
+    rng = np.random.default_rng(19)
+    M, K, r = 8, 4, 4
+    A = rng.normal(size=(K * K, K * K))
+    eigvals, Q = np.linalg.eigh(A.T @ A)
+    pc = SubspacePrecond(
+        K=K,
+        Q=jnp.asarray(Q[:, -r:], dtype=jnp.float64),
+        eigvals=jnp.asarray(eigvals[-r:], dtype=jnp.float64),
+        scale=1.0,
+        zeta_map=jnp.zeros((M, M), dtype=jnp.float64),
+    )
+    a_q, b_q, c_q = 2.5, 0.3, -0.6
+
+    def _toy_pot(zb):
+        x = zb[:, 0, 0]
+        psi = -0.5 * a_q * (x**2) - b_q * (x**4) + c_q * x
+        g = jnp.zeros_like(zb).at[:, 0, 0].set(-a_q * x - 4.0 * b_q * (x**3) + c_q)
+        return psi, g
+
+    grid = np.linspace(-6.0, 6.0, 20001)
+    logw = -0.5 * (1.0 + a_q) * (grid**2) - b_q * (grid**4) + c_q * grid
+    w = np.exp(logw - np.max(logw))
+    w /= np.sum(w)
+    ex_true = float(np.sum(w * grid))
+    ex2_true = float(np.sum(w * (grid**2)))
+
+    B = 128
+    z0 = jr.normal(jr.PRNGKey(101), shape=(B, M, M), dtype=jnp.float64)
+    p0 = jr.normal(jr.PRNGKey(102), shape=(B, M, M), dtype=jnp.float64)
+
+    @jax.jit
+    def _run_jit(zi, pi, ki):
+        def _body(carry, _):
+            zc, pm, k = carry
+            k, ks = jr.split(k)
+            zn, pn, _, _ = inf_ghmc_step_batched(
+                zc, pm, _toy_pot, jnp.asarray(0.45), pc, ks,
+                l_lf=4, gamma_mom=0.0, step_jitter=0.20,
+            )
+            return (zn, pn, k), zn[:, 0, 0]
+
+        _, xs = jax.lax.scan(_body, (zi, pi, ki), None, length=1000)
+        return xs
+
+    xs = np.asarray(_run_jit(z0, p0, jr.PRNGKey(103)))[300:]
+    assert abs(float(np.mean(xs)) - ex_true) < 0.015
+    assert abs(float(np.mean(xs**2)) - ex2_true) < 0.015
+
+    # 2. Blended/prior preconditioner + n_inner / post_ramp_adapt / adapt_ladder smoke on M=16
+    ds = build_dataset(scenario="2A", s_train=4, sigma=0.04, m_true=64, q_quad=128)
+    m = build_model(ds, M=16, q_quad=128)
+    pc_pri = build_subspace_precond(m, K_max=8, max_rank=32, precond_mode="prior")
+    pc_bld = build_subspace_precond(m, K_max=8, max_rank=32, precond_mode="blended")
+    assert pc_pri.Q.shape[1] > 0 and pc_bld.Q.shape[1] > 0
+    assert float(jnp.min(pc_bld.eigvals)) > 0.0
+
+    r_efp = run_efp_ghmc(
+        m, pc_bld, N=2, T=80, lam=50.0, l_lf=2, gamma_mom=0.0,
+        n_inner=2, step_jitter=0.15, post_ramp_adapt=True, seed=0,
+    )
+    assert np.all(np.isfinite(r_efp.z_bar)) and np.all(np.isfinite(r_efp.f_test_draws))
+
+    r_pt = run_pt_efp_ghmc(
+        m, pc_bld, n_cold=1, n_rungs=4, T=60, lam=50.0, l_lf=2, gamma_mom=0.0,
+        n_inner=2, step_jitter=0.15, adapt_ladder=True, seed=1,
+    )
+    assert np.all(np.isfinite(r_pt.z_bar)) and np.all(np.isfinite(r_pt.f_test_draws))
+
+    cert = certify_deo_nrpt(
+        m, pc_bld, r_efp.z_bar, lam=50.0, n_ladders=2, n_rungs=4,
+        n_adapt=20, n_keep=40, l_lf=2, gamma_mom=0.0, n_inner=2, step_jitter=0.15, seed=2,
+    )
+    assert np.isfinite(cert.gap_split) and np.isfinite(cert.gap_plug)
+
+
+
