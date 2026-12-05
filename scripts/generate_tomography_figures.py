@@ -674,8 +674,85 @@ def make_fig8_stempo_convergence_audit_and_scaling(st_old, st_conv):
     _save(fig, "fig8_stempo_convergence_audit_and_scaling")
 
 
+def make_fig9_synthetic_n1_study(m512, n1_s13, n1_s4):
+    """Extensive Single-Particle (N=1) Fixed-Point Remediation at p_theta = 262,144 (M=512)."""
+    fig, axes = plt.subplots(1, 2, figsize=(14.8, 5.0), gridspec_kw={"wspace": 0.28})
+
+    def _find(rows, prefix):
+        for r in rows:
+            if r["label"].startswith(prefix):
+                return r
+        raise KeyError(prefix)
+
+    lg512 = n1_s13["m512_large_n"] + n1_s4["m512_large_n"]
+    sm512 = n1_s13["m512_small_n"] + n1_s4["m512_small_n"]
+    m5_lg_c = m512["regimes"]["large_n28672_lam1792"]["certs"]
+    m5_sm_c = m512["regimes"]["small_n1792_lam1792"]["certs"]
+
+    # Panel A: M=512 Large-n (262k dims): Before vs After N=1 Remediation vs N=8/32 & PS-MCMC
+    ax = axes[0]
+    items_lg = [
+        ("PS-J(32)\n(8.4M)", m5_lg_c["PS-MCMC-Joint(N=32)"]["gap_split"], m5_lg_c["PS-MCMC-Joint(N=32)"]["frozen_nll"], "#cb181d"),
+        ("Old EFP(1)\nT=10k\n(2.0,1.0)", m5_lg_c["EFP-GHMC(N=1)"]["gap_split"], m5_lg_c["EFP-GHMC(N=1)"]["frozen_nll"], "#fb6a4a"),
+        ("EFP(1)\nT=100k\n(0.5,0.75)", _find(lg512, "EFP(N=1) T=100k slow (0.5")["gap_split"], _find(lg512, "EFP(N=1) T=100k slow (0.5")["frozen_nll"], "#6baed6"),
+        ("PT-EFP\n(1x16) 20k\n(2.0,1.0)", _find(lg512, "PT-EFP(1x16) T=20k reg")["gap_split"], _find(lg512, "PT-EFP(1x16) T=20k reg")["frozen_nll"], "#4292c6"),
+        ("EFP(1)\nT=100k\n(0.15,0.75)", _find(lg512, "EFP(N=1) T=100k slow (0.15")["gap_split"], _find(lg512, "EFP(N=1) T=100k slow (0.15")["frozen_nll"], "#2171b5"),
+        ("EFP(1)\nT=100k\n(2.0,1.0)", _find(lg512, "EFP(N=1) T=100k reg")["gap_split"], _find(lg512, "EFP(N=1) T=100k reg")["frozen_nll"], "#08306b"),
+        ("EFP(8)\nref", m5_lg_c["EFP-GHMC(N=8)"]["gap_split"], m5_lg_c["EFP-GHMC(N=8)"]["frozen_nll"], "#238b45"),
+        ("EFP(32)\nref", m5_lg_c["EFP-GHMC(N=32)"]["gap_split"], m5_lg_c["EFP-GHMC(N=32)"]["frozen_nll"], "#005a32"),
+    ]
+    x = np.arange(len(items_lg))
+    ax.bar(x, [it[1] for it in items_lg], width=0.60, color=[it[3] for it in items_lg], alpha=0.92)
+    ax.set_yscale("log")
+    ax.set_ylim(1e-3, 6.0)
+    ax.set_xticks(x)
+    ax.set_xticklabels([it[0] for it in items_lg], fontsize=7.3)
+    ax.set_ylabel("Certified Split Duality Gap $G_{\\mathrm{split}}$ (log)")
+    ax.set_title("A. $M = 512$ Large-$n$ ($262\\text{k}$ dims): $N=1$ Slashed $298\\times$")
+    ax.axvline(5.5, color="#555", ls=":", lw=1.1)
+    for xi, (_, gv, fn, col) in enumerate(items_lg):
+        g_txt = f"{gv:.2f}" if gv >= 0.1 else f"{gv:.1e}".replace("e-0", "e-")
+        ax.text(xi, gv * 1.18, f"{g_txt}\n({fn:.3f})", ha="center", va="bottom", fontsize=6.5, fontweight="bold", color=col)
+
+    # Panel B: M=512 Small-n (262k dims): Single-Particle PT-EFP(1x32) vs Old PT-EFP(1x16) & PS-MCMC(N=8)
+    ax2 = axes[1]
+    items_sm = [
+        ("PS-Gibbs(8)\nfrozen", m5_sm_c["PS-MCMC-Gibbs(N=8)"]["gap_split"], m5_sm_c["PS-MCMC-Gibbs(N=8)"]["frozen_nll"], "#67000d"),
+        ("PS-Joint(8)\nfrozen", m5_sm_c["PS-MCMC-Joint(N=8)"]["gap_split"], m5_sm_c["PS-MCMC-Joint(N=8)"]["frozen_nll"], "#cb181d"),
+        ("PT-EFP(1x16)\n20k slow\n(0.5,0.75)", _find(sm512, "PT-EFP(1x16) T=20k slow")["gap_split"], _find(sm512, "PT-EFP(1x16) T=20k slow")["frozen_nll"], "#6baed6"),
+        ("Old PT-EFP\n(1x16) 8k\n(2.0,1.0)", m5_sm_c["PT-EFP(N=1,R=16)"]["gap_split"], m5_sm_c["PT-EFP(N=1,R=16)"]["frozen_nll"], "#4292c6"),
+        ("PT-EFP(1x32)\n25k slow\n(0.15,0.75)", _find(sm512, "PT-EFP(1x32) T=25k slow")["gap_split"], _find(sm512, "PT-EFP(1x32) T=25k slow")["frozen_nll"], "#2171b5"),
+        ("PT-EFP(1x32)\n25k reg\n(2.0,1.0)", _find(sm512, "PT-EFP(1x32) T=25k reg")["gap_split"], _find(sm512, "PT-EFP(1x32) T=25k reg")["frozen_nll"], "#08306b"),
+    ]
+    x2 = np.arange(len(items_sm))
+    ax2.bar(x2, [it[1] for it in items_sm], width=0.56, color=[it[3] for it in items_sm], alpha=0.92)
+    ax2.set_yscale("log")
+    ax2.set_ylim(1e-3, 1.5)
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels([it[0] for it in items_sm], fontsize=7.5)
+    ax2.set_ylabel("Certified Split Duality Gap $G_{\\mathrm{split}}$ (log)")
+    ax2.set_title("B. $M = 512$ Small-$n$ ($p_\\theta/n = 146$): $N=1$ PT-EFP(1x32) Slashed $21\\times$")
+    for xi, (_, gv, fn, col) in enumerate(items_sm):
+        g_txt = f"{gv:.2f}" if gv >= 0.1 else f"{gv:.1e}".replace("e-0", "e-")
+        ax2.text(xi, gv * 1.18, f"{g_txt}\n({fn:.3f})", ha="center", va="bottom", fontsize=6.8, fontweight="bold", color=col)
+
+    fig.text(
+        0.5,
+        -0.05,
+        "Labels above bars show certified DEO-NRPT split duality gap G_split and (Frozen-Qz Test NLL).",
+        ha="center",
+        fontsize=8.0,
+        style="italic",
+        color="#333",
+    )
+    fig.suptitle("Single-Particle ($N = 1$) PrO-EFP Fixed-Point Convergence at $p_\\theta = 262{,}144$ ($M = 512$)", y=1.02, fontsize=11.5, fontweight="bold")
+    _save(fig, "fig9_synthetic_n1_study")
+
+
 def main():
     m64, m512, scout, gain, st_cal, st_old, st_exp, st_conv = load_all_json()
+    n1_s13 = json.loads(Path("results/tomography_n1/n1_study_summary.json").read_text())
+    n1_s4 = json.loads(Path("results/tomography_n1/n1_stage4_followup.json").read_text())
     make_fig1_synthetic_phantom_and_continuum(m64, m512, scout)
     make_fig2_synthetic_frozen_qz_gap_vs_nll(m64, m512)
     make_fig3_synthetic_calibration_and_scaling(m512)
@@ -684,7 +761,8 @@ def main():
     make_fig6_stempo_sparse_and_full_nll(st_conv)
     make_fig7_stempo_frozen_qz_gaps_and_calibration(st_conv)
     make_fig8_stempo_convergence_audit_and_scaling(st_old, st_conv)
-    print("All 8 figures generated successfully.")
+    make_fig9_synthetic_n1_study(m512, n1_s13, n1_s4)
+    print("All 9 figures generated successfully.")
 
 
 if __name__ == "__main__":

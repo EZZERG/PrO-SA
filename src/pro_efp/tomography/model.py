@@ -508,10 +508,16 @@ class TomographyModel:
             return jax.vmap(lambda v: W_op @ v)(x_flat).astype(jnp.float64)
         if self.fast_f32_ops:
             x32 = x_flat.astype(jnp.float32)
+            # For N=1, prevent XLA from fusing the rewritten matvec into adjacent IDCT/exp kLoops (3.4x speedup!)
+            is_n1 = (x32.ndim == 1) or (x32.shape[0] == 1)
+            if is_n1:
+                x32 = jax.lax.optimization_barrier(x32)
             if x32.ndim == 1:
                 out = jnp.matmul(W_op, x32, precision=jax.lax.Precision.HIGHEST)
             else:
                 out = jnp.matmul(x32, W_op.T, precision=jax.lax.Precision.HIGHEST)
+            if is_n1:
+                out = jax.lax.optimization_barrier(out)
             return out.astype(jnp.float64)
         if x_flat.ndim == 1:
             return W_op @ x_flat
@@ -526,7 +532,12 @@ class TomographyModel:
             return jax.vmap(lambda v: WT @ v)(u_rays).astype(jnp.float64)
         if self.fast_f32_ops:
             u32 = u_rays.astype(jnp.float32)
+            is_n1 = (u32.ndim == 1) or (u32.shape[0] == 1)
+            if is_n1:
+                u32 = jax.lax.optimization_barrier(u32)
             out = jnp.matmul(u32, W_op, precision=jax.lax.Precision.HIGHEST)
+            if is_n1:
+                out = jax.lax.optimization_barrier(out)
             return out.astype(jnp.float64)
         return u_rays @ W_op
 
