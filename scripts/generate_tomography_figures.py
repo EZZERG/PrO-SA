@@ -749,10 +749,191 @@ def make_fig9_synthetic_n1_study(m512, n1_s13, n1_s4):
     _save(fig, "fig9_synthetic_n1_study")
 
 
+def make_fig10_stempo_matched_pro_gp(st_matched):
+    """Exact Model-Matched PrO-EFP vs. PrO-GP on STEMPO: Native Predictive NLL, Calibration & O(1/K_p) Convergence."""
+    fig, axes = plt.subplots(1, 3, figsize=(17.8, 5.3), gridspec_kw={"width_ratios": [1.55, 1.15, 0.95], "wspace": 0.44})
+    blks = st_matched["blocks"]
+    fair = st_matched.get("pro_gp_fairness_check", {})
+
+    # Panel A: Native Predictive Cloud NLL across exact model-matched regimes (lower is better)
+    ax = axes[0]
+    rows = [
+        ("Sp. Radon\nλ=n/16", "sparse_A_lam_n16", "GP-Bayes(Radon)", "PrO-GP(Radon,K=64,r=4)", "PrO-EFP-PT(Radon,4x16)", True),
+        ("Sp. Radon\nλ=n", "sparse_A_lam_n", "GP-Bayes(Radon)", "PrO-GP(Radon,K=64,r=64)", "PrO-EFP-PT(Radon,4x32)", False),
+        ("Sp. Sino\nλ=n/16", "sparse_B_lam_n16", "GP-Bayes(Sino)", "PrO-GP(Sino,K=64,r=4)", "PrO-EFP-PT(Sino,4x16)", True),
+        ("Sp. Sino\nλ=n", "sparse_B_lam_n", "GP-Bayes(Sino)", "PrO-GP(Sino,K=64,r=64)", "PrO-EFP-PT(Sino,4x32)", False),
+        ("Full Radon\nλ=n/32", "full_A_lam_n32", "GP-Bayes(Radon)", "PrO-GP(Radon,K=64,r=2)", "PrO-EFP-PT(Radon,4x24)", True),
+        ("Full Radon\nλ=n", "full_A_lam_n", "GP-Bayes(Radon)", "PrO-GP(Radon,K=32,r=32)", "PrO-EFP-PT(Radon,4x32)", False),
+        ("Full Sino\nλ=n/32", "full_B_lam_n32", "GP-Bayes(Sino)", "PrO-GP(Sino,K=64,r=2)", "PrO-EFP-PT(Sino,4x24)", True),
+        ("Full Sino\nλ=n", "full_B_lam_n", "GP-Bayes(Sino)", "PrO-GP(Sino,K=32,r=32)", "PrO-EFP-PT(Sino,4x32)", False),
+        ("Full Sino\nCV-σ λ=n/32", "full_B_cvsig_lam_n32", "GP-Bayes(Sino)", "PrO-GP(Sino,K=32,r=1)", "PrO-EFP-PT(Sino,4x24)", True),
+        ("Full Sino\nCV-σ λ=n", "full_B_cvsig_lam_n", "GP-Bayes(Sino)", "PrO-GP(Sino,K=32,r=32)", "PrO-EFP-PT(Sino,4x32)", False),
+    ]
+    x = np.arange(len(rows))
+    w = 0.27
+    nll_gp = []
+    nll_efp = []
+    nll_efp_frz = []
+    nll_gp_k64 = []
+    for _, bk, _, gp_k, efp_k, is_cert in rows:
+        b = blks[bk]
+        nll_gp.append(b["methods"][gp_k]["nll"])
+        nll_efp.append(b["methods"][efp_k]["nll"])
+        nll_efp_frz.append(b["certs"][efp_k]["frozen_nll"] if is_cert else np.nan)
+        if bk == "full_B_lam_n" and "full_B_lam_n_K64_200x200" in fair:
+            nll_gp_k64.append(fair["full_B_lam_n_K64_200x200"]["nll"])
+        elif bk == "full_B_cvsig_lam_n" and "full_B_cvsig_lam_n_K64_200x200" in fair:
+            nll_gp_k64.append(fair["full_B_cvsig_lam_n_K64_200x200"]["nll"])
+        else:
+            nll_gp_k64.append(np.nan)
+
+    ax.bar(x - 0.16, nll_gp, width=0.30, color="#238b45", alpha=0.88, label="PrO-GP (Conjugate Replica-Gibbs Cloud)")
+    ax.bar(x + 0.16, nll_efp, width=0.30, color="#08519c", alpha=0.90, label="PrO-EFP-PT (Non-Conjugate Cloud)")
+    # Certified frozen-Qz overlay on certifiable sub-linear lambda rows
+    cert_mask = np.isfinite(nll_efp_frz)
+    ax.scatter(
+        x[cert_mask] + 0.16,
+        np.array(nll_efp_frz)[cert_mask],
+        marker="D",
+        s=34,
+        color="#fdae6b",
+        edgecolor="#08306b",
+        lw=0.9,
+        zorder=5,
+        label="PrO-EFP Certified Frozen-$Q_{\\bar{z}}$ (sub-linear $\\lambda$)",
+    )
+    k64_mask = np.isfinite(nll_gp_k64)
+    if np.any(k64_mask):
+        ax.scatter(
+            x[k64_mask] - 0.16,
+            np.array(nll_gp_k64)[k64_mask],
+            marker="s",
+            s=30,
+            color="#a1d99b",
+            edgecolor="#00441b",
+            lw=0.9,
+            zorder=5,
+            label="PrO-GP ($K_p=64$, 400 sweeps check)",
+        )
+    ax.axhline(0.0, color="#444", lw=0.8)
+    ax.set_xticks(x)
+    ax.set_xticklabels([r[0] for r in rows], fontsize=6.7, rotation=28, ha="right")
+    ax.set_ylabel("Unseen-Direction Test NLL (nats, lower is better)")
+    ax.set_ylim(-1.38, 0.05)
+    ax.set_title("A. Model- & $\\lambda$-Matched Predictive NLL")
+    ax.legend(loc="lower left", fontsize=7.0, framealpha=0.95)
+    # Annotate key lam=n deltas
+    for idx_a, txt_a in [(7, "−0.029\n(z=−14.5)"), (9, "−0.078\n(z=−7.6)")]:
+        ax.text(
+            x[idx_a] + 0.16,
+            nll_efp[idx_a] - 0.03,
+            txt_a,
+            ha="center",
+            va="top",
+            fontsize=6.5,
+            fontweight="bold",
+            color="#08306b",
+        )
+
+    # Panel B: Canonical lam = n Calibration (ECE_PIT & 90% HPD Coverage)
+    ax2 = axes[1]
+    cal_rows = [
+        ("Sp. Radon\nλ=n", "sparse_A_lam_n", "PrO-GP(Radon,K=64,r=64)", "PrO-EFP-PT(Radon,4x32)"),
+        ("Sp. Sino\nλ=n", "sparse_B_lam_n", "PrO-GP(Sino,K=64,r=64)", "PrO-EFP-PT(Sino,4x32)"),
+        ("Full Radon\nλ=n", "full_A_lam_n", "PrO-GP(Radon,K=32,r=32)", "PrO-EFP-PT(Radon,4x32)"),
+        ("Full Sino\nλ=n", "full_B_lam_n", "PrO-GP(Sino,K=32,r=32)", "PrO-EFP-PT(Sino,4x32)"),
+        ("Full Sino\nCV-σ λ=n", "full_B_cvsig_lam_n", "PrO-GP(Sino,K=32,r=32)", "PrO-EFP-PT(Sino,4x32)"),
+    ]
+    xc = np.arange(len(cal_rows))
+    ece_gp = [blks[r[1]]["methods"][r[2]]["ece_pit"] for r in cal_rows]
+    ece_efp = [blks[r[1]]["methods"][r[3]]["ece_pit"] for r in cal_rows]
+    hpd_gp = [blks[r[1]]["methods"][r[2]]["cov90_hpd_all"] for r in cal_rows]
+    hpd_efp = [blks[r[1]]["methods"][r[3]]["cov90_hpd_all"] for r in cal_rows]
+    hbnd_gp = [blks[r[1]]["methods"][r[2]]["cov90_hpd_boundary"] for r in cal_rows]
+    hbnd_efp = [blks[r[1]]["methods"][r[3]]["cov90_hpd_boundary"] for r in cal_rows]
+
+    ax2.bar(xc - 0.16, ece_gp, width=0.28, color="#74c476", alpha=0.88, label="PrO-GP $\\mathrm{ECE}_{\\mathrm{PIT}}$")
+    ax2.bar(xc + 0.16, ece_efp, width=0.28, color="#6baed6", alpha=0.88, label="PrO-EFP $\\mathrm{ECE}_{\\mathrm{PIT}}$")
+    ax2.set_ylabel("$\\mathrm{ECE}_{\\mathrm{PIT}}$ (bars, lower better)", color="#222")
+    ax2.set_ylim(0.0, 0.13)
+    ax2.set_xticks(xc)
+    ax2.set_xticklabels([r[0] for r in cal_rows], fontsize=7.5)
+
+    ax2_r = ax2.twinx()
+    ax2_r.spines["top"].set_visible(False)
+    ax2_r.grid(False)
+    ax2_r.plot(xc - 0.16, hpd_gp, "o-", color="#006d2c", lw=1.6, ms=5.5, label="PrO-GP HPD90 (all)")
+    ax2_r.plot(xc + 0.16, hpd_efp, "D-", color="#08306b", lw=1.6, ms=5.5, label="PrO-EFP HPD90 (all)")
+    ax2_r.plot(xc - 0.16, hbnd_gp, "o:", color="#006d2c", lw=1.1, ms=4.2, alpha=0.7, label="PrO-GP HPD90 (bnd)")
+    ax2_r.plot(xc + 0.16, hbnd_efp, "D:", color="#08306b", lw=1.1, ms=4.2, alpha=0.7, label="PrO-EFP HPD90 (bnd)")
+    ax2_r.axhline(0.90, color="#555", ls="--", lw=1.0)
+    ax2_r.set_ylabel("90% HPD Coverage (lines, target=0.90)", color="#08306b")
+    ax2_r.set_ylim(0.68, 1.03)
+    ax2.set_title("B. Canonical $\\lambda = n$ Calibration (ECE & HPD90)")
+    l1, lb1 = ax2.get_legend_handles_labels()
+    l2, lb2 = ax2_r.get_legend_handles_labels()
+    ax2.legend(l1 + l2, lb1 + lb2, loc="upper left", ncol=2, fontsize=6.4, framealpha=0.95)
+
+    # Panel C: Exact O(1/K_p) convergence of PrO-GP's z_bar toward PrO-EFP (z*)
+    ax3 = axes[2]
+    kps_sp = np.array([16, 32, 64], dtype=float)
+    dl_rad_sp = [
+        blks["sparse_A_lam_n16"]["z_bar_compare"][f"PrO-EFP-PT(Radon,4x16)_vs_PrO-GP(Radon,K={k},r={k//16})"]["D_L_efp_to_other"]
+        for k in (16, 32, 64)
+    ]
+    dl_sino_sp = [
+        blks["sparse_B_lam_n16"]["z_bar_compare"][f"PrO-EFP-PT(Sino,4x16)_vs_PrO-GP(Sino,K={k},r={k//16})"]["D_L_efp_to_other"]
+        for k in (16, 32, 64)
+    ]
+    kps_fl = np.array([32, 64], dtype=float)
+    dl_rad_fl = [
+        blks["full_A_lam_n32"]["z_bar_compare"][f"PrO-EFP-PT(Radon,4x24)_vs_PrO-GP(Radon,K={k},r={k//32})"]["D_L_efp_to_other"]
+        for k in (32, 64)
+    ]
+    dl_sino_fl = [
+        blks["full_B_lam_n32"]["z_bar_compare"][f"PrO-EFP-PT(Sino,4x24)_vs_PrO-GP(Sino,K={k},r={k//32})"]["D_L_efp_to_other"]
+        for k in (32, 64)
+    ]
+
+    ax3.loglog(kps_sp, dl_rad_sp, "o-", color="#08519c", lw=2.0, ms=6, label="Sparse Radon ($\\lambda=n/16$)")
+    ax3.loglog(kps_sp, dl_sino_sp, "s-", color="#238b45", lw=2.0, ms=6, label="Sparse Sino ($\\lambda=n/16$)")
+    ax3.loglog(kps_fl, dl_rad_fl, "o--", color="#6baed6", lw=1.8, ms=6, label="Full Radon ($\\lambda=n/32$)")
+    ax3.loglog(kps_fl, dl_sino_fl, "s--", color="#74c476", lw=1.8, ms=6, label="Full Sino ($\\lambda=n/32$)")
+    # Reference O(1/K_p) slope
+    ref_k = np.array([16.0, 64.0])
+    ax3.loglog(ref_k, 1.1e-2 / ref_k, ":", color="#444", lw=1.3, label="$O(1/K_p)$ slope")
+    # EFP(N=8) vs PT-EFP internal agreement floor
+    ax3.axhline(
+        blks["sparse_A_lam_n16"]["z_bar_compare"]["PrO-EFP-PT(Radon,4x16)_vs_PrO-EFP(Radon,N=8)"]["D_L_efp_to_other"],
+        color="#d94801",
+        ls="-.",
+        lw=1.2,
+        label="EFP($N=8$) vs PT-EFP ($4{\\times}10^{-5}$)",
+    )
+    ax3.set_xticks([16, 32, 64])
+    ax3.xaxis.set_major_formatter(matplotlib.ticker.ScalarFormatter())
+    ax3.xaxis.set_minor_formatter(matplotlib.ticker.NullFormatter())
+    ax3.set_xlim(14, 72)
+    ax3.set_xlabel("PrO-GP Replica Count $K_p$")
+    ax3.set_ylabel("Bregman $D_L(\\bar{z}_{\\mathrm{EFP}}, \\bar{z}_{\\mathrm{PrO-GP}(K_p)})$")
+    ax3.set_ylim(2.5e-5, 3e-3)
+    ax3.set_title("C. $O(1/K_p)$ Convergence of PrO-GP to $z^*$")
+    ax3.legend(loc="lower left", fontsize=6.6, framealpha=0.95)
+
+    fig.suptitle(
+        "Exact Model- & $\\lambda$-Matched STEMPO ($M = 64$): Non-Conjugate PrO-EFP Matches or Beats Conjugate PrO-GP on NLL & Calibration",
+        y=1.02,
+        fontsize=11.5,
+        fontweight="bold",
+    )
+    _save(fig, "fig10_stempo_matched_pro_gp")
+
+
 def main():
     m64, m512, scout, gain, st_cal, st_old, st_exp, st_conv = load_all_json()
     n1_s13 = json.loads(Path("results/tomography_n1/n1_study_summary.json").read_text())
     n1_s4 = json.loads(Path("results/tomography_n1/n1_stage4_followup.json").read_text())
+    st_matched = json.loads(Path("results/stempo_m64/stempo_matched_pro_gp.json").read_text())
     make_fig1_synthetic_phantom_and_continuum(m64, m512, scout)
     make_fig2_synthetic_frozen_qz_gap_vs_nll(m64, m512)
     make_fig3_synthetic_calibration_and_scaling(m512)
@@ -762,7 +943,8 @@ def main():
     make_fig7_stempo_frozen_qz_gaps_and_calibration(st_conv)
     make_fig8_stempo_convergence_audit_and_scaling(st_old, st_conv)
     make_fig9_synthetic_n1_study(m512, n1_s13, n1_s4)
-    print("All 9 figures generated successfully.")
+    make_fig10_stempo_matched_pro_gp(st_matched)
+    print("All 10 figures generated successfully.")
 
 
 if __name__ == "__main__":

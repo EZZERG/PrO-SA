@@ -438,4 +438,139 @@ def test_upgraded_precond_jitter_detailed_balance_and_inner_steps():
     assert np.isfinite(cert.gap_split) and np.isfinite(cert.gap_plug)
 
 
+def test_sinogram_efp_gradients_reversibility_and_model_match():
+    """Verify SinogramGPModel exact grads, diag inf-GHMC detailed balance, Radon-Linear match, and EFP/PT/cert smoke."""
+    from pro_efp.tomography.pro_gp import fit_gp_radon_linear
+    from pro_efp.tomography.sinogram_efp import (
+        _diag_prior_exact_rotation,
+        build_sinogram_gp_efp_model,
+        certify_sinogram_deo_nrpt,
+        inf_ghmc_step_diag,
+        run_sinogram_efp_ghmc,
+        run_sinogram_pt_efp,
+    )
+
+    # 1. Exact analytical gradient vs JAX autodiff (1D and batched)
+    ds = build_dataset(scenario="2A", s_train=3, sigma=0.04, m_true=64, q_quad=128)
+    gp_sino = fit_gp_sinogram(ds, symmetrize=True)
+    smodel = build_sinogram_gp_efp_model(ds, gp_sino, sigma=ds.sigma, fast_f32_ops=False)
+
+    rng = np.random.default_rng(31)
+    z1 = jnp.asarray(rng.normal(size=(smodel.J,)) * 0.4, dtype=jnp.float64)
+    zb = jnp.asarray(rng.normal(size=(5, smodel.J)) * 0.4, dtype=jnp.float64)
+    z_dual = jnp.asarray(rng.uniform(0.05, 0.9, size=(smodel.s_train, smodel.J)), dtype=jnp.float64)
+    lam = 80.0
+
+    psi1, g1, _ = smodel.efp_tilt_and_grad(z1, z_dual, lam=lam)
+    g1_ad = jax.grad(lambda z: smodel.efp_tilt_only(z, z_dual, lam=lam))(z1)
+    assert abs(float(psi1) - float(smodel.efp_tilt_only(z1, z_dual, lam=lam))) < 1e-11
+    assert float(jnp.max(jnp.abs(g1 - g1_ad))) < 1e-10 * max(1.0, float(jnp.max(jnp.abs(g1_ad))))
+
+    psib, gb, _ = smodel.efp_tilt_and_grad(zb, z_dual, lam=lam)
+    gb_ad = jax.grad(lambda z: jnp.sum(smodel.efp_tilt_only(z, z_dual, lam=lam)))(zb)
+    assert float(jnp.max(jnp.abs(psib - smodel.efp_tilt_only(zb, z_dual, lam=lam)))) < 1e-11
+    assert float(jnp.max(jnp.abs(gb - gb_ad))) < 1e-10 * max(1.0, float(jnp.max(jnp.abs(gb_ad))))
+
+    # Also verify fast_f32_ops agrees with float64 to ~1e-6 relative
+    smodel_f32 = build_sinogram_gp_efp_model(ds, gp_sino, sigma=ds.sigma, fast_f32_ops=True)
+    psib_f32, gb_f32, _ = smodel_f32.efp_tilt_and_grad(zb, z_dual, lam=lam)
+    assert float(jnp.max(jnp.abs(psib_f32 - psib))) < 1e-4 * max(1.0, float(jnp.max(jnp.abs(psib))))
+    assert float(jnp.max(jnp.abs(gb_f32 - gb))) < 1e-4 * max(1.0, float(jnp.max(jnp.abs(gb))))
+
+    # 2. Diagonal exact-prior-split H0 conservation, reversibility, and detailed balance
+    J_toy = 10
+    ev_j = jnp.asarray(np.linspace(12.0, 0.1, J_toy), dtype=jnp.float64)
+    sc_j = jnp.asarray(1.25, dtype=jnp.float64)
+    omega_j = 1.0 / jnp.sqrt(1.0 + sc_j * ev_j)
+
+    zt = jnp.asarray(rng.normal(size=(4, J_toy)), dtype=jnp.float64)
+    pt = jnp.asarray(rng.normal(size=(4, J_toy)), dtype=jnp.float64)
+    d_t = jnp.asarray(0.27, dtype=jnp.float64)
+    h0_b = 0.5 * jnp.sum(zt * zt + pt * pt, axis=-1)
+    zt1, pt1 = _diag_prior_exact_rotation(zt, pt, d_t, omega_j[None, :])
+    h0_a = 0.5 * jnp.sum(zt1 * zt1 + pt1 * pt1, axis=-1)
+    assert float(jnp.max(jnp.abs(h0_b - h0_a))) < 1e-13
+    zt_bk, pt_bk = _diag_prior_exact_rotation(zt1, -pt1, d_t, omega_j[None, :])
+    assert float(jnp.max(jnp.abs(zt_bk - zt))) < 1e-13
+    assert float(jnp.max(jnp.abs(-pt_bk - pt))) < 1e-13
+
+    a_q, b_q, c_q = 2.0, 0.35, 0.7
+    def _toy_vpot(z_in):
+        x = z_in[:, 0]
+        psi = -0.5 * a_q * (x**2) - b_q * (x**4) + c_q * x
+        g = jnp.zeros_like(z_in).at[:, 0].set(-a_q * x - 4.0 * b_q * (x**3) + c_q)
+        return psi, g
+
+    grid = np.linspace(-6.0, 6.0, 20001)
+    logw = -0.5 * (1.0 + a_q) * (grid**2) - b_q * (grid**4) + c_q * grid
+    w = np.exp(logw - np.max(logw))
+    w /= np.sum(w)
+    ex_true = float(np.sum(w * grid))
+    ex2_true = float(np.sum(w * (grid**2)))
+
+    B = 128
+    z0_v = jr.normal(jr.PRNGKey(201), shape=(B, J_toy), dtype=jnp.float64)
+    p0_v = jr.normal(jr.PRNGKey(202), shape=(B, J_toy), dtype=jnp.float64)
+
+    @jax.jit
+    def _run_v(zi, pi, ki):
+        def _body(carry, _):
+            zc, pm, k = carry
+            k, ks = jr.split(k)
+            zn, pn, _ = inf_ghmc_step_diag(
+                zc, pm, _toy_vpot, jnp.asarray(0.42), ev_j, sc_j, ks,
+                l_lf=4, gamma_mom=0.0, step_jitter=0.15,
+            )
+            return (zn, pn, k), zn[:, 0]
+
+        _, xs = jax.lax.scan(_body, (zi, pi, ki), None, length=1000)
+        return xs
+
+    xs_v = np.asarray(_run_v(z0_v, p0_v, jr.PRNGKey(203)))[300:]
+    assert abs(float(np.mean(xs_v)) - ex_true) < 0.015
+    assert abs(float(np.mean(xs_v**2)) - ex2_true) < 0.015
+
+    # 3. Exact Radon-Linear equivalence between TomographyModel(linear_signed) and SinogramGPModel(fit_gp_radon_linear)
+    base_m = build_model(ds, M=16, q_quad=128)
+    m_ls = base_m.__class__(**{**base_m.__dict__, "forward_mode": "linear_signed"})
+    gp_rad = fit_gp_radon_linear(m_ls, ds, jitter_rel=1e-10)
+    rad_smodel = build_sinogram_gp_efp_model(ds, gp_rad, sigma=ds.sigma, fast_f32_ops=False)
+    B_tr = np.zeros((ds.j_train, 16 * 16), dtype=np.float64)
+    for k in range(16 * 16):
+        e = np.zeros((16, 16), dtype=np.float64)
+        e.ravel()[k] = 1.0
+        B_tr[:, k] = np.asarray(m_ls.forward_from_zeta(jnp.asarray(e), split="train")) - gp_rad.m0_tr
+    G_exact = B_tr @ B_tr.T
+    G_gp = gp_rad.L_prior @ gp_rad.L_prior.T
+    assert float(np.max(np.abs(G_exact - G_gp))) < 1e-8
+    P_img = np.eye(16 * 16) + (ds.s_train / (ds.sigma**2)) * (B_tr.T @ B_tr)
+    rhs_img = (1.0 / (ds.sigma**2)) * B_tr.T @ np.sum(ds.y_train - gp_rad.m0_tr[None, :], axis=0)
+    f_exact_img = gp_rad.m0_tr + B_tr @ np.linalg.solve(P_img, rhs_img)
+    f_map_gp = np.asarray(rad_smodel.f_tr_from_zeta(rad_smodel.zeta_map))
+    assert float(np.max(np.abs(f_exact_img - f_map_gp))) < 1e-6
+
+    # 4. Smoke test EFP-GHMC, PT-EFP, DEO-NRPT certifier & predictive shape match vs PrO-GP
+    lam_small = float(ds.n_train) / 16.0
+    r_efp = run_sinogram_efp_ghmc(smodel, N=4, T=100, lam=lam_small, l_lf=3, n_inner=2, m_draw=64, seed=0)
+    assert np.all(np.isfinite(r_efp.z_bar)) and np.all(np.isfinite(r_efp.mu_test_draws))
+    assert r_efp.mu_test_draws.shape == r_efp.std_test_draws.shape
+
+    r_pt = run_sinogram_pt_efp(smodel, n_cold=2, n_rungs=4, T=80, lam=lam_small, l_lf=3, n_inner=2, m_draw=64, seed=1)
+    assert np.all(np.isfinite(r_pt.z_bar)) and np.all(np.isfinite(r_pt.mu_test_draws))
+
+    cert, mu_c, std_c = certify_sinogram_deo_nrpt(
+        smodel, r_efp.z_bar, lam=lam_small, n_ladders=2, n_rungs=4,
+        n_adapt=30, n_keep=40, l_lf=3, n_inner=2, m_draw=64, seed=2,
+    )
+    assert np.isfinite(cert.gap_split) and np.isfinite(cert.gap_plug)
+    assert mu_c.shape == std_c.shape and mu_c.shape[1] == ds.j_test
+
+    rg = run_pro_gp_replica_gibbs(ds, gp_sino, sigma=ds.sigma, K_p=16, lam=lam_small, n_burn=20, n_keep=30, m_draw=64, seed=3)
+    assert rg.mu_test_draws.shape == r_efp.mu_test_draws.shape
+    ev_efp = evaluate_mixture_predictions(ds.y_test, r_efp.mu_test_draws, r_efp.std_test_draws, n_hpd_sim=200)
+    ev_rg = evaluate_mixture_predictions(ds.y_test, rg.mu_test_draws, rg.std_test_draws, n_hpd_sim=200)
+    assert np.isfinite(ev_efp.nll) and np.isfinite(ev_rg.nll)
+
+
+
 
