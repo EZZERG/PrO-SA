@@ -206,6 +206,31 @@ def build_unified_csv() -> None:
                     nrpt_max_rhat=nr["max_rhat_inv"] if nr else "",
                     nrpt_ess=nr["med_ess_inv"] if nr else "",
                 )
+
+        # Universal NRPT-GHMC (PT-EFP-GHMC) and plain EFP-GHMC runs
+        pt_dir = root / "pt_efp_ghmc"
+        if pt_dir.exists():
+            for sp in sorted(pt_dir.glob("*_full_summary.json")):
+                pt = json.loads(sp.read_text(encoding="utf-8"))
+                pm = pt["pt_meta"]
+                cl = pt["cloud_last_third"]
+                sn = pt["cloud_final_snapshot"]
+                fz = pt.get("frozen_Qz", {})
+                nr = fz.get("z_bar", {}).get("block_nrpt")
+                grp = pm.get("variant", "pt_efp_ghmc")
+                add_row(
+                    chamber=chamber, bpv=1.0, group=grp, method=pt["slug"], N=pm["N"], T=pm["T"],
+                    pred_type="cloud_last_third", wall_s=pm["wall_seconds"],
+                    nll=cl["nll"], brier=cl["brier"], ece=cl["ece"], acc=cl["test_acc"],
+                    snap_nll=sn["nll"],
+                    nrpt_gap=nr["gap_plugin"] if nr else "",
+                    nrpt_split_gap=nr["gap_split_prod"] if nr else "",
+                    nrpt_qz_nll=nr["nll"] if nr else "",
+                    nrpt_qz_ece=nr["ece"] if nr else "",
+                    nrpt_rhat_lq=nr["rhat_logq"] if nr else "",
+                    nrpt_max_rhat=nr["max_rhat_inv"] if nr else "",
+                    nrpt_ess=nr["med_ess_inv"] if nr else "",
+                )
         if chamber == "house":
             ctrl_p = bp_dir / "house_prior_bg_comparison" / "house_prior_bg_summary.json"
             if ctrl_p.exists():
@@ -237,6 +262,7 @@ def build_zip() -> None:
     portable_report = report_txt.replace("../figures/rollcall/", "figures/")
 
     fig_stems = [
+        "paper_senate_pt_efp_ghmc_n1_n64",
         "paper_senate_ps_mcmc_vs_efp",
         "paper_block_efp_qz_breakthrough",
         "paper_senate_prediction_anatomy",
@@ -278,11 +304,13 @@ def build_zip() -> None:
         (RESULTS_ROOT / "senate_bpv0p04_lam_sqrtnd/summary.json", "results/earlier_baselines/senate_lam_sqrtnd_summary.json"),
         (RESULTS_ROOT / "senate_bpv1p0_lam_0p4/summary.json", "results/earlier_baselines/senate_lam_0p4_summary.json"),
     ]
-    # Include all Senate Block-EFP Push & PS-MCMC comparison full summaries
+    # Include all Senate Block-EFP Push, PS-MCMC comparison, and PT-EFP-GHMC full summaries
     for p in sorted((RESULTS_ROOT / "senate_bpv1p0/block_efp_push").glob("*_full_summary.json")):
         result_files.append((p, f"results/senate_bpv1p0/block_efp_push/{p.name}"))
     for p in sorted((RESULTS_ROOT / "senate_bpv1p0/ps_mcmc_comparison").glob("*_full_summary.json")):
         result_files.append((p, f"results/senate_bpv1p0/ps_mcmc_comparison/{p.name}"))
+    for p in sorted((RESULTS_ROOT / "senate_bpv1p0/pt_efp_ghmc").glob("*_full_summary.json")):
+        result_files.append((p, f"results/senate_bpv1p0/pt_efp_ghmc/{p.name}"))
     # Also include all individual Phase 1A Senate Qz shootout JSONs
     p1a_dir = RESULTS_ROOT / "senate_bpv1p0/phase1_qz_shootout/alg1_N8"
     for p in sorted(p1a_dir.glob("*.json")):

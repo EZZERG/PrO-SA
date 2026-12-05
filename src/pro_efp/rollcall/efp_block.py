@@ -57,6 +57,7 @@ class BlockEFPConfig:
     n_grid: int = 512
     grid_chunk: int = 64
     particle_block: int = 8          # vmap block size over N particles (bounds GPU VRAM)
+    use_n1_barrier: bool = True      # Commit e6591b1 XLA fusion barrier for N=1 (1.7x speedup)
     chunk_size: int = 100
     log_every: int = 2_000
     seed: int = 0
@@ -69,6 +70,7 @@ def _eval_split_with_inv_z(
     s_mat: jnp.ndarray,
     inv_z_mat: jnp.ndarray,
     prior_prec: jnp.ndarray,
+    use_barrier: bool = False,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     x, beta, alpha = unpack_theta_jnp(theta, I, J)
     m = x[:, None] * beta[None, :] - alpha[None, :]
@@ -78,7 +80,11 @@ def _eval_split_with_inv_z(
     log_pri = -0.5 * jnp.sum(prior_prec * theta * theta)
     phi = INV_SQRT_2PI * jnp.exp(-0.5 * m * m)
     w = (s_mat * inv_z_mat) * phi
+    if use_barrier:
+        w = jax.lax.optimization_barrier(w)
     g_psi = jnp.concatenate([w @ beta, w.T @ x, -jnp.sum(w, axis=0)], axis=0)
+    if use_barrier:
+        g_psi = jax.lax.optimization_barrier(g_psi)
     g_pri = -prior_prec * theta
     return psi, log_pri, g_psi, g_pri, p_mat
 
@@ -190,10 +196,13 @@ def run_block_efp(
     )
     tau1 = jnp.float64(1.0)
     item_prec_f = float(config.item_prec)
+    use_barrier = bool(config.use_n1_barrier and (N == 1))
 
     def _hmc_one_particle(th, inv_z_mat, sigma, eps, key):
         k_u, k_acc = jr.split(key)
-        psi0, lpri0, gp0, gpr0, p0 = _eval_split_with_inv_z(th, I, J, s_mat, inv_z_mat, prior_prec)
+        psi0, lpri0, gp0, gpr0, p0 = _eval_split_with_inv_z(
+            th, I, J, s_mat, inv_z_mat, prior_prec, use_barrier=use_barrier
+        )
         lq0 = psi0 + lpri0
         g0 = gp0 + gpr0
         u0 = jr.normal(k_u, shape=(dim,), dtype=jnp.float64)
@@ -204,7 +213,9 @@ def run_block_efp(
         def lf_body(carry, idx):
             tc, uc = carry
             tn = tc + eps * (sigma * uc)
-            psin, lpn, gpn, gprn, p_n = _eval_split_with_inv_z(tn, I, J, s_mat, inv_z_mat, prior_prec)
+            psin, lpn, gpn, gprn, p_n = _eval_split_with_inv_z(
+                tn, I, J, s_mat, inv_z_mat, prior_prec, use_barrier=use_barrier
+            )
             sm = jnp.where(idx == (L - 1), half_eps, eps)
             un = uc + sm * (sigma * (gpn + gprn))
             return (tn, un), (psin + lpn, p_n)
