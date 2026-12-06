@@ -319,6 +319,10 @@ def build_zip() -> None:
     OUT_ZIP.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(OUT_ZIP, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         zf.writestr(f"{prefix}/rollcall_complete_report.md", portable_report)
+        for extra_md in ("rollcall_calibration_methodology.md", "rollcall_tuning_and_weight_schedule.md"):
+            extra_p = REPO / "reports" / extra_md
+            if extra_p.exists():
+                zf.write(extra_p, f"{prefix}/{extra_md}")
         for stem in fig_stems:
             for ext in ("png", "pdf"):
                 src = FIG_ROOT / f"{stem}.{ext}"
