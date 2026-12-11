@@ -373,7 +373,7 @@ def make_theoph_pt_efp_single_fn(
     taus_init_np[0], taus_init_np[-1] = float(config.tau_min), 1.0
     taus_init = jnp.asarray(taus_init_np, dtype=jnp.float64)
 
-    d_j = jnp.asarray(np.maximum(np.asarray(d_blend, dtype=np.float64), 0.0), dtype=jnp.float64)
+    d_j = jnp.maximum(jnp.asarray(d_blend, dtype=jnp.float64), 0.0)
     omega_init = 1.0 / jnp.sqrt(1.0 + taus_init[:, None] * d_j[None, :])
 
     pair_idx = jnp.arange(R - 1, dtype=jnp.int32)
@@ -795,7 +795,7 @@ def make_theoph_efp_inf_ghmc_single_fn(
     m_upd_2 = t_ramp + int(0.70 * (t_adapt - t_ramp))
     tail_start = (2 * T) // 3
 
-    omega0 = jnp.asarray(1.0 / np.sqrt(1.0 + np.maximum(d_blend, 0.0)), dtype=jnp.float64)
+    omega0 = 1.0 / jnp.sqrt(1.0 + jnp.maximum(jnp.asarray(d_blend, dtype=jnp.float64), 0.0))
     tau1 = jnp.float64(1.0)
     ckpt_idx = jnp.asarray([int(c) - 1 for c in checkpoints if int(c) <= T], dtype=jnp.int64)
     ckpts_valid = [int(c) for c in checkpoints if int(c) <= T]
