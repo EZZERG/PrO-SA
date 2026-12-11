@@ -624,12 +624,191 @@ def make_fig4_convergence_traces() -> Path | None:
     return out
 
 
+def make_fig5_fitting_speed() -> Path | None:
+    """Dedicated 2x2 Wall-Clock Fitting Speed Plot (Seed 0, lambda=n, N=4, T=20k):
+       Top row: Log wall-clock seconds (0.4s -> 300s) for Test NLL and Cov80
+       Bottom row: Linear wall-clock seconds (0s -> 275s) for Test NLL and Cov80
+    """
+    trace_path = RES / "seed0/lam1_matched_N4/trace_N4_T20k.json"
+    if not trace_path.exists():
+        print(f"Skipping Fig 5 (trace file not found: {trace_path})")
+        return None
+
+    apply_pub_style(font_size=9.5)
+    data = json.loads(trace_path.read_text())
+    solvers = data["solvers"]
+
+    b_d2f = json.loads((RES / "seed0/baseline_bayes_D2_flex.json").read_text())["test_eval"]["nll"]
+    b_d10f = json.loads((RES / "seed0/baseline_bayes_D10_flex.json").read_text())["test_eval"]["nll"]
+
+    specs = [
+        ("stride", style_for("stride"), "STRIDE (N=4)"),
+        ("pp_bip", style_for("pp_bip"), "PP-MCMC-Bip (N=4)"),
+        ("pp_joint", style_for("pp_joint"), "PP-MCMC-Joint (N=4)"),
+        ("mfld", style_for("mfld"), "MFLD (N=4, h=0.10)"),
+    ]
+    st_bf = style_for("bayes_d2_flex")
+    st_b10 = style_for("bayes_d10_flex")
+
+    fig, axes = plt.subplots(2, 2, figsize=(13.8, 8.6), dpi=220)
+    fig.subplots_adjust(top=0.865, bottom=0.08, left=0.075, right=0.975, hspace=0.34, wspace=0.22)
+    ax_nll_log, ax_cov_log = axes[0, 0], axes[0, 1]
+    ax_nll_lin, ax_cov_lin = axes[1, 0], axes[1, 1]
+
+    # Compute exact STRIDE crossover wall-clock times (vs final MFLD and vs Bayes-D10-Flex)
+    mfld_rows = solvers["mfld"]["trace"]
+    mfld_final_nll = mfld_rows[-1]["tail_nll"]
+    mfld_final_wall = mfld_rows[-1]["wall_s"]
+    stride_rows = solvers["stride"]["trace"]
+
+    def _find_cross(rows, thresh):
+        for i in range(1, len(rows)):
+            y0, y1 = rows[i - 1]["tail_nll"], rows[i]["tail_nll"]
+            if y0 > thresh >= y1:
+                t0, t1 = rows[i - 1]["wall_s"], rows[i]["wall_s"]
+                return t0 + ((y0 - thresh) / max(y0 - y1, 1e-12)) * (t1 - t0)
+        return None
+
+    cross_mfld = _find_cross(stride_rows, mfld_final_nll)
+    cross_d10 = _find_cross(stride_rows, b_d10f)
+
+    for slug, st, lbl in specs:
+        rows = solvers[slug]["trace"]
+        pts = [r for r in rows if r["step"] >= 100]  # all 58 non-zero checkpoints (0.4s..269s)
+        walls = np.array([r["wall_s"] for r in pts], dtype=float)
+        nlls = np.array([r["tail_nll"] for r in pts], dtype=float)
+        covs = np.array([r["tail_cov80"] for r in pts], dtype=float)
+
+        lw = 2.4 if slug == "stride" else 1.85
+        zord = 5 if slug == "stride" else 3
+        me_log = [0, 2, 4, 7, 11, 16, 24, 35, 47, len(pts) - 1]
+        me_lin = max(1, len(pts) // 9)
+
+        ax_nll_log.semilogx(walls, nlls, color=st.color, ls=st.linestyle, marker=st.marker, markevery=me_log, ms=4.8, lw=lw, label=lbl, zorder=zord)
+        ax_cov_log.semilogx(walls, covs, color=st.color, ls=st.linestyle, marker=st.marker, markevery=me_log, ms=4.8, lw=lw, zorder=zord)
+
+        ax_nll_lin.plot(walls, nlls, color=st.color, ls=st.linestyle, marker=st.marker, markevery=me_lin, ms=4.6, lw=lw, zorder=zord)
+        ax_cov_lin.plot(walls, covs, color=st.color, ls=st.linestyle, marker=st.marker, markevery=me_lin, ms=4.6, lw=lw, zorder=zord)
+
+        # Mark final 20k endpoint clearly on linear panels
+        ax_nll_lin.scatter([walls[-1]], [nlls[-1]], color=st.color, s=36, zorder=zord + 1, edgecolor="white", lw=0.7)
+        ax_cov_lin.scatter([walls[-1]], [covs[-1]], color=st.color, s=36, zorder=zord + 1, edgecolor="white", lw=0.7)
+
+    # Panel (a): Test NLL vs Log Wall-Clock Seconds
+    ax_nll_log.axhline(b_d2f, color=st_bf.color, ls=":", lw=1.35, label=f"Bayes-D2-Flex ({b_d2f:.3f})")
+    ax_nll_log.axhline(b_d10f, color=st_b10.color, ls="--", lw=1.25, label=f"Bayes-D10-Flex ({b_d10f:.3f})")
+    if cross_mfld is not None:
+        ax_nll_log.scatter([cross_mfld], [mfld_final_nll], color=style_for("stride").color, s=62, zorder=7, edgecolor="white", lw=1.0)
+        ax_nll_log.annotate(
+            f"Beats final MFLD\n({cross_mfld:.0f}s vs {mfld_final_wall:.0f}s)",
+            xy=(cross_mfld, mfld_final_nll),
+            xytext=(24, 1.242),
+            fontsize=7.7,
+            arrowprops=dict(arrowstyle="->", color="#333333", lw=0.95, connectionstyle="arc3,rad=0.14"),
+            bbox=dict(boxstyle="round,pad=0.26", fc="white", ec="#CCCCCC", alpha=0.95),
+        )
+    if cross_d10 is not None:
+        ax_nll_log.scatter([cross_d10], [b_d10f], color=style_for("stride").color, s=50, zorder=7, edgecolor="white", lw=0.9)
+        ax_nll_log.annotate(
+            f"Beats Bayes-D10-Flex\nat {cross_d10:.0f}s",
+            xy=(cross_d10, b_d10f),
+            xytext=(0.50, 1.160),
+            fontsize=7.5,
+            arrowprops=dict(arrowstyle="->", color="#333333", lw=0.9, connectionstyle="arc3,rad=-0.10"),
+            bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#CCCCCC", alpha=0.95),
+        )
+    ax_nll_log.set_xlim(0.35, 330)
+    ax_nll_log.set_ylim(1.155, 1.290)
+    ax_nll_log.set_xlabel("Pure GPU Wall-Clock Time [seconds, log scale]")
+    ax_nll_log.set_ylabel("Running-Tail Held-Out Test NLL ↓")
+    ax_nll_log.set_title("(a) Test NLL vs. Wall-Clock Time (Log Scale: Early Transient → Converged)")
+    ax_nll_log.grid(True, which="both", alpha=0.24)
+
+    # Panel (b): Cov80 vs Log Wall-Clock Seconds
+    ax_cov_log.axhline(0.80, color="black", ls="--", lw=1.1, alpha=0.75, label="Nominal 80%")
+    ax_cov_log.set_xlim(0.35, 330)
+    ax_cov_log.set_ylim(0.710, 0.845)
+    ax_cov_log.set_xlabel("Pure GPU Wall-Clock Time [seconds, log scale]")
+    ax_cov_log.set_ylabel("Running-Tail 80% Coverage (Cov80)")
+    ax_cov_log.set_title("(b) Calibration (Cov80) vs. Wall-Clock Time (Log Scale)")
+    ax_cov_log.grid(True, which="both", alpha=0.24)
+    ax_cov_log.legend(loc="lower right", fontsize=8.0)
+
+    # Panel (c): Test NLL vs Linear Wall-Clock Seconds (zoomed on working region)
+    ax_nll_lin.axhline(b_d2f, color=st_bf.color, ls=":", lw=1.35)
+    ax_nll_lin.axhline(b_d10f, color=st_b10.color, ls="--", lw=1.25)
+    ax_nll_lin.set_xlim(-5, 298)
+    ax_nll_lin.set_ylim(1.156, 1.224)
+    ax_nll_lin.set_xlabel("Pure GPU Wall-Clock Time [seconds, linear scale]")
+    ax_nll_lin.set_ylabel("Running-Tail Held-Out Test NLL ↓")
+    ax_nll_lin.set_title("(c) Test NLL vs. Wall-Clock Time (Linear Scale, Zoomed)")
+    ax_nll_lin.grid(True, alpha=0.25)
+    # Crisp non-overlapping endpoint labels
+    ax_nll_lin.text(271, 1.1636, "1.164", color=style_for("stride").color, fontsize=7.8, fontweight="bold", va="center")
+    ax_nll_lin.text(272, 1.1856, "1.186", color=style_for("pp_bip").color, fontsize=7.6, va="center")
+    ax_nll_lin.text(250, 1.1916, "1.190", color=style_for("pp_joint").color, fontsize=7.6, va="bottom")
+    ax_nll_lin.annotate(
+        f"MFLD ends ({mfld_final_wall:.0f}s, {mfld_final_nll:.3f})",
+        xy=(mfld_final_wall, mfld_final_nll),
+        xytext=(92, 1.2025),
+        fontsize=7.5,
+        color=style_for("mfld").color,
+        arrowprops=dict(arrowstyle="->", color=style_for("mfld").color, lw=0.9, connectionstyle="arc3,rad=0.14"),
+        bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#E0C0D0", alpha=0.94),
+    )
+
+    # Panel (d): Cov80 vs Linear Wall-Clock Seconds
+    ax_cov_lin.axhline(0.80, color="black", ls="--", lw=1.1, alpha=0.75, label="Nominal 80%")
+    ax_cov_lin.set_xlim(-5, 298)
+    ax_cov_lin.set_ylim(0.778, 0.840)
+    ax_cov_lin.set_xlabel("Pure GPU Wall-Clock Time [seconds, linear scale]")
+    ax_cov_lin.set_ylabel("Running-Tail 80% Coverage (Cov80)")
+    ax_cov_lin.set_title("(d) Calibration (Cov80) vs. Wall-Clock Time (Linear Scale)")
+    ax_cov_lin.grid(True, alpha=0.25)
+    ax_cov_lin.legend(loc="lower right", fontsize=8.0)
+    ax_cov_lin.text(271, 0.8234, "0.823", color=style_for("stride").color, fontsize=7.8, fontweight="bold", va="center")
+    ax_cov_lin.text(272, 0.8062, "0.805", color=style_for("pp_bip").color, fontsize=7.6, va="bottom")
+    ax_cov_lin.annotate(
+        "0.803",
+        xy=(246.0, 0.8032),
+        xytext=(240, 0.7935),
+        fontsize=7.6,
+        color=style_for("pp_joint").color,
+        arrowprops=dict(arrowstyle="->", color=style_for("pp_joint").color, lw=0.8),
+    )
+    ax_cov_lin.annotate(
+        "MFLD (0.803)",
+        xy=(mfld_final_wall, mfld_rows[-1]["tail_cov80"]),
+        xytext=(92, 0.8125),
+        fontsize=7.5,
+        color=style_for("mfld").color,
+        arrowprops=dict(arrowstyle="->", color=style_for("mfld").color, lw=0.85, connectionstyle="arc3,rad=0.14"),
+    )
+
+    handles, labels = ax_nll_log.get_legend_handles_labels()
+    fig.legend(
+        handles, labels,
+        loc="upper center", bbox_to_anchor=(0.525, 0.942),
+        ncol=6, frameon=True, fontsize=8.3, handlelength=2.2, columnspacing=1.2,
+    )
+    fig.suptitle(
+        "MovieLens-1M Fitting Speed (Seed 0, λ = n, Matched N = 4, T = 20,000 Sweeps, 59 Checkpoints)",
+        fontsize=11.4, fontweight="bold", y=0.985,
+    )
+    out = FIG / "fig_stride_5_fitting_speed.png"
+    fig.savefig(out, dpi=220, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Wrote {out}")
+    return out
+
+
 def main() -> None:
     ds = load_movielens_1m(seed=0)
     make_fig1_fit_anatomy(ds)
     make_fig2_perf_and_calibration(ds)
     make_fig3_cross_regime_summary()
     make_fig4_convergence_traces()
+    make_fig5_fitting_speed()
 
 
 if __name__ == "__main__":
