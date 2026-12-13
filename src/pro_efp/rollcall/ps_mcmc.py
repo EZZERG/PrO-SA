@@ -41,6 +41,7 @@ from pro_efp.rollcall.block_gibbs import (
 )
 from pro_efp.rollcall.data import RollcallDataset
 from pro_efp.rollcall.qz_samplers import pack_theta, unpack_theta_jnp
+from pro_efp.rollcall.trace_util import build_rollcall_online_trace
 
 
 LOG_SQRT_2PI = 0.5 * math.log(2.0 * math.pi)
@@ -494,6 +495,7 @@ def run_ps_mcmc_block(
     init_draws: Tuple[np.ndarray, np.ndarray, np.ndarray],
     m_inv_init: Dict[str, np.ndarray],
     config: PSMCMCBlockConfig = PSMCMCBlockConfig(),
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Run exact Particle-in-Gibbs `PS-MCMC-Block` targeting Pi_{n,N} on 106th Congress roll-call data."""
     t0 = time.perf_counter()
@@ -519,6 +521,7 @@ def run_ps_mcmc_block(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     prior_prec_np = np.empty(dim, dtype=np.float64)
     prior_prec_np[:I] = 1.0
@@ -557,7 +560,11 @@ def run_ps_mcmc_block(
 
     @jax.jit
     def run_chunk(carry0: _PSCarry, rng_key: jax.Array):
-        def body(st: _PSCarry, local_idx: jnp.ndarray):
+        def body(carry_in, local_idx: jnp.ndarray):
+            if record_online_trace:
+                st, lpt_acc = carry_in
+            else:
+                st = carry_in
             t = st.step_t
             t_f = t.astype(jnp.float64)
             eps_val = jnp.exp(st.log_step)
@@ -689,8 +696,19 @@ def run_ps_mcmc_block(
                 w_m2=w_m2_n,
                 step_t=t_next,
             )
+            if record_online_trace:
+                lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
+                return (st_n, lpt_acc_n), (mean_acc, is_hmc_step.astype(jnp.float64))
             return st_n, (mean_acc, is_hmc_step.astype(jnp.float64))
 
+        if record_online_trace:
+            lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            (st_f, lpt_acc_f), (acc_h, is_hmc_h) = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
+            blk_mask = 1.0 - is_hmc_h
+            blk_acc = jnp.sum(acc_h * blk_mask) / jnp.maximum(jnp.sum(blk_mask), 1.0)
+            lpt_ch = lpt_acc_f - math.log(float(chunk_size))
+            return st_f, hmc_acc, blk_acc, lpt_ch
         st_f, (acc_h, is_hmc_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
         hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
         blk_mask = 1.0 - is_hmc_h
@@ -719,11 +737,32 @@ def run_ps_mcmc_block(
     key = jr.key(770_000 + int(config.seed) * 31 + N * 13)
     n_chunks = T // chunk_size
     hmc_win, blk_win, history = [], [], []
+    lpt_blocks, wall_blocks = [], []
+    gpu_wall_cum = 0.0
+    lpt_init_np = None
+
+    if record_online_trace:
+        xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
+        m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
+        lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
+        lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
+        compiled_chunk = run_chunk.lower(state, key).compile()
+    else:
+        compiled_chunk = run_chunk
 
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, hmc_a_j, blk_a_j = run_chunk(state, k_ch)
-        jax.block_until_ready(hmc_a_j)
+        t_c0 = time.perf_counter()
+        if record_online_trace:
+            state, hmc_a_j, blk_a_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(lpt_ch_j)
+            gpu_wall_cum += time.perf_counter() - t_c0
+            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            wall_blocks.append(float(gpu_wall_cum))
+        else:
+            state, hmc_a_j, blk_a_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(hmc_a_j)
         hmc_win.append(float(hmc_a_j))
         blk_win.append(float(blk_a_j))
         cur_step = int(state.step_t)
@@ -793,6 +832,14 @@ def run_ps_mcmc_block(
         "snap_log_pi_nay_test": snap_lpn_test,
         "snap_log_p_true_test": snap_lpt_test,
         "final_bank": final_bank,
+        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall),
+        "online_trace": (
+            build_rollcall_online_trace(
+                lpt_blocks, wall_blocks, chunk_size=chunk_size,
+                window_mode="last_third", log_p_true_init=lpt_init_np,
+            )
+            if record_online_trace else None
+        ),
     }
 
 
@@ -842,6 +889,7 @@ def run_ps_mcmc_joint(
     init_draws: Tuple[np.ndarray, np.ndarray, np.ndarray],
     m_inv_init: Dict[str, np.ndarray],
     config: PSMCMCJointConfig = PSMCMCJointConfig(),
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Run vanilla Joint N-Particle HMC (`PS-MCMC-Joint`, McLatchie et al. 2026) targeting Pi_{n,N}
     on 106th Congress roll-call data — pure joint HMC on Theta^N with NO Block-Gibbs moves.
@@ -872,6 +920,7 @@ def run_ps_mcmc_joint(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     prior_prec_np = np.empty(dim, dtype=np.float64)
     prior_prec_np[:I] = 1.0
@@ -947,7 +996,11 @@ def run_ps_mcmc_joint(
 
     @jax.jit
     def run_chunk(carry0: _PSJointCarry, rng_key: jax.Array):
-        def body(st: _PSJointCarry, local_idx: jnp.ndarray):
+        def body(carry_in, local_idx: jnp.ndarray):
+            if record_online_trace:
+                st, lpt_acc = carry_in
+            else:
+                st = carry_in
             t = st.step_t
             t_f = t.astype(jnp.float64)
             eps = jnp.exp(st.log_step)
@@ -1054,8 +1107,16 @@ def run_ps_mcmc_joint(
                 w_m2=w_m2_n,
                 step_t=t_next,
             )
+            if record_online_trace:
+                lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
+                return (st_n, lpt_acc_n), ap
             return st_n, ap
 
+        if record_online_trace:
+            lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            (st_f, lpt_acc_f), aps = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            lpt_ch = lpt_acc_f - math.log(float(chunk_size))
+            return st_f, jnp.mean(aps), lpt_ch
         st_f, aps = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
         return st_f, jnp.mean(aps)
 
@@ -1083,11 +1144,32 @@ def run_ps_mcmc_joint(
     key = jr.key(790_000 + int(config.seed) * 31 + N * 17)
     n_chunks = T // chunk_size
     acc_win, history = [], []
+    lpt_blocks, wall_blocks = [], []
+    gpu_wall_cum = 0.0
+    lpt_init_np = None
+
+    if record_online_trace:
+        xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
+        m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
+        lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
+        lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
+        compiled_chunk = run_chunk.lower(state, key).compile()
+    else:
+        compiled_chunk = run_chunk
 
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, ap_j = run_chunk(state, k_ch)
-        jax.block_until_ready(ap_j)
+        t_c0 = time.perf_counter()
+        if record_online_trace:
+            state, ap_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(lpt_ch_j)
+            gpu_wall_cum += time.perf_counter() - t_c0
+            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            wall_blocks.append(float(gpu_wall_cum))
+        else:
+            state, ap_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(ap_j)
         acc_win.append(float(ap_j))
         cur_step = int(state.step_t)
         if cur_step % config.log_every == 0 or cur_step == T:
@@ -1153,4 +1235,12 @@ def run_ps_mcmc_joint(
         "snap_log_pi_nay_test": snap_lpn_test,
         "snap_log_p_true_test": snap_lpt_test,
         "final_bank": final_bank,
+        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall),
+        "online_trace": (
+            build_rollcall_online_trace(
+                lpt_blocks, wall_blocks, chunk_size=chunk_size,
+                window_mode="last_third", log_p_true_init=lpt_init_np,
+            )
+            if record_online_trace else None
+        ),
     }

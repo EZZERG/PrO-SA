@@ -15,6 +15,7 @@ import numpy as np
 from scipy.special import logsumexp
 
 from pro_efp.rollcall.data import RollcallDataset
+from pro_efp.rollcall.trace_util import build_rollcall_online_trace
 from pro_efp.sgra.evaluator import compute_rank_split_rhat_and_bulk_ess
 
 
@@ -455,6 +456,7 @@ def _run_mfld_once(
     m_inv: Dict[str, np.ndarray],
     h_step: float,
     config: MFLDConfig,
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Execute one MFLD run at fixed step size h_step; returns dict with diverged flag."""
     t0 = time.perf_counter()
@@ -475,6 +477,7 @@ def _run_mfld_once(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     x0, b0, a0 = init_draws
     assert x0.shape == (N, I) and b0.shape == (N, J) and a0.shape == (N, J)
@@ -584,6 +587,7 @@ def _run_mfld_once(
             jnp.max(jnp.abs(bank_next.x)),
             jnp.maximum(jnp.max(jnp.abs(bank_next.beta)), jnp.max(jnp.abs(bank_next.alpha))),
         )
+        out_aux = (max_abs, jnp.where(te_y_mask, lse_y - log_N, lse_n - log_N)) if record_online_trace else max_abs
         return (
             _MFLDCarry(
                 bank=bank_next,
@@ -595,11 +599,21 @@ def _run_mfld_once(
                 half_count=half_cnt_n,
                 step_t=t + jnp.int64(1),
             ),
-            max_abs,
+            out_aux,
         )
 
     @jax.jit
     def run_chunk(carry0: _MFLDCarry, rng_key: jax.Array):
+        if record_online_trace:
+            def body_tr(carry_in, idx):
+                st, lpt_acc = carry_in
+                st_n, (ma, lpt_step) = _one_mfld_step(st, jr.fold_in(rng_key, idx))
+                return (st_n, jnp.logaddexp(lpt_acc, lpt_step)), ma
+
+            lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            (st_f, lpt_acc_f), max_abs_hist = jax.lax.scan(body_tr, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            lpt_ch = lpt_acc_f - math.log(float(chunk_size))
+            return st_f, jnp.max(max_abs_hist), lpt_ch
         def body(st, idx):
             return _one_mfld_step(st, jr.fold_in(rng_key, idx))
         st_f, max_abs_hist = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
@@ -620,11 +634,31 @@ def _run_mfld_once(
     history = []
     diverged = False
     n_chunks = T // chunk_size
+    lpt_blocks, wall_blocks = [], []
+    gpu_wall_cum = 0.0
+    lpt_init_np = None
+
+    if record_online_trace:
+        m_te0 = init_bank.x[:, te_i] * init_bank.beta[:, te_j] - init_bank.alpha[:, te_j]
+        lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
+        lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
+        lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
+        compiled_chunk = run_chunk.lower(state, key).compile()
+    else:
+        compiled_chunk = run_chunk
 
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, max_abs_j = run_chunk(state, k_ch)
-        jax.block_until_ready(max_abs_j)
+        t_c0 = time.perf_counter()
+        if record_online_trace:
+            state, max_abs_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(lpt_ch_j)
+            gpu_wall_cum += time.perf_counter() - t_c0
+            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            wall_blocks.append(float(gpu_wall_cum))
+        else:
+            state, max_abs_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(max_abs_j)
         max_abs = float(max_abs_j)
         cur_step = int(state.step_t)
 
@@ -696,6 +730,14 @@ def _run_mfld_once(
         },
         "history": history,
         "wall_seconds": float(wall_seconds),
+        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall_seconds),
+        "online_trace": (
+            build_rollcall_online_trace(
+                lpt_blocks, wall_blocks, chunk_size=chunk_size,
+                window_mode="second_half", log_p_true_init=lpt_init_np,
+            )
+            if record_online_trace else None
+        ),
     }
 
 
@@ -705,16 +747,17 @@ def run_mfld(
     m_inv: Dict[str, np.ndarray],
     eps_alg1: float,
     config: MFLDConfig = MFLDConfig(),
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Run MFLD with h = eps^2 / 2; halve h once if the run diverges (spec line 107)."""
     h0 = 0.5 * (float(eps_alg1) ** 2)
-    res = _run_mfld_once(ds, init_draws, m_inv, h0, config)
+    res = _run_mfld_once(ds, init_draws, m_inv, h0, config, record_online_trace=record_online_trace)
     res["h_initial"] = h0
     res["h_halved"] = False
     if res["diverged"]:
         h1 = 0.5 * h0
         print(f"[MFLD N={config.n_particles}] Retrying with halved step size h={h1:.3e}", flush=True)
-        res = _run_mfld_once(ds, init_draws, m_inv, h1, config)
+        res = _run_mfld_once(ds, init_draws, m_inv, h1, config, record_online_trace=record_online_trace)
         res["h_initial"] = h0
         res["h_halved"] = True
         if res["diverged"]:

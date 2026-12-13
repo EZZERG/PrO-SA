@@ -31,6 +31,7 @@ import numpy as np
 from pro_efp.rollcall.block_gibbs import BlockGridSpec, exact_block_sweep
 from pro_efp.rollcall.data import RollcallDataset
 from pro_efp.rollcall.qz_samplers import pack_theta, unpack_theta_jnp
+from pro_efp.rollcall.trace_util import build_rollcall_online_trace
 
 
 INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
@@ -120,6 +121,7 @@ def run_block_efp(
     init_draws: Tuple[np.ndarray, np.ndarray, np.ndarray],
     m_inv_init: Dict[str, np.ndarray],
     config: BlockEFPConfig = BlockEFPConfig(),
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Run upgraded Algorithm 1 (Block-Gibbs + Adapted HMC, z_floor, lambda-ramp, continuation)."""
     t0 = time.perf_counter()
@@ -157,6 +159,7 @@ def run_block_efp(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     prior_prec_np = np.empty(dim, dtype=np.float64)
     prior_prec_np[:I] = 1.0
@@ -280,7 +283,11 @@ def run_block_efp(
 
     @jax.jit
     def run_main_chunk(carry0: _BlockEFPCarry, rng_key: jax.Array):
-        def body(st: _BlockEFPCarry, local_idx: jnp.ndarray):
+        def body(carry_in, local_idx: jnp.ndarray):
+            if record_online_trace:
+                st, lpt_acc = carry_in
+            else:
+                st = carry_in
             t = st.step_t
             t_f = t.astype(jnp.float64)
             # Smooth lambda ramp from lam_start -> lam_target over first ramp_iters
@@ -376,8 +383,17 @@ def run_block_efp(
                 w_m2=w_m2_n,
                 step_t=t_next,
             )
+            if record_online_trace:
+                lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
+                return (st_n, lpt_acc_n), (mean_acc, is_hmc_step.astype(jnp.float64))
             return st_n, (mean_acc, is_hmc_step.astype(jnp.float64))
 
+        if record_online_trace:
+            lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            (st_f, lpt_acc_f), (acc_h, is_hmc_h) = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
+            lpt_chunk = lpt_acc_f - math.log(float(chunk_size))
+            return st_f, hmc_acc, jnp.mean(acc_h), lpt_chunk
         st_f, (acc_h, is_hmc_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
         hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
         return st_f, hmc_acc, jnp.mean(acc_h)
@@ -440,11 +456,34 @@ def run_block_efp(
     n_chunks = T // chunk_size
     acc_win = []
     history = []
+    lpt_blocks = []
+    wall_blocks = []
+    gpu_wall_cum = 0.0
+    lpt_init_np = None
+
+    if record_online_trace:
+        # Compute step-0 init NLL and pre-compile chunk kernel so wall_blocks excludes JIT compile
+        xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
+        m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
+        lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
+        lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
+        compiled_chunk = run_main_chunk.lower(state, key).compile()
+    else:
+        compiled_chunk = run_main_chunk
 
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, hmc_a_j, all_a_j = run_main_chunk(state, k_ch)
-        jax.block_until_ready(all_a_j)
+        t_c0 = time.perf_counter()
+        if record_online_trace:
+            state, hmc_a_j, all_a_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(lpt_ch_j)
+            gpu_wall_cum += time.perf_counter() - t_c0
+            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            wall_blocks.append(float(gpu_wall_cum))
+        else:
+            state, hmc_a_j, all_a_j = compiled_chunk(state, k_ch)
+            jax.block_until_ready(all_a_j)
         acc_win.append(float(hmc_a_j))
         cur_step = int(state.step_t)
         if cur_step % config.log_every == 0 or cur_step == T:
@@ -554,4 +593,12 @@ def run_block_efp(
         "snap_log_pi_nay_test": snap_lpn,
         "snap_log_p_true_test": snap_lpt,
         "final_bank": final_bank_np,
+        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall),
+        "online_trace": (
+            build_rollcall_online_trace(
+                lpt_blocks, wall_blocks, chunk_size=chunk_size,
+                window_mode="last_third", log_p_true_init=lpt_init_np,
+            )
+            if record_online_trace else None
+        ),
     }

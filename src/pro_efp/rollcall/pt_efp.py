@@ -38,6 +38,7 @@ from scipy.stats import norm
 
 from pro_efp.rollcall.data import RollcallDataset
 from pro_efp.rollcall.qz_samplers import _adapt_ladder_syed, pack_theta, unpack_theta_jnp
+from pro_efp.rollcall.trace_util import build_rollcall_online_trace
 
 
 INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
@@ -320,6 +321,7 @@ def run_rollcall_pt_efp_ghmc(
     d_precond: np.ndarray,
     bayes_init_draws: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     config: RollcallPTEFPConfig = RollcallPTEFPConfig(),
+    record_online_trace: bool = False,
 ) -> Dict[str, Any]:
     """Run Adaptive-Ladder DEO-NRPT-GHMC PrO-EFP (`PT-EFP`) on 106th Congress roll-call data."""
     t0 = time.perf_counter()
@@ -343,6 +345,7 @@ def run_rollcall_pt_efp_ghmc(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     prior_var_np = np.empty(dim, dtype=np.float64)
     prior_var_np[:I] = 1.0
@@ -476,7 +479,11 @@ def run_rollcall_pt_efp_ghmc(
 
     @jax.jit
     def run_chunk(carry0: _PTCarry, taus_j: jnp.ndarray, om_mat: jnp.ndarray, rng_key: jax.Array):
-        def body(st: _PTCarry, local_idx: jnp.ndarray):
+        def body(carry_in, local_idx: jnp.ndarray):
+            if record_online_trace:
+                st, lpt_acc = carry_in
+            else:
+                st = carry_in
             t = st.step_t
             t_f = t.astype(jnp.float64)
             k_step = jr.fold_in(rng_key, local_idx)
@@ -553,8 +560,20 @@ def run_rollcall_pt_efp_ghmc(
             sw_mean_pair = jnp.mean(sw_prob, axis=0)
             s1_r = jnp.mean(zeta_n, axis=0)         # (R, dim)
             s2_r = jnp.mean(zeta_n * zeta_n, axis=0)
+            if record_online_trace:
+                lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
+                return (st_n, lpt_acc_n), (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r)
             return st_n, (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r)
 
+        if record_online_trace:
+            lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            (st_f, lpt_acc_f), (acc_c_h, sw_h, act_h, s1_h, s2_h) = jax.lax.scan(
+                body, (carry0, lpt_init_acc), jnp.arange(chunk_size, dtype=jnp.int64)
+            )
+            sw_num = jnp.sum(sw_h * act_h, axis=0)
+            sw_den = jnp.sum(act_h, axis=0)
+            lpt_ch = lpt_acc_f - math.log(float(chunk_size))
+            return st_f, jnp.mean(acc_c_h), sw_num, sw_den, jnp.mean(s1_h, axis=0), jnp.mean(s2_h, axis=0), lpt_ch
         st_f, (acc_c_h, sw_h, act_h, s1_h, s2_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size, dtype=jnp.int64))
         sw_num = jnp.sum(sw_h * act_h, axis=0)
         sw_den = jnp.sum(act_h, axis=0)
@@ -602,11 +621,33 @@ def run_rollcall_pt_efp_ghmc(
     tail_accs = []
     acc_win = []
     history = []
+    lpt_blocks, wall_blocks = [], []
+    gpu_wall_cum = 0.0
+    lpt_init_np = None
+
+    if record_online_trace:
+        th0_cold = zeta0[:, R - 1, :] * prior_std[None, :]
+        xi0, bi0, ai0 = unpack_theta_jnp(th0_cold, I, J)
+        m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
+        lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
+        lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
+        compiled_chunk = run_chunk.lower(state, taus_j, omega_mat, key).compile()
+    else:
+        compiled_chunk = run_chunk
 
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j = run_chunk(state, taus_j, omega_mat, k_ch)
-        jax.block_until_ready(acc_c_j)
+        t_c0 = time.perf_counter()
+        if record_online_trace:
+            state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j, lpt_ch_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+            jax.block_until_ready(lpt_ch_j)
+            gpu_wall_cum += time.perf_counter() - t_c0
+            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            wall_blocks.append(float(gpu_wall_cum))
+        else:
+            state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+            jax.block_until_ready(acc_c_j)
         cur_step = int(state.step_t)
         acc_c_f = float(acc_c_j)
         sw_num_np = np.asarray(sw_num_j, dtype=np.float64)
@@ -726,7 +767,15 @@ def run_rollcall_pt_efp_ghmc(
         "drift_DL": float(drift_dl),
         "grad_evals": int(L_lad * (R - (1 if exact_prior_r0 else 0)) * T * n_in * (l_lf + 1)),
         "wall_seconds": float(wall),
+        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall),
         "history": history,
+        "online_trace": (
+            build_rollcall_online_trace(
+                lpt_blocks, wall_blocks, chunk_size=chunk_size,
+                window_mode="last_third", log_p_true_init=lpt_init_np,
+            )
+            if record_online_trace else None
+        ),
         "z_bar_obs": z_bar_obs,
         "log_z_bar_obs": np.log(np.maximum(z_bar_obs, 1e-300)),
         "z_final_obs": z_final_obs,
@@ -799,6 +848,7 @@ def run_rollcall_efp_ghmc(
     train_mask = jnp.asarray(ds.train_mask)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
+    te_y_mask = jnp.asarray(ds.test_y == 1)
 
     prior_var_np = np.empty(dim, dtype=np.float64)
     prior_var_np[:I] = 1.0
