@@ -53,13 +53,6 @@ def _plot_terms(ax: plt.Axes, df_n: pd.DataFrame, title: str, *, show_legend: bo
         ax.plot(ts, means, label=lab, color=c, ls=ls, marker=mk, lw=lw, ms=2.6, markevery=2, zorder=zo)
         ax.fill_between(ts, lo, means + ses, color=c, alpha=0.14, lw=0, zorder=zo - 1)
 
-    # O(t^{-1}) reference slope anchored at t=3000 (post-ramp)
-    t_ref = np.array([2500.0, 20000.0])
-    g_anchor = float(df_n[df_n["checkpoint"] == 5000]["G"].mean())
-    y_ref = g_anchor * (5000.0 / t_ref) * 2.4
-    ax.plot(t_ref, y_ref, color="#888888", ls="--", lw=0.8, zorder=1)
-    ax.text(8500.0, y_ref[0] * 0.42, r"$\propto t^{-1}$", fontsize=5.8, color="#666666")
-
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(9, 24000)

@@ -69,11 +69,16 @@ def _aggregate_trace_across_seeds(
             continue
         pts = sols[slug]["trace"]
         steps = np.array([p["step"] for p in pts], dtype=np.int64)
-        xs = np.array([p["step"] / 1000.0 if mode == "iter" else p["wall_s"] for p in pts], dtype=np.float64)
+        if mode == "iter":
+            xs = np.array([p["step"] / 1000.0 for p in pts], dtype=np.float64)
+        elif mode == "iter_log":
+            xs = np.array([float(p["step"]) for p in pts], dtype=np.float64)
+        else:
+            xs = np.array([p["wall_s"] for p in pts], dtype=np.float64)
         ys = np.array([p["tail_nll"] for p in pts], dtype=np.float64)
         m = steps >= 100
-        if clip_20k and mode == "iter":
-            m = m & (xs <= 20.05)
+        if clip_20k and mode in ("iter", "iter_log"):
+            m = m & (steps <= 20_050)
         if not np.any(m):
             continue
         st_m, x_m, y_m = steps[m], xs[m], ys[m]
@@ -238,7 +243,7 @@ def plot_chamber(chamber: str, method_name: str) -> None:
     db_rows = [(k, lab, col, certs_agg[k]) for k, lab, col in db_specs if k in certs_agg]
     use_seeds_dict = {sk: seeds_dict[sk] for sk in (complete_n16_seeds if n_trace_seeds >= 2 else ["0"]) if sk in seeds_dict}
 
-    for mode in ("iter", "time"):
+    for mode in ("iter", "iter_log", "time"):
         fig_h = 2.55 if (chamber == "senate" and n_cert_seeds == 1) else 2.30
         fig, (ax_a, ax_b) = plt.subplots(
             1, 2, figsize=(FULL_WIDTH_W, fig_h),
@@ -270,13 +275,18 @@ def plot_chamber(chamber: str, method_name: str) -> None:
             ax_a.set_xlim(0.0, 20.5)
             ax_a.set_xlabel(r"Iteration $t$ ($\times 10^3$)")
             ax_a.set_title(rf"(a) {ch_title} online NLL vs. iteration ({seed_tag})")
+        elif mode == "iter_log":
+            ax_a.set_xscale("log")
+            ax_a.set_xlim(90.0, max(2.2e4, max_x * 1.10))
+            ax_a.set_xlabel(r"Iteration $t$ (log scale)")
+            ax_a.set_title(rf"(a) {ch_title} online NLL vs. iteration ({seed_tag})")
         else:
             ax_a.set_xscale("log")
             ax_a.set_xlim(left=1.0, right=max(10.0, max_x * 1.15))
             ax_a.set_xlabel("GPU wall-clock time (s, log scale)")
             ax_a.set_title(rf"(a) {ch_title} online NLL vs. wall-clock ({seed_tag})")
         ax_a.set_ylabel("Held-out NLL (nats)")
-        style_axes(ax_a, ygrid=True, xgrid=(mode == "time"))
+        style_axes(ax_a, ygrid=True, xgrid=(mode != "iter"))
         ax_a.legend(loc="upper right", fontsize=5.0, ncol=1, handlelength=1.6, borderpad=0.25, labelspacing=0.20)
 
         # ---- Panel B: Dumbbell (particle ensemble vs tilt Q_{z_bar}) ----
@@ -341,7 +351,12 @@ def plot_chamber(chamber: str, method_name: str) -> None:
         h_qz = ax_b.scatter([], [], facecolor="#333333", edgecolor="#333333", s=18, lw=0.8, marker="s", label=r"Tilt $Q_{\bar{z}}$")
         ax_b.legend(handles=[h_ens, h_qz], loc="upper right", fontsize=5.0, handletextpad=0.35, borderpad=0.25)
 
-        stem = f"exp_rollcall_{chamber}_trace_summary" if mode == "iter" else f"exp_rollcall_{chamber}_trace_time"
+        if mode == "iter":
+            stem = f"exp_rollcall_{chamber}_trace_summary"
+        elif mode == "iter_log":
+            stem = f"exp_rollcall_{chamber}_trace_summary_logx"
+        else:
+            stem = f"exp_rollcall_{chamber}_trace_time"
         pdf_p, png_p = save_figure(fig, stem)
         update_manifest("figures", stem, {
             "pdf": str(pdf_p.relative_to(ROOT)),

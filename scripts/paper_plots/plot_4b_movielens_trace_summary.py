@@ -59,7 +59,12 @@ def _agg_ml_trace(
         pts = sols[slug]["trace"]
         steps = np.array([p["step"] for p in pts], dtype=np.int64)
         m = steps >= 100
-        xs = np.array([p["step"] / 1000.0 if mode == "iter" else p["wall_s"] for p in pts], dtype=np.float64)[m]
+        if mode == "iter":
+            xs = np.array([p["step"] / 1000.0 for p in pts], dtype=np.float64)[m]
+        elif mode == "iter_log":
+            xs = np.array([float(p["step"]) for p in pts], dtype=np.float64)[m]
+        else:
+            xs = np.array([p["wall_s"] for p in pts], dtype=np.float64)[m]
         ys = np.array([p["tail_nll"] for p in pts], dtype=np.float64)[m]
         st_m = steps[m]
         if common_steps is None:
@@ -165,7 +170,7 @@ def main() -> None:
             (f"{L['stride']} ($N=1$)", s1_seeds, "stride", c1_keys, dict(color=PALETTE["stride_dark"], ls=":", lw=1.30, zorder=6))
         )
 
-    for mode in ("iter", "time"):
+    for mode in ("iter", "iter_log", "time"):
         fig, (ax_a, ax_b) = plt.subplots(
             1, 2, figsize=(FULL_WIDTH_W, 2.45),
             gridspec_kw=dict(width_ratios=[1.12, 1.0], wspace=0.30, left=0.075, right=0.985, top=0.88, bottom=0.17),
@@ -196,13 +201,18 @@ def main() -> None:
             ax_a.set_xlim(0.0, 20.5)
             ax_a.set_xlabel(r"Iteration $t$ ($\times 10^3$)")
             ax_a.set_title(rf"(a) Online NLL vs. iteration ({seed_tag})")
+        elif mode == "iter_log":
+            ax_a.set_xscale("log")
+            ax_a.set_xlim(90.0, max(2.2e4, max_x * 1.10))
+            ax_a.set_xlabel(r"Iteration $t$ (log scale)")
+            ax_a.set_title(rf"(a) Online NLL vs. iteration ({seed_tag})")
         else:
             ax_a.set_xscale("log")
             ax_a.set_xlim(left=1.5, right=max(10.0, max_x * 1.15))
             ax_a.set_xlabel("GPU wall-clock time (s, log scale)")
             ax_a.set_title(rf"(a) Online NLL vs. wall-clock ({seed_tag})")
         ax_a.set_ylabel("Held-out NLL (nats)")
-        style_axes(ax_a, ygrid=True, xgrid=(mode == "time"))
+        style_axes(ax_a, ygrid=True, xgrid=(mode != "iter"))
         ax_a.legend(loc="upper right", fontsize=4.8, ncol=2 if show_n4_traces else 1, columnspacing=0.8, handlelength=1.45, borderpad=0.22, labelspacing=0.18)
 
         # ---- Panel B: 5-seed endpoint NLL vs N ----
@@ -285,7 +295,12 @@ def main() -> None:
         style_axes(ax_b, ygrid=True)
         ax_b.legend(loc="upper right", ncol=2, columnspacing=0.75, fontsize=4.7, handlelength=1.45, borderpad=0.30, labelspacing=0.25)
 
-        stem = "exp_movielens_trace_summary" if mode == "iter" else "exp_movielens_trace_time"
+        if mode == "iter":
+            stem = "exp_movielens_trace_summary"
+        elif mode == "iter_log":
+            stem = "exp_movielens_trace_summary_logx"
+        else:
+            stem = "exp_movielens_trace_time"
         pdf_p, png_p = save_figure(fig, stem)
         update_manifest("figures", stem, {
             "pdf": str(pdf_p.relative_to(ROOT)),

@@ -79,13 +79,13 @@ def _curve_specs():
 
 
 def _quantiles_series(
-    df: pd.DataFrame, col: str, ckpts: list[int]
+    df: pd.DataFrame, col: str, ckpts: list[int], *, scale_x: float = 1000.0
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     xs, med, q25, q75 = [], [], [], []
     for t in ckpts:
         vals = df.loc[df["checkpoint"] == t, col].dropna().to_numpy(dtype=float)
         if vals.size > 0:
-            xs.append(float(t) / 1000.0)
+            xs.append(float(t) / scale_x)
             lo, md, hi = np.percentile(vals, [25.0, 50.0, 75.0])
             q25.append(lo)
             med.append(md)
@@ -293,9 +293,203 @@ def make_fig_nll_evolution() -> Path:
     return out_png
 
 
+def make_fig_dl_evolution_logx() -> Path:
+    """1x2 figure: Dual Bregman Error D_L(z_t, z*) vs. iterates (log-log scale)."""
+    apply_pub_style(font_size=9.8)
+    df_full = pd.read_csv(RESULTS_DIR / "theoph_full_dense_checkpoints.csv")
+    ckpts = sorted(df_full["checkpoint"].unique().tolist())
+
+    marker_ckpts = {100, 300, 1000, 2500, 5000, 10000, 20000}
+    mark_idx = [i for i, c in enumerate(ckpts) if c in marker_ckpts]
+
+    specs = _curve_specs()
+    tiers = [
+        ("bateman", "(a) Tier 1: Bateman (Analytical PK)"),
+        ("mm_ode", "(b) Tier 2: Michaelis–Menten RK4 ODE"),
+    ]
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.6, 4.55), dpi=220, sharey=True)
+    fig.subplots_adjust(top=0.84, bottom=0.145, left=0.078, right=0.985, wspace=0.09)
+
+    for idx, (tier, title) in enumerate(tiers):
+        ax = axes[idx]
+        end_vals = {}
+
+        for method, N, lbl, kw in specs:
+            sub = df_full[
+                (df_full["tier"] == tier)
+                & (df_full["method"] == method)
+                & (df_full["N"] == N)
+                & (~df_full["failed"].fillna(False).astype(bool))
+            ]
+            xs, med, q25, q75 = _quantiles_series(sub, "V", ckpts, scale_x=1.0)
+            ax.plot(xs, med, markevery=mark_idx, label=lbl if idx == 0 else None, **kw)
+            ax.fill_between(xs, q25, q75, color=kw["color"], alpha=0.13, lw=0, zorder=kw["zorder"] - 2)
+            end_vals[(method, N)] = (med[-1], kw["color"])
+
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_xlim(85.0, 1.05e5)
+        ax.set_xticks([100, 1000, 10000])
+        ax.set_xticklabels([r"$10^2$", r"$10^3$", r"$10^4$"])
+        ax.set_ylim(5.5e-7, 1.8e-1)
+
+        ax.grid(True, which="major", alpha=0.26)
+        ax.grid(True, which="minor", axis="both", alpha=0.10)
+        ax.set_title(title, pad=8, fontsize=10.3)
+        ax.set_xlabel("Outer Iteration $t$ (log scale)")
+        if idx == 0:
+            ax.set_ylabel(r"Dual Bregman Error $D_L(z_t, z^*)$ $\downarrow$")
+            ax.legend(
+                loc="lower left",
+                frameon=True,
+                framealpha=0.94,
+                fontsize=8.2,
+                handlelength=2.1,
+                borderpad=0.35,
+                labelspacing=0.28,
+            )
+
+        pp_v, pp_c = end_vals[("2026-HMC-MEADS", 4)]
+        mf_v, mf_c = end_vals[("WGF", 4)]
+        s1_v, s1_c = end_vals[("EFP-NRPT-GHMC", 1)]
+        s4_v, s4_c = end_vals[("EFP-NRPT-GHMC", 4)]
+        s32_v, s32_c = end_vals[("EFP-NRPT-GHMC", 32)]
+
+        ordered_labels = [
+            (pp_v, pp_v * 2.15, f"PP-MCMC (4): {_fmt_sci(pp_v)}", pp_c),
+            (mf_v, mf_v * 0.48, f"MFLD (4): {_fmt_sci(mf_v)}", mf_c),
+            (s1_v, s1_v, f"STRIDE (1): {_fmt_sci(s1_v)}", s1_c),
+            (s4_v, s4_v, f"STRIDE (4): {_fmt_sci(s4_v)}", s4_c),
+            (s32_v, s32_v, f"STRIDE (32): {_fmt_sci(s32_v)}", s32_c),
+        ]
+        for y_pt, y_txt, txt, col in ordered_labels:
+            ax.annotate(
+                txt,
+                xy=(20_800.0, y_pt),
+                xytext=(24_800.0, y_txt),
+                fontsize=7.3,
+                fontweight="bold",
+                color=col,
+                va="center",
+                ha="left",
+                arrowprops=dict(arrowstyle="-", color=col, lw=0.85, relpos=(0.0, 0.5), shrinkA=2, shrinkB=1),
+            )
+
+    fig.suptitle(
+        "Theophylline (Log Score, $d=120$, $\\lambda=\\sqrt{120}$): Dual Bregman Error $D_L(z_t, z^*)$ vs. Iterates (Log Scale, 10 Seeds)",
+        fontsize=10.8, fontweight="bold", y=0.965,
+    )
+
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    out_png = FIGURES_DIR / "fig_theoph_stride_DL_evolution_logx.png"
+    out_pdf = FIGURES_DIR / "fig_theoph_stride_DL_evolution_logx.pdf"
+    fig.savefig(out_png, dpi=220, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Wrote {out_png} and {out_pdf}")
+    return out_png
+
+
+def make_fig_nll_evolution_logx() -> Path:
+    """Single-panel figure: 12-Fold Bateman LOSO Held-Out NLL (-lppd) vs. iterates (log x-axis)."""
+    apply_pub_style(font_size=9.8)
+    df_loso = pd.read_csv(RESULTS_DIR / "theoph_loso_dense_checkpoints.csv")
+    df_ref = pd.read_csv(RESULTS_DIR / "theoph_loso_results.csv")
+    qstar_nll = float(-df_ref[df_ref["method"] == "Q* (quad)"]["lppd"].mean())
+
+    per_seed = (
+        df_loso[~df_loso["failed"].fillna(False).astype(bool)]
+        .groupby(["method", "N", "seed", "checkpoint"], as_index=False)["nll"]
+        .mean()
+    )
+    ckpts_all = sorted(per_seed["checkpoint"].unique().tolist())
+    mark_idx = [i for i, c in enumerate(ckpts_all) if c in {100, 300, 1000, 2500, 5000, 10000, 20000}]
+    specs = _curve_specs()
+
+    fig, ax = plt.subplots(1, 1, figsize=(7.6, 4.45), dpi=220)
+    fig.subplots_adjust(top=0.88, bottom=0.145, left=0.115, right=0.975)
+
+    end_vals = {}
+    ax.axhline(
+        qstar_nll, color="#1A1A1A", ls=":", lw=1.25, alpha=0.85,
+        label=f"Exact $Q^*$ ({qstar_nll:.3f})", zorder=2,
+    )
+    for method, N, lbl, kw in specs:
+        sub = per_seed[(per_seed["method"] == method) & (per_seed["N"] == N)]
+        xs, med, q25, q75 = _quantiles_series(sub, "nll", ckpts_all, scale_x=1.0)
+        ax.plot(xs, med, markevery=mark_idx, label=lbl, **kw)
+        ax.fill_between(xs, q25, q75, color=kw["color"], alpha=0.13, lw=0, zorder=kw["zorder"] - 2)
+        end_vals[(method, N)] = (med[-1], kw["color"])
+
+    ax.set_xscale("log")
+    ax.set_xlim(85.0, 9.5e4)
+    ax.set_xticks([100, 1000, 10000])
+    ax.set_xticklabels([r"$10^2$", r"$10^3$", r"$10^4$"])
+    ax.set_ylim(1.855, 2.165)
+
+    ax.grid(True, which="major", alpha=0.26)
+    ax.grid(True, which="minor", axis="x", alpha=0.10)
+    ax.set_xlabel("Outer Iteration $t$ (log scale)")
+    ax.set_ylabel(r"12-Fold Held-Out NLL ($-\mathrm{lppd}$) $\downarrow$")
+    ax.set_title(
+        "Theophylline Bateman (Log Score): 12-Fold LOSO Held-Out NLL vs. Iterates (Log Scale)",
+        pad=10, fontsize=10.3, fontweight="bold",
+    )
+
+    pp_v, pp_c = end_vals[("2026-HMC-MEADS", 4)]
+    mf_v, mf_c = end_vals[("WGF", 4)]
+    s1_v, s1_c = end_vals[("EFP-NRPT-GHMC", 1)]
+    s4_v, s4_c = end_vals[("EFP-NRPT-GHMC", 4)]
+    s32_v, s32_c = end_vals[("EFP-NRPT-GHMC", 32)]
+
+    ordered_labels = [
+        (pp_v, 1.995, f"PP-MCMC (4): {pp_v:.3f}", pp_c),
+        (mf_v, 1.958, f"MFLD (4): {mf_v:.3f}", mf_c),
+        (s1_v, 1.912, f"STRIDE (1): {s1_v:.3f}", s1_c),
+        (s32_v, 1.886, f"STRIDE (32): {s32_v:.3f}", s32_c),
+        (s4_v, 1.863, f"STRIDE (4): {s4_v:.3f}", s4_c),
+    ]
+    for y_pt, y_txt, txt, col in ordered_labels:
+        ax.annotate(
+            txt,
+            xy=(20_800.0, y_pt),
+            xytext=(24_800.0, y_txt),
+            fontsize=7.5,
+            fontweight="bold",
+            color=col,
+            va="center",
+            ha="left",
+            arrowprops=dict(arrowstyle="-", color=col, lw=0.85, relpos=(0.0, 0.5), shrinkA=2, shrinkB=1),
+        )
+
+    ax.legend(
+        loc="upper right",
+        ncol=2,
+        frameon=True,
+        framealpha=0.94,
+        fontsize=7.9,
+        handlelength=1.9,
+        columnspacing=0.9,
+        borderpad=0.30,
+        labelspacing=0.25,
+    )
+
+    FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    out_png = FIGURES_DIR / "fig_theoph_stride_NLL_evolution_logx.png"
+    out_pdf = FIGURES_DIR / "fig_theoph_stride_NLL_evolution_logx.pdf"
+    fig.savefig(out_png, dpi=220, bbox_inches="tight")
+    fig.savefig(out_pdf, bbox_inches="tight")
+    plt.close(fig)
+    print(f"Wrote {out_png} and {out_pdf}")
+    return out_png
+
+
 def main() -> None:
     make_fig_dl_evolution()
     make_fig_nll_evolution()
+    make_fig_dl_evolution_logx()
+    make_fig_nll_evolution_logx()
 
 
 if __name__ == "__main__":

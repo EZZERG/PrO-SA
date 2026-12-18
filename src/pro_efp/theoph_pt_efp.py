@@ -329,6 +329,7 @@ def make_theoph_pt_efp_single_fn(
     d_blend: np.ndarray,
     config: TheophPTEFPConfig,
     checkpoints: Sequence[int] = (1250, 2500, 5000, 10000, 20000),
+    return_online_mu: bool = False,
 ):
     """Build a pure-JAX single-seed `EFP-NRPT-GHMC` runner suitable for `jax.vmap` over seeds."""
     L_lad = int(config.n_cold)
@@ -667,11 +668,19 @@ def make_theoph_pt_efp_single_fn(
             )
             # Record lightweight history: z_tilde (n,), cold theta (L_lad, 3), cold psi (L_lad,)
             theta_cold = model.mu_0[None, :] + zeta_out[:, R - 1, :] * model.sigma_0[None, :]
+            if return_online_mu:
+                return st_n, (z_next, mu_hat, theta_cold, psi_n[:, R - 1], max_streak_n, gt100_n)
             return st_n, (z_next, theta_cold, psi_n[:, R - 1], max_streak_n, gt100_n)
 
-        st_f, (z_hist, th_cold_hist, psi_cold_hist, max_streak_hist, gt100_hist) = jax.lax.scan(
-            body, init_carry, jnp.arange(T, dtype=jnp.int64)
-        )
+        if return_online_mu:
+            st_f, (z_hist, mu_hist, th_cold_hist, psi_cold_hist, max_streak_hist, gt100_hist) = jax.lax.scan(
+                body, init_carry, jnp.arange(T, dtype=jnp.int64)
+            )
+        else:
+            st_f, (z_hist, th_cold_hist, psi_cold_hist, max_streak_hist, gt100_hist) = jax.lax.scan(
+                body, init_carry, jnp.arange(T, dtype=jnp.int64)
+            )
+            mu_hist = None
 
         # Compute Polyak-Ruppert tail average over [2T/3, T) AND raw z at checkpoints
         z_bar_final = jnp.mean(z_hist[tail_start:], axis=0)
@@ -701,7 +710,7 @@ def make_theoph_pt_efp_single_fn(
         # active rungs do (l_lf + 1) grad+val evals each; rung 0 does 1 forward-only eval.
         total_evals_per_iter_part = grad_evals_per_iter_part + fwd_evals_per_iter_part
 
-        return {
+        out = {
             "log_z_bar_final": log_z_bar_final,                 # (n,)
             "log_z_raw_ckpts": log_z_raw_ckpts,                 # (C, n)
             "log_z_pr_ckpts": log_z_pr_ckpts,                   # (C, n)
@@ -727,6 +736,24 @@ def make_theoph_pt_efp_single_fn(
             "grad_evals_per_iter_part": jnp.float64(grad_evals_per_iter_part),
             "total_evals_per_iter_part": jnp.float64(total_evals_per_iter_part),
         }
+        if return_online_mu and mu_hist is not None:
+            log_mu_inst = jnp.log(jnp.maximum(mu_hist[ckpt_idx], 1e-300)) + model._log_norm_phi
+            mu_pr_list, mu_A_list, mu_B_list, z_lag_list = [], [], [], []
+            for c in ckpts_valid:
+                c0 = (2 * c) // 3
+                cm = max(c0 + 1, (c0 + c) // 2)
+                c_prev0 = max(0, c // 2)
+                c_prev1 = max(c_prev0 + 1, c0)
+                mu_pr_list.append(jnp.log(jnp.maximum(jnp.mean(mu_hist[c0:c], axis=0), 1e-300)) + model._log_norm_phi)
+                mu_A_list.append(jnp.log(jnp.maximum(jnp.mean(mu_hist[c0:cm], axis=0), 1e-300)) + model._log_norm_phi)
+                mu_B_list.append(jnp.log(jnp.maximum(jnp.mean(mu_hist[cm:c], axis=0), 1e-300)) + model._log_norm_phi)
+                z_lag_list.append(jnp.log(jnp.maximum(jnp.mean(z_hist[c_prev0:c_prev1], axis=0), 1e-300)) + model._log_norm_phi)
+            out["log_mu_inst_ckpts"] = log_mu_inst
+            out["log_mu_pr_ckpts"] = jnp.stack(mu_pr_list, axis=0)
+            out["log_mu_pr_A_ckpts"] = jnp.stack(mu_A_list, axis=0)
+            out["log_mu_pr_B_ckpts"] = jnp.stack(mu_B_list, axis=0)
+            out["log_z_lag_ckpts"] = jnp.stack(z_lag_list, axis=0)
+        return out
 
     return run_single
 
