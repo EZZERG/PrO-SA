@@ -430,17 +430,20 @@ def run_chamber_seed(
             else:
                 log(f"  [Skip] {slug} (seed={seed}) already complete.")
 
-        # ---- A2. STRIDE (Block-EFP): N=1 (s_it=1 T=20k, s_it=1 T=200k, s_it=2 T=100k) [+ House N=1,8,16] ----
+        # ---- A2. STRIDE (Block-EFP): Senate N in {1, 8, 16} (+ N=1 long 200k & s_it=2 100k); House N=16 only ----
         if is_senate:
             blk_runs = [
                 (1, T_base, 1, f"stride_block_N1_T{T_base // 1000}k" if not smoke else f"stride_block_N1_T{T_base}"),
                 (1, T_blk_long, 1, f"stride_block_N1_s1_T{T_blk_long // 1000}k" if not smoke else f"stride_block_N1_s1_T{T_blk_long}"),
                 (1, T_blk_s2, 2, f"stride_block_N1_s2_T{T_blk_s2 // 1000}k" if not smoke else f"stride_block_N1_s2_T{T_blk_s2}"),
+            ] + [
+                (N_s, T_base, 1, f"stride_block_N{N_s}_T{T_base // 1000}k" if not smoke else f"stride_block_N{N_s}_T{T_base}")
+                for N_s in ([8] if smoke else [8, 16])
             ]
         else:
             blk_runs = [
                 (N_h, T_base, 1, f"stride_block_N{N_h}_T{T_base // 1000}k" if not smoke else f"stride_block_N{N_h}_T{T_base}")
-                for N_h in ([1, 8] if smoke else [1, 8, 16])
+                for N_h in ([8] if smoke else [16])
             ]
 
         for N_b, T_b, sit_b, slug in blk_runs:
@@ -501,8 +504,9 @@ def run_chamber_seed(
             del res
             gc.collect()
 
-        # ---- A3. PP-MCMC-Block (N in {1, 8, 16} + Seed-0 N=64 on Senate) ----
-        pp_blk_Ns = ([1, 8] if smoke else [1, 8, 16]) + ([64] if (is_senate and seed == 0 and not smoke) else ([16] if (is_senate and seed == 0 and smoke) else []))
+        # ---- A3. PP-MCMC-Block (Senate N in {8, 16} + Seed-0 N=64; House N=16 only; no N=1) ----
+        base_Ns = ([8] if smoke else ([8, 16] if is_senate else [16]))
+        pp_blk_Ns = list(base_Ns) + ([64] if (is_senate and seed == 0 and not smoke) else ([16] if (is_senate and seed == 0 and smoke) else []))
         for N_p in pp_blk_Ns:
             slug = f"pp_block_N{N_p}_T{T_base // 1000}k" if not smoke else f"pp_block_N{N_p}_T{T_base}"
             if is_complete([seed_dir / f"{slug}_meta.json", seed_dir / f"{slug}_arrays.npz"]):
@@ -552,8 +556,7 @@ def run_chamber_seed(
             del res
             gc.collect()
 
-        # ---- A4. PP-MCMC-Joint (N in {1, 8, 16}) ----
-        base_Ns = [1, 8] if smoke else [1, 8, 16]
+        # ---- A4. PP-MCMC-Joint (Senate N in {8, 16}; House N=16 only; no N=1) ----
         for N_j in base_Ns:
             slug = f"pp_joint_N{N_j}_T{T_base // 1000}k" if not smoke else f"pp_joint_N{N_j}_T{T_base}"
             if is_complete([seed_dir / f"{slug}_meta.json", seed_dir / f"{slug}_arrays.npz"]):
@@ -602,7 +605,7 @@ def run_chamber_seed(
             del res
             gc.collect()
 
-        # ---- A5. MFLD (N in {1, 8, 16}) ----
+        # ---- A5. MFLD (Senate N in {8, 16}; House N=16 only; no N=1) ----
         for N_m in base_Ns:
             slug = f"mfld_N{N_m}_T{T_base // 1000}k" if not smoke else f"mfld_N{N_m}_T{T_base}"
             if is_complete([seed_dir / f"{slug}_meta.json", seed_dir / f"{slug}_arrays.npz"]):
@@ -654,27 +657,25 @@ def run_chamber_seed(
         s_b200 = f"stride_block_N1_s1_T{T_blk_long // 1000}k" if not smoke else f"stride_block_N1_s1_T{T_blk_long}"
         s_bs2 = f"stride_block_N1_s2_T{T_blk_s2 // 1000}k" if not smoke else f"stride_block_N1_s2_T{T_blk_s2}"
         n_hi = 8 if smoke else 16
+        s_b16 = f"stride_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"stride_block_N{n_hi}_T{T_base}"
         s_pp16 = f"pp_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"pp_block_N{n_hi}_T{T_base}"
         s_pj16 = f"pp_joint_N{n_hi}_T{T_base // 1000}k" if not smoke else f"pp_joint_N{n_hi}_T{T_base}"
-        s_pp1 = f"pp_block_N1_T{T_base // 1000}k" if not smoke else f"pp_block_N1_T{T_base}"
-        s_pj1 = f"pp_joint_N1_T{T_base // 1000}k" if not smoke else f"pp_joint_N1_T{T_base}"
         s_pp64 = f"pp_block_N{16 if smoke else 64}_T{T_base // 1000}k" if not smoke else f"pp_block_N{16 if smoke else 64}_T{T_base}"
 
         # (cert_key, source_arrays_stem, z_field, save_draws_per_rep)
         cert_targets: List[Tuple[str, str, str, int]] = [
             (f"{s_nrpt}_zbar", s_nrpt, "log_z_bar_obs", n_save_draws_rep),
             (f"{s_b200}_zbar", s_b200, "log_z_bar_obs", n_save_draws_rep),
+            (f"{s_b16}_zbar", s_b16, "log_z_bar_obs", n_save_draws_rep),
             (f"{s_pp16}_zbar", s_pp16, "log_z_bar_obs", n_save_draws_rep),
             (f"{s_pj16}_zbar", s_pj16, "log_z_bar_obs", (n_save_draws_rep if seed == 0 else 0)),
         ]
         if seed == 0:
-            # Seed-0 extra certs: z_final (5-way), NRPT checkpoints (30k, 60k), Block-EFP s_it=1 T=20k & s_it=2 T=100k, PP N=1 & N=64
+            # Seed-0 extra certs: z_final (5-way), NRPT checkpoints (30k, 60k), Block-EFP s_it=1 T=20k & s_it=2 T=100k, PP N=64
             cert_targets.extend([
                 (f"{s_nrpt}_zfinal", s_nrpt, "log_z_final_obs", n_save_draws_rep),
                 (f"{s_b20}_zbar", s_b20, "log_z_bar_obs", 0),
                 (f"{s_bs2}_zbar", s_bs2, "log_z_bar_obs", n_save_draws_rep),
-                (f"{s_pp1}_zbar", s_pp1, "log_z_bar_obs", 0),
-                (f"{s_pj1}_zbar", s_pj1, "log_z_bar_obs", 0),
                 (f"{s_pp64}_zbar", s_pp64, "log_z_bar_obs", 0),
             ])
             for c_st in nrpt_ckpts[:-1]:
@@ -760,7 +761,6 @@ def run_chamber_seed(
         # Optional Appendix House Seed-0 Prior-initialized Block-Gibbs reference cert (dagger)
         n_hi = 8 if smoke else 16
         for slug_h in [
-            f"stride_block_N1_T{T_base // 1000}k" if not smoke else f"stride_block_N1_T{T_base}",
             f"stride_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"stride_block_N{n_hi}_T{T_base}",
             f"pp_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"pp_block_N{n_hi}_T{T_base}",
         ]:
@@ -988,6 +988,7 @@ def aggregate_chamber_exports(chamber: str, seeds: List[int], out_dir: Path, smo
             f"stride_nrpt_N1_T{T_nrpt // 1000}k" if not smoke else f"stride_nrpt_N1_T{T_nrpt}",
             f"stride_block_N1_s1_T{T_blk_long // 1000}k" if not smoke else f"stride_block_N1_s1_T{T_blk_long}",
             f"stride_block_N1_s2_T{T_blk_s2 // 1000}k" if not smoke else f"stride_block_N1_s2_T{T_blk_s2}",
+            f"stride_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"stride_block_N{n_hi}_T{T_base}",
             f"pp_block_N{n_hi}_T{T_base // 1000}k" if not smoke else f"pp_block_N{n_hi}_T{T_base}",
         ]
         for slug in cand_slugs:

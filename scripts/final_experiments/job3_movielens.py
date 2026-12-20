@@ -1045,8 +1045,8 @@ def run_movielens_seed(
                 del res
                 gc.collect()
 
-        # ---- A5. Particle PrO Baselines (`T = 20k`): PP-MCMC-Bip (N=1,16), PP-MCMC-Joint (N=1,16), MFLD (N=1,16 + s0 N=64) ----
-        for N_p in (1, n_hi):
+        # ---- A5. Particle PrO Baselines (`T = 20k`, no N=1): PP-MCMC-Bip (N=16), PP-MCMC-Joint (N=16), MFLD (N=16 + s0 N=64) ----
+        for N_p in (n_hi,):
             # PP-MCMC-Bip
             slug_pb = f"pp_bip_N{N_p}_T{T_base}" if smoke else f"pp_bip_N{N_p}_T20k"
             if not is_complete([seed_dir / f"{slug_pb}_meta.json", seed_dir / f"{slug_pb}_arrays.npz"]):
@@ -1124,8 +1124,8 @@ def run_movielens_seed(
                 del res
                 gc.collect()
 
-        # MFLD (N in {1, 16} + Seed-0 N=64 scaling check!)
-        mfld_Ns = [1, n_hi] + ([n_mfld_scale] if is_s0 else [])
+        # MFLD (N=16 + Seed-0 N=64 scaling check; no N=1)
+        mfld_Ns = [n_hi] + ([n_mfld_scale] if is_s0 else [])
         for N_m in mfld_Ns:
             slug_mf = f"mfld_N{N_m}_T{T_base}" if smoke else f"mfld_N{N_m}_T20k"
             if not is_complete([seed_dir / f"{slug_mf}_meta.json", seed_dir / f"{slug_mf}_arrays.npz"]):

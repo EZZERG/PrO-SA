@@ -1263,6 +1263,7 @@ def run_loso_experiments(out_dir: Path, seeds: List[int], smoke: bool) -> None:
     dx0, dx1, dx2 = [np.asarray(x, dtype=np.float64) for x in pre_full["gl_dx_1d"]]
     log_gl_dx = (np.log(dx0)[:, None, None] + np.log(dx1)[None, :, None] + np.log(dx2)[None, None, :]).reshape(-1)
     Phi_full = np.asarray(pre_full["Phi"], dtype=np.float64)
+    log_Phi_full = np.asarray(pre_full["log_Phi"], dtype=np.float64)
     sigma_obs = float(ds_full["sigma_obs"])
     obs_subj = np.asarray(ds_full["subject_idx"], dtype=np.int64)
     alphas = np.linspace(0.10, 0.95, 18)
@@ -1277,11 +1278,11 @@ def run_loso_experiments(out_dir: Path, seeds: List[int], smoke: bool) -> None:
         fold_log_z_star = np.zeros((12, 110), dtype=np.float64)
         for fold in range(12):
             tr_m = obs_subj != fold
-            pre_f = {"log_w": log_w_prior, "Phi": Phi_full[:, tr_m]}
-            lz_s, _ = _solve_theoph_gl_fixed_point(
+            pre_f = {"log_w": log_w_prior, "log_Phi": log_Phi_full[:, tr_m], "Phi": Phi_full[:, tr_m]}
+            res_f = _solve_theoph_gl_fixed_point(
                 pre_f, lam=math.sqrt(110.0), u_init=ref_full["log_z_star"][tr_m], tol=1e-13
             )
-            fold_log_z_star[fold] = lz_s
+            fold_log_z_star[fold] = np.asarray(res_f["log_z_star"], dtype=np.float64)
         atomic_save_npz(loso_zstar_path, fold_log_z_star=fold_log_z_star)
 
     subj_rows: List[Dict[str, Any]] = []
@@ -1293,7 +1294,7 @@ def run_loso_experiments(out_dir: Path, seeds: List[int], smoke: bool) -> None:
     hdr_U: Dict[str, List[np.ndarray]] = {k: [] for k in hdr_H}
     pit_store: Dict[str, List[np.ndarray]] = {
         "Exact_Qstar": [], "Tempered_Bayes": [], "Two-Stage_Gaussian": [],
-        "PP-MCMC_(N=1)": [], "STRIDE_(N=1)": [], "STRIDE_(N=16)": [],
+        "PP-MCMC_(N=16)": [], "STRIDE_(N=1)": [], "STRIDE_(N=16)": [],
     }
 
     rng_hdr = np.random.default_rng(20261219)
@@ -1463,12 +1464,13 @@ def run_loso_experiments(out_dir: Path, seeds: List[int], smoke: bool) -> None:
                 "cov_80": float(np.mean(cov80_f)), "cov_90": float(np.mean(cov90_f)),
             })
 
-        # PP-MCMC (N=1) (= Tempered Bayes MCMC baseline)
-        slug_lp = f"loso_fold{fold}_PPMCMC_N1_T{T_loso}"
+        # PP-MCMC (N=16) matching STRIDE (N=16) on LOSO
+        N_pp_loso = 4 if smoke else 16
+        slug_lp = f"loso_fold{fold}_PPMCMC_N{N_pp_loso}_T{T_loso}"
         miss_lp = [s for s in seeds if not is_complete([loso_dir / f"{slug_lp}_seed{s}.json"])]
         if miss_lp:
-            th_b, _, _, kl_b, _ = prepare_seed_batch_inputs_theoph(6800 + fold, miss_lp, 1, model_f)
-            pp_fn = get_batched_mc2026_runner_theoph(model_f, 1, T_loso, warmup_iters=mc_warmup)
+            th_b, _, _, kl_b, _ = prepare_seed_batch_inputs_theoph(6800 + fold, miss_lp, N_pp_loso, model_f)
+            pp_fn = get_batched_mc2026_runner_theoph(model_f, N_pp_loso, T_loso, warmup_iters=mc_warmup)
             out_lp = pp_fn(th_b, kl_b)
             jax.block_until_ready(out_lp["theta_final"])
             clouds = _extract_trailing_cloud(np.asarray(out_lp["theta_hist"], dtype=np.float64), T_loso, max_pts=4096)
@@ -1493,10 +1495,10 @@ def run_loso_experiments(out_dir: Path, seeds: List[int], smoke: bool) -> None:
             nlls_p.append(float(r["nll"]))
             cov90_p.append(float(r["cov_90"]))
             cov80_p.append(float(r["cov_80"]))
-            pit_store["PP-MCMC_(N=1)"].append(np.asarray(z["pits"], dtype=np.float64))
+            pit_store.setdefault(f"PP-MCMC_(N={N_pp_loso})", []).append(np.asarray(z["pits"], dtype=np.float64))
         subj_rows.append({
             "fold": int(fold), "subject_id": int(fold + 1), "ka_nls": ka_nls_s,
-            "method": "PP-MCMC (N=1)",
+            "method": f"PP-MCMC (N={N_pp_loso})",
             "nll_mean": float(np.mean(nlls_p)),
             "nll_sd": float(np.std(nlls_p, ddof=1)) if len(nlls_p) > 1 else 0.0,
             "cov_80": float(np.mean(cov80_p)), "cov_90": float(np.mean(cov90_p)),
