@@ -220,7 +220,7 @@ def select_distinct_ideal1d_draws(
     if n_draws > S:
         raise ValueError(f"Requested {n_draws} distinct draws but only S={S} available.")
     # Evenly spaced across S with wrap-around shift by offset
-    base = np.linspace(0, S - 1, n_draws, endpoint=False)
+    base = np.linspace(0, S, n_draws, endpoint=False)
     idx = (np.floor(base).astype(np.int64) + int(offset)) % S
     if len(np.unique(idx)) != n_draws:
         raise RuntimeError(f"Non-distinct draw indices generated for n_draws={n_draws}")

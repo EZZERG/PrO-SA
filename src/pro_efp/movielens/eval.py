@@ -79,12 +79,13 @@ def evaluate_predictions(
     def _pit_stats(u_sub: np.ndarray, seed_nf: int) -> Dict[str, float]:
         m = int(len(u_sub))
         if m == 0:
-            return {"count": 0, "ece_rpit": float("nan"), "cov50": float("nan"), "cov80": float("nan"), "noise_floor": float("nan")}
+            return {"count": 0, "ece_rpit": float("nan"), "cov50": float("nan"), "cov80": float("nan"), "cov90": float("nan"), "noise_floor": float("nan")}
         grid = np.arange(1, 20, dtype=np.float64) * 0.05  # 0.05, 0.10, ..., 0.95
         emp_cdf = np.mean(u_sub[:, None] <= grid[None, :], axis=0)
         ece = float(np.mean(np.abs(emp_cdf - grid)))
         cov50 = float(np.mean((u_sub >= 0.25) & (u_sub <= 0.75)))
         cov80 = float(np.mean((u_sub >= 0.10) & (u_sub <= 0.90)))
+        cov90 = float(np.mean((u_sub >= 0.05) & (u_sub <= 0.95)))
         # Simulated Uniform(0,1) noise floor (100 Monte Carlo draws of size m)
         rng_nf = np.random.default_rng(seed_nf)
         nf_vals = []
@@ -97,6 +98,7 @@ def evaluate_predictions(
             "ece_rpit": ece,
             "cov50": cov50,
             "cov80": cov80,
+            "cov90": cov90,
             "noise_floor": float(np.mean(nf_vals)),
         }
 
@@ -374,3 +376,224 @@ def collaborative_filtering_anatomy(
         "worst_movies_by_mean_gain": [_movie_rec(int(j)) for j in worst_gain_idx],
         "top_users_by_mean_gain": top_users,
     }
+
+
+def clean_ordinal_eval(ev: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip per-edge arrays and return a JSON-serializable summary dict (including Cov80 & Cov90)."""
+    return {
+        "nll": float(ev["nll"]),
+        "nll_pol": float(ev["nll_polarizing"]),
+        "nll_con": float(ev["nll_consensus"]),
+        "rps": float(ev["rps"]),
+        "rps_pol": float(ev["rps_polarizing"]),
+        "rps_con": float(ev["rps_consensus"]),
+        "brier": float(ev["brier"]),
+        "acc": float(ev["acc"]),
+        "rmse": float(ev["rmse"]),
+        "ece_rpit": float(ev["pit_all"]["ece_rpit"]),
+        "ece_rpit_pol": float(ev["pit_polarizing"]["ece_rpit"]),
+        "ece_rpit_con": float(ev["pit_consensus"]["ece_rpit"]),
+        "cov50_all": float(ev["pit_all"]["cov50"]),
+        "cov80_all": float(ev["pit_all"]["cov80"]),
+        "cov80_pol": float(ev["pit_polarizing"]["cov80"]),
+        "cov80_con": float(ev["pit_consensus"]["cov80"]),
+        "cov90_all": float(ev["pit_all"].get("cov90", float("nan"))),
+        "cov90_pol": float(ev["pit_polarizing"].get("cov90", float("nan"))),
+        "cov90_con": float(ev["pit_consensus"].get("cov90", float("nan"))),
+        "ece_ge4": float(ev["ece_ge4"]),
+        "ece_pmax": float(ev["ece_pmax"]),
+        "sr_pmax_top20": float(ev["tail_pmax"]["top20"]["surprise_ratio"]),
+        "sr_pmax_top30": float(ev["tail_pmax"]["top30"]["surprise_ratio"]),
+        "sr_ge4_top20": float(ev["tail_ge4"]["top20"]["surprise_ratio"]),
+        "sr_ge4_top30": float(ev["tail_ge4"]["top30"]["surprise_ratio"]),
+        "n_gt_5_nats": int(ev["n_gt_5_nats"]),
+        "n_gt_8_nats": int(ev["n_gt_8_nats"]),
+        "n_gt_10_nats": int(ev["n_gt_10_nats"]),
+        "max_nll": float(ev["max_nll"]),
+        "p999_nll": float(ev["p999_nll"]),
+    }
+
+
+def quick_ordinal_metrics(
+    P_hat: np.ndarray,
+    y_true: np.ndarray,
+    eval_seed: int = 20261128,
+) -> Dict[str, float]:
+    """Fast CPU ordinal NLL, RPS, Brier, ECE_rPIT, Cov80, Cov90 for online trace milestones."""
+    P = np.maximum(np.asarray(P_hat, dtype=np.float64), 1e-300)
+    P = P / np.sum(P, axis=1, keepdims=True)
+    y = np.asarray(y_true, dtype=np.int32)
+    y0 = y - 1
+    n = int(len(y))
+    ar = np.arange(n)
+    p_true = P[ar, y0]
+    nll = float(-np.mean(np.log(np.maximum(p_true, 1e-300))))
+
+    F_hat = np.cumsum(P, axis=1)
+    Y_cdf = (y[:, None] <= np.arange(1, 5, dtype=np.int32)[None, :]).astype(np.float64)
+    rps = float(np.mean(np.sum((F_hat[:, :4] - Y_cdf) ** 2, axis=1)))
+    Y_oh = np.zeros((n, 5), dtype=np.float64)
+    Y_oh[ar, y0] = 1.0
+    brier = float(np.mean(np.sum((P - Y_oh) ** 2, axis=1)))
+
+    rng = np.random.default_rng(int(eval_seed))
+    F_prev = np.where(y0 > 0, F_hat[ar, np.maximum(y0 - 1, 0)], 0.0)
+    u = np.clip(F_prev + rng.uniform(0.0, 1.0, size=n) * p_true, 0.0, 1.0)
+    grid = np.arange(1, 20, dtype=np.float64) * 0.05
+    emp_cdf = np.mean(u[:, None] <= grid[None, :], axis=0)
+    ece_rpit = float(np.mean(np.abs(emp_cdf - grid)))
+    cov80 = float(np.mean((u >= 0.10) & (u <= 0.90)))
+    cov90 = float(np.mean((u >= 0.05) & (u <= 0.95)))
+    return {
+        "nll": nll,
+        "rps": rps,
+        "brier": brier,
+        "ece_rpit": ece_rpit,
+        "cov80": cov80,
+        "cov90": cov90,
+    }
+
+
+class OnlineOrdinalTraceTracker:
+    """Memory-bounded online trace & short-window ensemble tracker for MovieLens ordinal solvers.
+
+    Evaluated strictly outside GPU training timers to record held-out NLL, Cov80, Cov90, and
+    ECE_rPIT vs. iteration AND pure GPU wall-clock time without storing all chunk PMFs in RAM.
+    """
+
+    def __init__(
+        self,
+        y_test: np.ndarray,
+        T: int,
+        chunk_size: int,
+        *,
+        short_window: int = 500,
+        extra_steps: Tuple[int, ...] = (),
+        eval_seed: int = 20261128,
+    ):
+        from collections import deque
+
+        self.y_test = np.asarray(y_test, dtype=np.int32)
+        self.T = int(T)
+        self.chunk_size = int(chunk_size)
+        self.eval_seed = int(eval_seed)
+        self.short_cap = max(1, int(round(float(short_window) / float(max(chunk_size, 1)))))
+        self.short_val_ring: deque = deque(maxlen=self.short_cap)
+        self.short_test_ring: deque = deque(maxlen=self.short_cap)
+        self.tail_ring: deque = deque()
+        self.tail_sum: Optional[np.ndarray] = None
+        self.tail_cnt: int = 0
+        self.last_pv: Optional[np.ndarray] = None
+        self.last_pt: Optional[np.ndarray] = None
+        self.rows: List[Dict[str, Any]] = []
+
+        # Build dense-early + regular-late trace milestone set (multiples of chunk_size)
+        ms = set()
+        for mult in (1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 18, 20, 25, 30, 35, 40):
+            s = mult * chunk_size
+            if 0 < s <= T:
+                ms.add(s)
+        for s in range(500, min(T, 20_000) + 1, max(500, chunk_size)):
+            if s % chunk_size == 0:
+                ms.add(s)
+        for s in range(22_000, min(T, 50_000) + 1, max(2_000, chunk_size)):
+            if s % chunk_size == 0:
+                ms.add(s)
+        for s in range(55_000, T + 1, max(5_000, chunk_size)):
+            if s % chunk_size == 0:
+                ms.add(s)
+        ms.add(T)
+        for s in extra_steps:
+            if 0 < int(s) <= T:
+                ms.add(int(s))
+        self.milestones = ms
+
+    def _keep_in_tail_ring(self, step: int) -> bool:
+        if step <= 4_000:
+            return True
+        if step <= 10_000:
+            return (step // self.chunk_size) % 2 == 0
+        if step <= 20_000:
+            return (step // self.chunk_size) % 5 == 0
+        return (step // self.chunk_size) % 10 == 0
+
+    def needs_eval(self, step: int, extra_active: bool = False) -> bool:
+        """Whether this chunk needs an off-timer prediction eval."""
+        if extra_active:
+            return True
+        if step > self.T - self.short_cap * self.chunk_size:
+            return True
+        if step in self.milestones:
+            return True
+        return self._keep_in_tail_ring(step)
+
+    def record_init(self, P_test_0: np.ndarray) -> None:
+        m = quick_ordinal_metrics(P_test_0, self.y_test, eval_seed=self.eval_seed)
+        self.rows.append({
+            "step": 0,
+            "wall_s": 0.0,
+            "tail_nll": m["nll"],
+            "tail_rps": m["rps"],
+            "tail_brier": m["brier"],
+            "tail_cov80": m["cov80"],
+            "tail_cov90": m["cov90"],
+            "tail_ece_rpit": m["ece_rpit"],
+            "inst_nll": m["nll"],
+        })
+
+    def update(self, step: int, wall_s: float, P_val: np.ndarray, P_test: np.ndarray) -> None:
+        pv64 = np.asarray(P_val, dtype=np.float64)
+        pt64 = np.asarray(P_test, dtype=np.float64)
+        self.last_pv = pv64
+        self.last_pt = pt64
+        self.short_val_ring.append(pv64)
+        self.short_test_ring.append(pt64)
+
+        if self._keep_in_tail_ring(step) or (step in self.milestones):
+            self.tail_ring.append((step, pt64))
+
+        # Evict entries strictly older than (2 * step) // 3
+        cutoff = (2 * step) // 3
+        while len(self.tail_ring) > 1 and self.tail_ring[0][0] <= cutoff:
+            self.tail_ring.popleft()
+        self.tail_cnt = len(self.tail_ring)
+
+        if step in self.milestones:
+            if len(self.tail_ring) > 0:
+                P_win = np.zeros_like(pt64)
+                for _, arr in self.tail_ring:
+                    P_win += arr
+                P_win /= float(len(self.tail_ring))
+            else:
+                P_win = pt64
+            m_tail = quick_ordinal_metrics(P_win, self.y_test, eval_seed=self.eval_seed)
+            m_inst = quick_ordinal_metrics(pt64, self.y_test, eval_seed=self.eval_seed)
+            self.rows.append({
+                "step": int(step),
+                "wall_s": float(wall_s),
+                "tail_nll": m_tail["nll"],
+                "tail_rps": m_tail["rps"],
+                "tail_brier": m_tail["brier"],
+                "tail_cov80": m_tail["cov80"],
+                "tail_cov90": m_tail["cov90"],
+                "tail_ece_rpit": m_tail["ece_rpit"],
+                "inst_nll": m_inst["nll"],
+            })
+
+    def get_short_preds(self) -> Tuple[np.ndarray, np.ndarray]:
+        if len(self.short_test_ring) == 0:
+            assert self.last_pv is not None and self.last_pt is not None
+            return self.last_pv, self.last_pt
+        pv = np.zeros_like(self.last_pv)
+        for arr in self.short_val_ring:
+            pv += arr
+        pv /= float(len(self.short_val_ring))
+        pt = np.zeros_like(self.last_pt)
+        for arr in self.short_test_ring:
+            pt += arr
+        pt /= float(len(self.short_test_ring))
+        return pv, pt
+
+    def get_last_preds(self) -> Tuple[np.ndarray, np.ndarray]:
+        assert self.last_pv is not None and self.last_pt is not None
+        return self.last_pv, self.last_pt

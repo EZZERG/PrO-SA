@@ -5,13 +5,148 @@ from __future__ import annotations
 import csv
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.special import logsumexp
+
+
+def exact_pit_cov(y: np.ndarray, pi: np.ndarray, alpha: float) -> float:
+    """Exact (Rao-Blackwellized non-randomized) PIT central (1 - alpha) coverage for binary y in {0, 1}."""
+    lo, hi = 0.5 * alpha, 1.0 - 0.5 * alpha
+    f_lo = np.where(y == 1, 1.0 - pi, 0.0)
+    f_hi = np.where(y == 1, 1.0, 1.0 - pi)
+    p_true = np.maximum(f_hi - f_lo, 1e-300)
+    ov = np.maximum(0.0, np.minimum(f_hi, hi) - np.maximum(f_lo, lo))
+    return float(np.mean(ov / p_true))
+
+
+def exact_pit_ece(y: np.ndarray, pi: np.ndarray) -> float:
+    """Exact (non-randomized) PIT ECE over 19 uniform quantiles 0.05..0.95."""
+    grid = np.arange(1, 20, dtype=np.float64) * 0.05
+    f_lo = np.where(y == 1, 1.0 - pi, 0.0)[:, None]
+    f_hi = np.where(y == 1, 1.0, 1.0 - pi)[:, None]
+    p_true = np.maximum(f_hi - f_lo, 1e-300)
+    cdf = np.clip((grid[None, :] - f_lo) / p_true, 0.0, 1.0)
+    return float(np.mean(np.abs(np.mean(cdf, axis=0) - grid)))
+
+
+def exact_poisson_binomial_group_cov(
+    y_te: np.ndarray,
+    pi_te: np.ndarray,
+    grp_idx: np.ndarray,
+    n_grp: int,
+    alphas: Sequence[float] = (0.20, 0.10),
+) -> Dict[float, float]:
+    """Exact Poisson-Binomial central (1 - alpha) interval coverage of held-out Yea totals per group."""
+    hits: Dict[float, List[float]] = {a: [] for a in alphas}
+    for g in range(n_grp):
+        m = grp_idx == g
+        if not np.any(m):
+            continue
+        ps = pi_te[m]
+        k_obs = int(np.sum(y_te[m]))
+        pmf = np.array([1.0], dtype=np.float64)
+        for p in ps:
+            p_c = float(np.clip(p, 0.0, 1.0))
+            pmf = np.pad(pmf, (0, 1)) * (1.0 - p_c) + np.pad(pmf, (1, 0)) * p_c
+        cdf = np.cumsum(pmf)
+        for a in alphas:
+            k_lo = int(np.searchsorted(cdf, 0.5 * a))
+            k_hi = int(np.searchsorted(cdf, 1.0 - 0.5 * a))
+            hits[a].append(1.0 if (k_lo <= k_obs <= k_hi) else 0.0)
+    return {a: float(np.mean(hits[a])) if hits[a] else float("nan") for a in alphas}
+
+
+def contested_consensus_masks(ds: Any) -> Tuple[np.ndarray, np.ndarray]:
+    """Top-quartile (contested) and bottom-quartile (consensus) bills by training vote variance p(1-p)."""
+    tr_p = np.zeros(ds.J, dtype=np.float64)
+    for j in range(ds.J):
+        m = ds.train_j == j
+        tr_p[j] = float(np.mean(ds.train_y[m])) if np.any(m) else 0.5
+    tr_var = tr_p * (1.0 - tr_p)
+    q75 = float(np.quantile(tr_var, 0.75))
+    q25 = float(np.quantile(tr_var, 0.25))
+    return (tr_var >= q75)[ds.test_j], (tr_var <= q25)[ds.test_j]
+
+
+def compute_full_stage1_metrics(
+    ds: Any,
+    pi_hat: np.ndarray,
+    log_pi_yea: np.ndarray,
+    log_pi_nay: np.ndarray,
+    log_p_true: np.ndarray,
+    ref_nll_vec: np.ndarray,
+    is_contested: np.ndarray,
+    is_consensus: np.ndarray,
+    boot_seed: int = 0,
+) -> Dict[str, Any]:
+    """Compute complete NLL, calibration, PIT coverage, and Poisson-Binomial group coverage metrics."""
+    base = compute_test_metrics(ds.test_y, pi_hat, log_pi_yea, log_pi_nay, log_p_true, n_bins=20)
+    nll_vec = base.pop("nll_vec")
+    boot = paired_bootstrap_nll_diff(nll_vec, ref_nll_vec, n_resamples=1_000, seed=boot_seed)
+
+    y = ds.test_y
+    pi = np.asarray(pi_hat, dtype=np.float64)
+    n_gt_5 = int(np.sum(nll_vec > 5.0))
+    n_gt_10 = int(np.sum(nll_vec > 10.0))
+
+    pit_cov80_all = exact_pit_cov(y, pi, 0.20)
+    pit_cov90_all = exact_pit_cov(y, pi, 0.10)
+    pit_cov80_cont = exact_pit_cov(y[is_contested], pi[is_contested], 0.20)
+    pit_cov80_cons = exact_pit_cov(y[is_consensus], pi[is_consensus], 0.20)
+    pit_ece_all = exact_pit_ece(y, pi)
+    pit_ece_cont = exact_pit_ece(y[is_contested], pi[is_contested])
+
+    nll_cont = float(np.mean(nll_vec[is_contested]))
+    nll_cons = float(np.mean(nll_vec[is_consensus]))
+
+    pmax = np.maximum(pi, 1.0 - pi)
+    mask90 = pmax >= 0.90
+    if np.any(mask90):
+        err_emp90 = float(np.mean(((pi >= 0.5) != (y == 1))[mask90]))
+        err_exp90 = float(np.mean((1.0 - pmax)[mask90]))
+        sr90 = err_emp90 / max(err_exp90, 1e-12)
+        frac90 = float(np.mean(mask90))
+    else:
+        err_emp90, err_exp90, sr90, frac90 = float("nan"), float("nan"), float("nan"), 0.0
+
+    leg_cov = exact_poisson_binomial_group_cov(y, pi, ds.test_i, ds.I, alphas=(0.20, 0.10))
+    rc_cov = exact_poisson_binomial_group_cov(y, pi, ds.test_j, ds.J, alphas=(0.20, 0.10))
+
+    return {
+        "nll": float(base["nll"]),
+        "nll_contested": nll_cont,
+        "nll_consensus": nll_cons,
+        "delta_nll_vs_ideal1d": float(boot["diff"]),
+        "delta_nll_se": float(boot["se"]),
+        "delta_nll_z": float(boot["z_score"]),
+        "brier": float(base["brier"]),
+        "test_acc": float(base["test_acc"]),
+        "ece_20": float(base["ece"]),
+        "rpit_ece": pit_ece_all,
+        "rpit_ece_contested": pit_ece_cont,
+        "pit_cov80": pit_cov80_all,
+        "pit_cov80_contested": pit_cov80_cont,
+        "pit_cov80_consensus": pit_cov80_cons,
+        "pit_cov90": pit_cov90_all,
+        "leg_cov80": leg_cov[0.20],
+        "leg_cov90": leg_cov[0.10],
+        "rc_cov80": rc_cov[0.20],
+        "rc_cov90": rc_cov[0.10],
+        "sr90": float(sr90),
+        "err_emp90": float(err_emp90),
+        "err_exp90": float(err_exp90),
+        "frac_conf90": float(frac90),
+        "max_nll": float(base["max_nll"]),
+        "p999_nll": float(base["p999_nll"]),
+        "n_gt_5_nats": n_gt_5,
+        "n_gt_10_nats": n_gt_10,
+        "bins": base["bins"],
+    }
 
 
 def compute_test_metrics(

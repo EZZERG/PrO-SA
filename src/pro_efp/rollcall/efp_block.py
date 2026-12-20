@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Dict, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import pro_efp.config  # noqa: F401
 import jax
@@ -44,11 +44,14 @@ class BlockEFPConfig:
     n_cont_iters: int = 4_000        # Claude Sec. 2: continue from z_bar before freezing
     short_avg_window: int = 2_000    # average of last few iterates
     block_every: int = 2             # 2 => alternate Block-Gibbs & HMC; 1 => both every step
+    s_it: int = 1                    # inner kernel transitions per outer dual update
     hmc_leapfrog: int = 8            # 0 => pure Block-Gibbs (no HMC)
     target_accept: float = 0.80
     lam_scale: float = 1.0
     lam_ramp_start: float = 0.30     # Claude Sec. 3: ramp 0.3n -> n over first 20%
     lam_ramp_frac: float = 0.20
+    t_ramp_steps: Optional[int] = None       # optional explicit ramp length (overrides lam_ramp_frac)
+    t_adapt_end_steps: Optional[int] = None  # optional explicit end of HMC adaptation
     z_floor: float = 1e-3            # Claude Sec. 3: bound weights 1 / max(z_e, 1e-3)
     z0_floor: float = 0.05
     gain_a: float = 2.0
@@ -61,6 +64,7 @@ class BlockEFPConfig:
     use_n1_barrier: bool = True      # Commit e6591b1 XLA fusion barrier for N=1 (1.7x speedup)
     chunk_size: int = 100
     log_every: int = 2_000
+    n_save_tail_draws: int = 0       # if >0, save >=n_save_tail_draws thinned draws from [2T/3, T)
     seed: int = 0
 
 
@@ -104,6 +108,9 @@ class _BlockEFPCarry(NamedTuple):
     pi_test_tail_sum: jnp.ndarray  # (n_test,)
     lse_yea_tail: jnp.ndarray      # (n_test,)
     lse_nay_tail: jnp.ndarray      # (n_test,)
+    pi_test_short_sum: jnp.ndarray # (n_test,)
+    lse_yea_short: jnp.ndarray     # (n_test,)
+    lse_nay_short: jnp.ndarray     # (n_test,)
     tail_count: jnp.ndarray        # int64
     short_count: jnp.ndarray       # int64
     sigma: jnp.ndarray             # (dim,) HMC diag metric sqrt(M^{-1})
@@ -136,20 +143,28 @@ def run_block_efp(
 
     L = int(config.hmc_leapfrog)
     block_every = int(config.block_every)
+    s_it = max(1, int(config.s_it))
     assert block_every >= 1
     z_floor = float(config.z_floor)
     lam_target = float(config.lam_scale)
     lam_start = float(config.lam_ramp_start)
-    ramp_iters = int(round(float(config.lam_ramp_frac) * T))
+    if config.t_ramp_steps is not None:
+        ramp_iters = max(0, min(int(config.t_ramp_steps), T // 2))
+    else:
+        ramp_iters = int(round(float(config.lam_ramp_frac) * T))
     # Adapt HMC metric/step AFTER lambda finishes ramping to 1.0!
     adapt_start = ramp_iters
-    adapt_dur = min(max(2_000, int(0.10 * T)), max(T - ramp_iters - T // 3, 1_000))
-    adapt_end = min(adapt_start + adapt_dur, T - T // 3)
+    if config.t_adapt_end_steps is not None:
+        adapt_end = min(max(adapt_start + 10, int(config.t_adapt_end_steps)), max(adapt_start + 10, (2 * T) // 3))
+    else:
+        adapt_dur = min(max(2_000, int(0.10 * T)), max(T - ramp_iters - T // 3, 1_000))
+        adapt_end = min(adapt_start + adapt_dur, T - T // 3)
     m_upd_1 = adapt_start + int(0.40 * (adapt_end - adapt_start))
     m_upd_2 = adapt_start + int(0.70 * (adapt_end - adapt_start))
     avg_start = adapt_start + int(0.75 * (adapt_end - adapt_start))
     tail_start = (2 * T) // 3
     short_start = max(0, T - int(config.short_avg_window))
+    save_tail_n = max(0, int(config.n_save_tail_draws))
 
     blk = math.gcd(N, max(1, min(N, int(config.particle_block))))
     n_blocks = N // blk
@@ -274,6 +289,34 @@ def run_block_efp(
         )
         return th_bs.reshape((N, dim)), p_sum_tot / float(N), jnp.mean(acc_bs)
 
+    def _move_bank_s_it(bank, inv_z_mat, sigma, eps, t_outer, key):
+        if s_it == 1:
+            do_b = (t_outer % block_every) == 0
+            bn, mn, ma = _move_bank(bank, inv_z_mat, sigma, eps, do_b, key)
+            is_h = (L > 0) & ((block_every == 1) | (~do_b))
+            return bn, mn, ma, is_h
+
+        ks_s = jr.split(key, s_it)
+
+        def _s_body(carry, inp):
+            bk_c, h_acc_s, h_cnt_s = carry
+            r_idx, k_r = inp
+            sw_idx = t_outer * jnp.int64(s_it) + r_idx
+            do_b = (sw_idx % block_every) == 0
+            bk_n, mu_n, acc_n = _move_bank(bk_c, inv_z_mat, sigma, eps, do_b, k_r)
+            is_h = (L > 0) & ((block_every == 1) | (~do_b))
+            h_f = is_h.astype(jnp.float64)
+            return (bk_n, h_acc_s + acc_n * h_f, h_cnt_s + h_f), (mu_n, acc_n)
+
+        (bk_f, h_acc_tot, h_cnt_tot), (mus, accs) = jax.lax.scan(
+            _s_body,
+            (bank, jnp.float64(0.0), jnp.float64(0.0)),
+            (jnp.arange(s_it, dtype=jnp.int64), ks_s),
+        )
+        has_hmc = h_cnt_tot > 0.0
+        mean_acc_out = jnp.where(has_hmc, h_acc_tot / jnp.maximum(h_cnt_tot, 1.0), jnp.mean(accs))
+        return bk_f, mus[-1], mean_acc_out, has_hmc
+
     log_step_lo = math.log(1e-4)
     log_step_hi = math.log(2.0)
     gain_a = float(config.gain_a)
@@ -285,7 +328,7 @@ def run_block_efp(
     def run_main_chunk(carry0: _BlockEFPCarry, rng_key: jax.Array):
         def body(carry_in, local_idx: jnp.ndarray):
             if record_online_trace:
-                st, lpt_acc = carry_in
+                st, lpt_acc, pi_acc = carry_in
             else:
                 st = carry_in
             t = st.step_t
@@ -298,9 +341,8 @@ def run_block_efp(
             inv_z_mat = jnp.where(train_mask, lam_t / z_safe, 0.0)
 
             eps_val = jnp.exp(st.log_step)
-            do_block = (t % block_every) == 0
-            bank_n, mu_hat_n, mean_acc = _move_bank(
-                st.bank, inv_z_mat, st.sigma, eps_val, do_block, jr.fold_in(rng_key, local_idx)
+            bank_n, mu_hat_n, mean_acc, is_hmc_step = _move_bank_s_it(
+                st.bank, inv_z_mat, st.sigma, eps_val, t, jr.fold_in(rng_key, local_idx)
             )
 
             # Dual coordinate update
@@ -338,7 +380,6 @@ def run_block_efp(
             )
 
             # Update HMC step size ONLY on HMC steps (or during ramp + adapt)
-            is_hmc_step = (L > 0) & ((block_every == 1) | (~do_block))
             eta_t = 0.08 / jnp.power(1.0 + jnp.maximum(t_f - float(adapt_start), 0.0) / 200.0, 0.55)
             do_rm = (t < adapt_end) & is_hmc_step
             log_step_rm = jnp.where(
@@ -372,6 +413,9 @@ def run_block_efp(
                 pi_test_tail_sum=st.pi_test_tail_sum + jnp.where(in_tail, pi_te, 0.0),
                 lse_yea_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_yea_tail, lse_y), st.lse_yea_tail),
                 lse_nay_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_nay_tail, lse_n), st.lse_nay_tail),
+                pi_test_short_sum=st.pi_test_short_sum + jnp.where(in_short, pi_te, 0.0),
+                lse_yea_short=jnp.where(in_short, jnp.logaddexp(st.lse_yea_short, lse_y), st.lse_yea_short),
+                lse_nay_short=jnp.where(in_short, jnp.logaddexp(st.lse_nay_short, lse_n), st.lse_nay_short),
                 tail_count=st.tail_count + jnp.where(in_tail, jnp.int64(1), jnp.int64(0)),
                 short_count=st.short_count + jnp.where(in_short, jnp.int64(1), jnp.int64(0)),
                 sigma=sigma_n,
@@ -383,19 +427,31 @@ def run_block_efp(
                 w_m2=w_m2_n,
                 step_t=t_next,
             )
+            aux = (mean_acc, is_hmc_step.astype(jnp.float64), bank_n[0].astype(jnp.float32)) if save_tail_n > 0 else (mean_acc, is_hmc_step.astype(jnp.float64))
             if record_online_trace:
                 lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
-                return (st_n, lpt_acc_n), (mean_acc, is_hmc_step.astype(jnp.float64))
-            return st_n, (mean_acc, is_hmc_step.astype(jnp.float64))
+                pi_acc_n = pi_acc + pi_te
+                return (st_n, lpt_acc_n, pi_acc_n), aux
+            return st_n, aux
 
         if record_online_trace:
             lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
-            (st_f, lpt_acc_f), (acc_h, is_hmc_h) = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            pi_init_acc = jnp.zeros((ds.n_test,), dtype=jnp.float64)
+            (st_f, lpt_acc_f, pi_acc_f), outs = jax.lax.scan(
+                body, (carry0, lpt_init_acc, pi_init_acc), jnp.arange(chunk_size)
+            )
+            acc_h, is_hmc_h = outs[0], outs[1]
             hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
             lpt_chunk = lpt_acc_f - math.log(float(chunk_size))
-            return st_f, hmc_acc, jnp.mean(acc_h), lpt_chunk
-        st_f, (acc_h, is_hmc_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
+            pi_chunk = pi_acc_f / float(chunk_size)
+            if save_tail_n > 0:
+                return st_f, hmc_acc, jnp.mean(acc_h), lpt_chunk, pi_chunk, outs[2]
+            return st_f, hmc_acc, jnp.mean(acc_h), lpt_chunk, pi_chunk
+        st_f, outs = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
+        acc_h, is_hmc_h = outs[0], outs[1]
         hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
+        if save_tail_n > 0:
+            return st_f, hmc_acc, jnp.mean(acc_h), outs[2]
         return st_f, hmc_acc, jnp.mean(acc_h)
 
     @jax.jit
@@ -440,6 +496,9 @@ def run_block_efp(
         pi_test_tail_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
         lse_yea_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         lse_nay_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        pi_test_short_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
+        lse_yea_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        lse_nay_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         tail_count=jnp.int64(0),
         short_count=jnp.int64(0),
         sigma=sigma0,
@@ -452,19 +511,24 @@ def run_block_efp(
         step_t=jnp.int64(0),
     )
 
-    key = jr.key(950_000 + int(config.seed) * 31 + N * 7)
+    key = jr.key(950_000 + int(config.seed) * 31 + N * 7 + (s_it - 1) * 1009)
     n_chunks = T // chunk_size
     acc_win = []
     history = []
-    lpt_blocks = []
-    wall_blocks = []
+    lpt_blocks: List[np.ndarray] = []
+    pi_blocks: List[np.ndarray] = []
+    wall_blocks: List[float] = []
+    tail_draws_buf: List[np.ndarray] = []
+    tail_draw_stride = max(1, (T - tail_start) // max(1, save_tail_n)) if save_tail_n > 0 else 0
     gpu_wall_cum = 0.0
     lpt_init_np = None
+    pi_init_np = None
 
     if record_online_trace:
-        # Compute step-0 init NLL and pre-compile chunk kernel so wall_blocks excludes JIT compile
+        # Compute step-0 init NLL/pi and pre-compile chunk kernel so wall_blocks excludes JIT compile
         xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
         m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        pi_init_np = np.asarray(jnp.mean(jax.scipy.special.ndtr(m_te0), axis=0), dtype=np.float64)
         lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
         lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
         lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
@@ -472,20 +536,35 @@ def run_block_efp(
     else:
         compiled_chunk = run_main_chunk
 
-    for _ in range(n_chunks):
+    for ch_i in range(n_chunks):
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
         if record_online_trace:
-            state, hmc_a_j, all_a_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            if save_tail_n > 0:
+                state, hmc_a_j, all_a_j, lpt_ch_j, pi_ch_j, th_ch_j = compiled_chunk(state, k_ch)
+            else:
+                state, hmc_a_j, all_a_j, lpt_ch_j, pi_ch_j = compiled_chunk(state, k_ch)
+                th_ch_j = None
             jax.block_until_ready(lpt_ch_j)
             gpu_wall_cum += time.perf_counter() - t_c0
             lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            pi_blocks.append(np.asarray(pi_ch_j, dtype=np.float64))
             wall_blocks.append(float(gpu_wall_cum))
         else:
-            state, hmc_a_j, all_a_j = compiled_chunk(state, k_ch)
+            if save_tail_n > 0:
+                state, hmc_a_j, all_a_j, th_ch_j = compiled_chunk(state, k_ch)
+            else:
+                state, hmc_a_j, all_a_j = compiled_chunk(state, k_ch)
+                th_ch_j = None
             jax.block_until_ready(all_a_j)
-        acc_win.append(float(hmc_a_j))
         cur_step = int(state.step_t)
+        if save_tail_n > 0 and th_ch_j is not None and cur_step > tail_start:
+            g_steps = ch_i * chunk_size + np.arange(1, chunk_size + 1)
+            rel = g_steps - tail_start - 1
+            keep_m = (g_steps > tail_start) & ((rel % tail_draw_stride) == 0)
+            if np.any(keep_m):
+                tail_draws_buf.append(np.asarray(th_ch_j, dtype=np.float32)[keep_m])
+        acc_win.append(float(hmc_a_j))
         if cur_step % config.log_every == 0 or cur_step == T:
             el = time.perf_counter() - t0
             z_np = np.asarray(state.z_mat, dtype=np.float64)[ds.train_i, ds.train_j]
@@ -500,7 +579,7 @@ def run_block_efp(
             }
             history.append(rec)
             print(
-                f"[Block-EFP N={N} T={T//1000}k blk={block_every} L={L}] step={cur_step:6d}/{T} | "
+                f"[Block-EFP N={N} T={T//1000}k s_it={s_it} blk={block_every} L={L}] step={cur_step:6d}/{T} | "
                 f"eps={rec['eps']:.4f} hmc_acc={rec['hmc_acc']:.3f} sig_x={rec['sig_x_med']:.3f} "
                 f"z_min={rec['z_min']:.2e} floored={rec['n_floored']} | t={el:.1f}s",
                 flush=True,
@@ -547,6 +626,13 @@ def run_block_efp(
     bank_lpn = np.asarray(state.lse_nay_tail, dtype=np.float64) - log_tail
     bank_lpt = np.where(ds.test_y == 1, bank_lpy, bank_lpn)
 
+    # Short-window particle-cloud test predictions
+    log_short = math.log(float(max(short_cnt, 1)))
+    short_pi = np.asarray(state.pi_test_short_sum, dtype=np.float64) / float(max(short_cnt, 1))
+    short_lpy = np.asarray(state.lse_yea_short, dtype=np.float64) - log_short
+    short_lpn = np.asarray(state.lse_nay_short, dtype=np.float64) - log_short
+    short_lpt = np.where(ds.test_y == 1, short_lpy, short_lpn)
+
     # Single final snapshot predictions
     fx, fb, fa = final_bank_np[:, :I], final_bank_np[:, I : I + J], final_bank_np[:, I + J :]
     m_snap = fx[:, ds.test_i] * fb[:, ds.test_j] - fa[:, ds.test_j]
@@ -555,9 +641,10 @@ def run_block_efp(
     snap_lpn = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-jnp.asarray(m_snap)), axis=0) - log_N, dtype=np.float64)
     snap_lpt = np.where(ds.test_y == 1, snap_lpy, snap_lpn)
 
-    return {
+    out_dict: Dict[str, Any] = {
         "N": N,
         "T": T,
+        "s_it": s_it,
         "T_cont": T_cont,
         "block_every": block_every,
         "L": L,
@@ -588,6 +675,10 @@ def run_block_efp(
         "bank_log_pi_yea_test": bank_lpy,
         "bank_log_pi_nay_test": bank_lpn,
         "bank_log_p_true_test": bank_lpt,
+        "short_pi_hat_test": short_pi,
+        "short_log_pi_yea_test": short_lpy,
+        "short_log_pi_nay_test": short_lpn,
+        "short_log_p_true_test": short_lpt,
         "snap_pi_hat_test": snap_pi,
         "snap_log_pi_yea_test": snap_lpy,
         "snap_log_pi_nay_test": snap_lpn,
@@ -598,7 +689,14 @@ def run_block_efp(
             build_rollcall_online_trace(
                 lpt_blocks, wall_blocks, chunk_size=chunk_size,
                 window_mode="last_third", log_p_true_init=lpt_init_np,
+                pi_blocks=pi_blocks, pi_init=pi_init_np, y_test=ds.test_y,
             )
             if record_online_trace else None
         ),
     }
+    if save_tail_n > 0 and tail_draws_buf:
+        th_tail = np.concatenate(tail_draws_buf, axis=0)[:save_tail_n]
+        out_dict["tail_x_draws"] = th_tail[:, :I]
+        out_dict["tail_beta_draws"] = th_tail[:, I : I + J]
+        out_dict["tail_alpha_draws"] = th_tail[:, I + J :]
+    return out_dict

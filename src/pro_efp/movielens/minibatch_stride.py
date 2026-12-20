@@ -589,6 +589,9 @@ class MinibatchSTRIDEConfig:
     independent_particle_batches: bool = True
     fast_f32_particles: bool = True
     eval_milestones: Tuple[int, ...] = (1, 2, 4, 8, 12, 16, 24, 32, 45, 60, 80, 100, 120)
+    short_window_epochs: int = 10
+    checkpoint_epoch: Optional[int] = None
+    n_save_tail_draws: int = 0
     seed: int = 0
 
 
@@ -618,7 +621,7 @@ def _quick_nll_from_probs(P: np.ndarray, y_int: np.ndarray) -> float:
     return float(-np.mean(np.log(np.maximum(p_true, 1e-300))))
 
 
-def _quick_cov80_from_probs(P: np.ndarray, y_int: np.ndarray, eval_seed: int = 20261128) -> float:
+def _quick_cov80_cov90_from_probs(P: np.ndarray, y_int: np.ndarray, eval_seed: int = 20261128) -> Tuple[float, float]:
     n = len(y_int)
     y0 = y_int - 1
     ar = np.arange(n)
@@ -629,7 +632,11 @@ def _quick_cov80_from_probs(P: np.ndarray, y_int: np.ndarray, eval_seed: int = 2
     F_prev = np.where(y0 > 0, F_hat[ar, np.maximum(y0 - 1, 0)], 0.0)
     rng = np.random.default_rng(int(eval_seed))
     u = np.clip(F_prev + rng.uniform(0.0, 1.0, size=n) * p_true, 0.0, 1.0)
-    return float(np.mean((u >= 0.10) & (u <= 0.90)))
+    return float(np.mean((u >= 0.10) & (u <= 0.90))), float(np.mean((u >= 0.05) & (u <= 0.95)))
+
+
+def _quick_cov80_from_probs(P: np.ndarray, y_int: np.ndarray, eval_seed: int = 20261128) -> float:
+    return _quick_cov80_cov90_from_probs(P, y_int, eval_seed=eval_seed)[0]
 
 
 def _clean_eval_summary(ev: Dict[str, Any]) -> Dict[str, Any]:
@@ -650,6 +657,9 @@ def _clean_eval_summary(ev: Dict[str, Any]) -> Dict[str, Any]:
         "cov80_all": ev["pit_all"]["cov80"],
         "cov80_pol": ev["pit_polarizing"]["cov80"],
         "cov80_con": ev["pit_consensus"]["cov80"],
+        "cov90_all": ev["pit_all"].get("cov90", float("nan")),
+        "cov90_pol": ev["pit_polarizing"].get("cov90", float("nan")),
+        "cov90_con": ev["pit_consensus"].get("cov90", float("nan")),
         "ece_ge4": ev["ece_ge4"],
         "ece_pmax": ev["ece_pmax"],
         "sr_pmax_top20": ev["tail_pmax"]["top20"]["surprise_ratio"],
@@ -701,6 +711,11 @@ def run_minibatch_stride(
     T = E_tr * m_ep_eff
     t_tail = int((2 * T) // 3)
     tail_start_ep = int((2 * E_tr) // 3)
+    ckpt_ep = int(config.checkpoint_epoch) if (config.checkpoint_epoch is not None and 0 < int(config.checkpoint_epoch) < E_tr) else None
+    has_ckpt = ckpt_ep is not None
+    T_ckpt = (ckpt_ep * m_ep_eff) if has_ckpt else 0
+    t_ckpt_tail = int((2 * T_ckpt) // 3) if has_ckpt else 0
+    ckpt_tail_start_ep = int((2 * ckpt_ep) // 3) if has_ckpt else E_tr + 1
     t_ramp = max(1.0, float(config.ramp_epochs) / f_tr)
 
     h_step = float(config.h_ep) * f_ker
@@ -744,6 +759,8 @@ def run_minibatch_stride(
         x: jnp.ndarray         # (N, p_theta) in p_dtype
         z_pair: jnp.ndarray    # (n, 2) float64: [:, 0] = z, [:, 1] = z_acc
         last_t: jnp.ndarray    # (n,) int32
+        z_ckpt_acc: jnp.ndarray  # (n,) float64 if has_ckpt else (1,)
+        last_t_ckpt: jnp.ndarray # (n,) int32 if has_ckpt else (1,)
         step_t: jnp.ndarray    # () int32
 
     use_indep_C = bool(config.independent_particle_batches) and (not config.shared_batch_ablation)
@@ -842,7 +859,21 @@ def run_minibatch_stride(
         z_pair_n = st.z_pair.at[B].set(jnp.stack([z_B_n, z_acc_B_n], axis=-1))
         last_t_n = st.last_t.at[B].set(jnp.maximum(last_B, t))
 
-        st_n = _MBState(x=x_next, z_pair=z_pair_n, last_t=last_t_n, step_t=t + jnp.int32(1))
+        if has_ckpt:
+            in_ckpt_range = t < jnp.int32(T_ckpt)
+            last_cB = st.last_t_ckpt[B]
+            dt_c = jnp.where(in_ckpt_range, jnp.maximum(jnp.int32(0), t - last_cB), jnp.int32(0)).astype(jnp.float64)
+            zc_acc_n = st.z_ckpt_acc.at[B].add(dt_c * z_B)
+            last_c_n = st.last_t_ckpt.at[B].set(jnp.where(in_ckpt_range, jnp.maximum(last_cB, t), last_cB))
+        else:
+            zc_acc_n = st.z_ckpt_acc
+            last_c_n = st.last_t_ckpt
+
+        st_n = _MBState(
+            x=x_next, z_pair=z_pair_n, last_t=last_t_n,
+            z_ckpt_acc=zc_acc_n, last_t_ckpt=last_c_n,
+            step_t=t + jnp.int32(1),
+        )
         return st_n, min_tf
 
     @partial(jax.jit, static_argnames=("n_chunks_run",))
@@ -893,6 +924,8 @@ def run_minibatch_stride(
         x=bank0_flat,
         z_pair=jnp.stack([z0, jnp.zeros((n,), dtype=jnp.float64)], axis=-1),
         last_t=jnp.full((n,), t_tail, dtype=jnp.int32),
+        z_ckpt_acc=jnp.zeros((n,), dtype=jnp.float64) if has_ckpt else jnp.zeros((1,), dtype=jnp.float64),
+        last_t_ckpt=jnp.full((n,), t_ckpt_tail, dtype=jnp.int32) if has_ckpt else jnp.zeros((1,), dtype=jnp.int32),
         step_t=jnp.int32(0),
     )
 
@@ -910,16 +943,46 @@ def run_minibatch_stride(
     jit_seconds = float(time.perf_counter() - t_jit0)
 
     # Production training loop (wall clock measures ONLY perm + GPU training scan!)
+    from collections import deque
+
     state = init_state
     train_wall = 0.0
     P_val_tail_sum = np.zeros((va.n, 5), dtype=np.float64)
     P_test_tail_sum = np.zeros((te.n, 5), dtype=np.float64)
     tail_snap_cnt = 0
+    # Short-window ensemble (last short_window_epochs epochs = 2 snaps/epoch)
+    sw_snaps_cap = max(1, 2 * int(config.short_window_epochs))
+    short_val_ring: deque = deque(maxlen=sw_snaps_cap)
+    short_test_ring: deque = deque(maxlen=sw_snaps_cap)
+    # Optional checkpoint tail accumulator
+    P_val_ckpt_sum = np.zeros((va.n, 5), dtype=np.float64) if has_ckpt else None
+    P_test_ckpt_sum = np.zeros((te.n, 5), dtype=np.float64) if has_ckpt else None
+    ckpt_snap_cnt = 0
+    checkpoint_out: Optional[Dict[str, Any]] = None
+    # Optional thinned tail draws
+    n_save_draws = max(0, int(config.n_save_tail_draws))
+    saved_a: List[np.ndarray] = []
+    saved_b: List[np.ndarray] = []
+    saved_U: List[np.ndarray] = []
+    saved_V: List[np.ndarray] = []
+    saved_ep: List[np.ndarray] = []
+    saved_pid: List[np.ndarray] = []
+    if n_save_draws > 0:
+        tail_eps = list(range(tail_start_ep, E_tr))
+        n_snaps_need = min(len(tail_eps), max(1, math.ceil(n_save_draws / max(1, N))))
+        draw_save_eps = set(int(tail_eps[i]) for i in np.linspace(0, len(tail_eps) - 1, n_snaps_need, dtype=int))
+    else:
+        draw_save_eps = set()
+
     min_tame_overall = 1.0
     milestones = set(int(e) for e in config.eval_milestones) | {E_tr}
+    if has_ckpt and ckpt_ep is not None:
+        milestones.add(ckpt_ep)
     trace: List[Dict[str, Any]] = []
 
     passes_per_outer = (float(s_it * c) + float(b_tr)) / float(n)
+    short_start_ep = max(0, E_tr - int(config.short_window_epochs))
+    ckpt_short_start_ep = max(0, (ckpt_ep - int(config.short_window_epochs))) if (has_ckpt and ckpt_ep is not None) else E_tr + 1
 
     for ep in range(E_tr):
         key, k_ep_p, k_h1, k_h2 = jr.split(key, 4)
@@ -932,11 +995,22 @@ def run_minibatch_stride(
         min_tame_overall = min(min_tame_overall, float(tf1))
 
         in_tail_ep = ep >= tail_start_ep
-        if in_tail_ep:
+        in_ckpt_tail = has_ckpt and (ckpt_tail_start_ep <= ep < ckpt_ep)
+        in_short_any = (ep >= short_start_ep) or (has_ckpt and ckpt_short_start_ep <= ep < ckpt_ep)
+        if in_tail_ep or in_ckpt_tail or in_short_any:
             pv_s, pt_s = _eval_bank_preds(state.x)
-            P_val_tail_sum += np.asarray(pv_s, dtype=np.float64)
-            P_test_tail_sum += np.asarray(pt_s, dtype=np.float64)
-            tail_snap_cnt += 1
+            pv_np, pt_np = np.asarray(pv_s, dtype=np.float64), np.asarray(pt_s, dtype=np.float64)
+            if in_tail_ep:
+                P_val_tail_sum += pv_np
+                P_test_tail_sum += pt_np
+                tail_snap_cnt += 1
+            if in_ckpt_tail and P_val_ckpt_sum is not None and P_test_ckpt_sum is not None:
+                P_val_ckpt_sum += pv_np
+                P_test_ckpt_sum += pt_np
+                ckpt_snap_cnt += 1
+            if in_short_any:
+                short_val_ring.append(pv_np)
+                short_test_ring.append(pt_np)
 
         if n_sub_h2 > 0:
             t_s1 = time.perf_counter()
@@ -945,13 +1019,70 @@ def run_minibatch_stride(
             train_wall += time.perf_counter() - t_s1
             min_tame_overall = min(min_tame_overall, float(tf2))
 
-            if in_tail_ep:
+            if in_tail_ep or in_ckpt_tail or in_short_any:
                 pv_s, pt_s = _eval_bank_preds(state.x)
-                P_val_tail_sum += np.asarray(pv_s, dtype=np.float64)
-                P_test_tail_sum += np.asarray(pt_s, dtype=np.float64)
-                tail_snap_cnt += 1
+                pv_np, pt_np = np.asarray(pv_s, dtype=np.float64), np.asarray(pt_s, dtype=np.float64)
+                if in_tail_ep:
+                    P_val_tail_sum += pv_np
+                    P_test_tail_sum += pt_np
+                    tail_snap_cnt += 1
+                if in_ckpt_tail and P_val_ckpt_sum is not None and P_test_ckpt_sum is not None:
+                    P_val_ckpt_sum += pv_np
+                    P_test_ckpt_sum += pt_np
+                    ckpt_snap_cnt += 1
+                if in_short_any:
+                    short_val_ring.append(pv_np)
+                    short_test_ring.append(pt_np)
 
         ep1 = ep + 1
+        if ep in draw_save_eps:
+            bk_d = unwhiten(_unpack_params(state.x.astype(jnp.float64), I, J, D), prior)
+            saved_a.append(np.asarray(bk_d.a, dtype=np.float32))
+            saved_b.append(np.asarray(bk_d.b, dtype=np.float32))
+            saved_U.append(np.asarray(bk_d.U, dtype=np.float32))
+            saved_V.append(np.asarray(bk_d.V, dtype=np.float32))
+            saved_ep.append(np.full((N,), ep1, dtype=np.int64))
+            saved_pid.append(np.arange(N, dtype=np.int64))
+
+        if has_ckpt and ckpt_ep is not None and ep1 == ckpt_ep:
+            zp_c = np.asarray(state.z_pair[:, 0], dtype=np.float64)
+            zc_acc_np = np.asarray(state.z_ckpt_acc, dtype=np.float64)
+            lt_c_np = np.asarray(state.last_t_ckpt, dtype=np.int32)
+            T_c_cur = int(state.step_t)
+            z_bar_c = (zc_acc_np + (T_c_cur - lt_c_np).astype(np.float64) * zp_c) / float(max(1, T_c_cur - t_ckpt_tail))
+            pv_c_inst, pt_c_inst = _eval_bank_preds(state.x)
+            pv_c_last = np.asarray(pv_c_inst, dtype=np.float64)
+            pt_c_last = np.asarray(pt_c_inst, dtype=np.float64)
+            pv_c_tail = (P_val_ckpt_sum / float(ckpt_snap_cnt)) if (ckpt_snap_cnt > 0 and P_val_ckpt_sum is not None) else pv_c_last
+            pt_c_tail = (P_test_ckpt_sum / float(ckpt_snap_cnt)) if (ckpt_snap_cnt > 0 and P_test_ckpt_sum is not None) else pt_c_last
+            pt_c_short = np.mean(list(short_test_ring), axis=0) if len(short_test_ring) > 0 else pt_c_last
+            val_ev_c = _clean_eval_summary(evaluate_predictions(pv_c_tail, ds.val_y, ds.val_j, ds.polarizing_movie_mask, ds.consensus_movie_mask))
+            test_ev_c = _clean_eval_summary(evaluate_predictions(pt_c_tail, ds.test_y, ds.test_j, ds.polarizing_movie_mask, ds.consensus_movie_mask))
+            bk_c_th = unwhiten(_unpack_params(state.x.astype(jnp.float64), I, J, D), prior)
+            checkpoint_out = {
+                "epoch": ep1,
+                "step": T_c_cur,
+                "data_passes": float(T_c_cur) * passes_per_outer,
+                "wall_seconds": float(train_wall),
+                "val_nll": val_ev_c["nll"],
+                "test_nll": test_ev_c["nll"],
+                "val_eval": val_ev_c,
+                "test_eval": test_ev_c,
+                "drift_dl": float(bregman_d_l(zp_c, z_bar_c, z_floor=1e-12)),
+                "z_bar": z_bar_c,
+                "z_final": zp_c.copy(),
+                "P_val": pv_c_tail,
+                "P_test": pt_c_tail,
+                "P_test_short": pt_c_short,
+                "P_test_last": pt_c_last,
+                "final_bank": (
+                    np.asarray(bk_c_th.a, dtype=np.float64),
+                    np.asarray(bk_c_th.b, dtype=np.float64),
+                    np.asarray(bk_c_th.U, dtype=np.float64),
+                    np.asarray(bk_c_th.V, dtype=np.float64),
+                ),
+            }
+
         if ep1 in milestones:
             # Evaluation excluded from `train_wall`
             if in_tail_ep and tail_snap_cnt > 0:
@@ -962,7 +1093,7 @@ def run_minibatch_stride(
                 pt_inst = np.asarray(pt_inst_j, dtype=np.float64)
                 val_nll_cur = _quick_nll_from_probs(pv_cur, ds.val_y)
                 test_nll_cur = _quick_nll_from_probs(pt_cur, ds.test_y)
-                cov80_cur = _quick_cov80_from_probs(pt_cur, ds.test_y)
+                cov80_cur, cov90_cur = _quick_cov80_cov90_from_probs(pt_cur, ds.test_y)
                 val_nll_inst = _quick_nll_from_probs(pv_inst, ds.val_y)
                 test_nll_inst = _quick_nll_from_probs(pt_inst, ds.test_y)
             else:
@@ -973,7 +1104,7 @@ def run_minibatch_stride(
                 test_nll_inst = _quick_nll_from_probs(pt_inst, ds.test_y)
                 val_nll_cur = val_nll_inst
                 test_nll_cur = test_nll_inst
-                cov80_cur = _quick_cov80_from_probs(pt_inst, ds.test_y)
+                cov80_cur, cov90_cur = _quick_cov80_cov90_from_probs(pt_inst, ds.test_y)
 
             cur_step = int(state.step_t)
             row = {
@@ -987,13 +1118,14 @@ def run_minibatch_stride(
                 "val_nll_inst": val_nll_inst,
                 "test_nll_inst": test_nll_inst,
                 "cov80_all": cov80_cur,
+                "cov90_all": cov90_cur,
                 "in_tail": bool(in_tail_ep),
             }
             trace.append(row)
-            if verbose and (ep1 in (1, 8, 24, 60, 80, 120) or ep1 == E_tr):
+            if verbose and (ep1 in (1, 8, 24, 60, 80, 120, 180, 240, 300) or ep1 == E_tr):
                 print(
                     f"  [{label}] ep={ep1:3d}/{E_tr} passes={row['data_passes']:6.1f} "
-                    f"val={val_nll_cur:.5f} test={test_nll_cur:.5f} cov80={cov80_cur:.4f} "
+                    f"val={val_nll_cur:.5f} test={test_nll_cur:.5f} cov80={cov80_cur:.4f} cov90={cov90_cur:.4f} "
                     f"min_tf={min_tame_overall:.3f} | wall={train_wall:.2f}s",
                     flush=True,
                 )
@@ -1007,13 +1139,17 @@ def run_minibatch_stride(
     dt_final = (T_final - last_t_np).astype(np.float64)
     z_bar = (z_acc_np + dt_final * z_final) / float(max(1, T_final - t_tail))
 
+    pv_f, pt_f = _eval_bank_preds(state.x)
+    P_val_last = np.asarray(pv_f, dtype=np.float64)
+    P_test_last = np.asarray(pt_f, dtype=np.float64)
     if tail_snap_cnt > 0:
         P_val = P_val_tail_sum / float(tail_snap_cnt)
         P_test = P_test_tail_sum / float(tail_snap_cnt)
     else:
-        pv_f, pt_f = _eval_bank_preds(state.x)
-        P_val = np.asarray(pv_f, dtype=np.float64)
-        P_test = np.asarray(pt_f, dtype=np.float64)
+        P_val = P_val_last
+        P_test = P_test_last
+    P_val_short = np.mean(list(short_val_ring), axis=0) if len(short_val_ring) > 0 else P_val_last
+    P_test_short = np.mean(list(short_test_ring), axis=0) if len(short_test_ring) > 0 else P_test_last
 
     val_ev_raw = evaluate_predictions(P_val, ds.val_y, ds.val_j, ds.polarizing_movie_mask, ds.consensus_movie_mask)
     test_ev_raw = evaluate_predictions(P_test, ds.test_y, ds.test_j, ds.polarizing_movie_mask, ds.consensus_movie_mask)
@@ -1090,6 +1226,22 @@ def run_minibatch_stride(
         "z_final": z_final,
         "P_val": P_val,
         "P_test": P_test,
+        "P_val_short": P_val_short,
+        "P_test_short": P_test_short,
+        "P_val_last": P_val_last,
+        "P_test_last": P_test_last,
+        "checkpoint": checkpoint_out,
+        "saved_draws": (
+            {
+                "a": np.concatenate(saved_a, axis=0),
+                "b": np.concatenate(saved_b, axis=0),
+                "U": np.concatenate(saved_U, axis=0),
+                "V": np.concatenate(saved_V, axis=0),
+                "epoch_id": np.concatenate(saved_ep, axis=0),
+                "particle_id": np.concatenate(saved_pid, axis=0),
+            }
+            if (n_save_draws > 0 and saved_a) else None
+        ),
         "final_bank": (
             np.asarray(bk_th.a, dtype=np.float64),
             np.asarray(bk_th.b, dtype=np.float64),

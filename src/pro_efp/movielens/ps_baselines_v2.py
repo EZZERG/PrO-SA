@@ -335,6 +335,8 @@ class PSMCMCBipartiteConfig:
     pred_stride: int = 5
     chunk_size: int = 50
     log_every: int = 1_000
+    short_window: int = 500
+    record_online_trace: bool = False
     seed: int = 0
 
 
@@ -475,6 +477,18 @@ def run_ps_mcmc_bipartite_pig(
     step = 0
     chunk_cnt = 0
     tail_apu, tail_apv = [], []
+    gpu_wall_cum = 0.0
+
+    from pro_efp.movielens.eval import OnlineOrdinalTraceTracker
+
+    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
+    tracker = (
+        OnlineOrdinalTraceTracker(ds.test_y, n_iters_max, chunk_size, short_window=int(config.short_window))
+        if rec_trace else None
+    )
+    if tracker is not None:
+        pt0_j, _ = _eval_pred_batch(bank0, te, prior, config.likelihood)
+        tracker.record_init(np.asarray(pt0_j, dtype=np.float64))
 
     while True:
         elapsed = time.perf_counter() - t0
@@ -489,19 +503,25 @@ def run_ps_mcmc_bipartite_pig(
 
         in_adapt = frac_done < float(config.adapt_frac)
         key, k_ch = jr.split(key)
+        t_c0 = time.perf_counter()
         bank, log_eu, log_ev, z_ch, pv1, pv2, pt1, pt2, apu_c, apv_c, m1a, m2a, m1b, m2b = run_chunk(
             bank, log_eu, log_ev, om1, jnp.int64(step), k_ch, in_adapt
         )
         jax.block_until_ready(apu_c)
+        gpu_wall_cum += time.perf_counter() - t_c0
         step += chunk_size
         chunk_cnt += 1
         elapsed = time.perf_counter() - t0
 
+        pv1_np = np.asarray(pv1, dtype=np.float64)
+        pt1_np = np.asarray(pt1, dtype=np.float64)
         z_cum += np.asarray(z_ch, dtype=np.float64)
-        pv1_cum += np.asarray(pv1, dtype=np.float64)
+        pv1_cum += pv1_np
         pv2_cum += np.asarray(pv2, dtype=np.float64)
-        pt1_cum += np.asarray(pt1, dtype=np.float64)
+        pt1_cum += pt1_np
         pt2_cum += np.asarray(pt2, dtype=np.float64)
+        if tracker is not None:
+            tracker.update(step, gpu_wall_cum, pv1_np, pt1_np)
 
         if in_adapt and frac_done >= 0.10:
             m1a_acc += np.asarray(m1a); m2a_acc += np.asarray(m2a)
@@ -561,7 +581,8 @@ def run_ps_mcmc_bipartite_pig(
         "lam_over_n": lon, "val_nll": val_nll, "test_nll": test_nll,
         "acc_u_tail": float(np.mean(tail_apu)) if tail_apu else float(apu_c),
         "acc_v_tail": float(np.mean(tail_apv)) if tail_apv else float(apv_c),
-        "wall_seconds": float(wall), "z_bar": z_bar,
+        "wall_seconds": float(wall), "gpu_wall_seconds": float(gpu_wall_cum),
+        "z_bar": z_bar, "online_trace": tracker.rows if tracker is not None else None,
         "final_bank": (
             np.asarray(bk_th.a, dtype=np.float64), np.asarray(bk_th.b, dtype=np.float64),
             np.asarray(bk_th.U, dtype=np.float64), np.asarray(bk_th.V, dtype=np.float64),
@@ -570,6 +591,13 @@ def run_ps_mcmc_bipartite_pig(
     if config.likelihood == "ordinal":
         out["P_val"] = pv1_m
         out["P_test"] = pt1_m
+        if tracker is not None:
+            pv_sh, pt_sh = tracker.get_short_preds()
+            pv_ls, pt_ls = tracker.get_last_preds()
+            out["P_val_short"] = pv_sh
+            out["P_test_short"] = pt_sh
+            out["P_val_last"] = pv_ls
+            out["P_test_last"] = pt_ls
     else:
         out["p_dens_val"] = pv1_m; out["cdf_pit_val"] = pv2_m
         out["p_dens_test"] = pt1_m; out["cdf_pit_test"] = pt2_m
@@ -749,6 +777,8 @@ class PSMCMCJointConfig:
     fast_f32_grad: bool = True
     chunk_size: int = 50
     log_every: int = 1_000
+    short_window: int = 500
+    record_online_trace: bool = False
     seed: int = 0
 
 
@@ -821,6 +851,18 @@ def run_ps_mcmc_joint(
     step = 0
     chunk_cnt = 0
     tail_ap = []
+    gpu_wall_cum = 0.0
+
+    from pro_efp.movielens.eval import OnlineOrdinalTraceTracker
+
+    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
+    tracker = (
+        OnlineOrdinalTraceTracker(ds.test_y, n_iters_max, chunk_size, short_window=int(config.short_window))
+        if rec_trace else None
+    )
+    if tracker is not None:
+        pt0_j, _ = _eval_pred_batch(bank0, te, prior, config.likelihood)
+        tracker.record_init(np.asarray(pt0_j, dtype=np.float64))
 
     while True:
         elapsed = time.perf_counter() - t0
@@ -835,15 +877,21 @@ def run_ps_mcmc_joint(
 
         in_adapt = frac_done < float(config.adapt_frac)
         key, k_ch = jr.split(key)
+        t_c0 = time.perf_counter()
         bank, log_e, z_ch, pv1, pv2, pt1, pt2, ap_c = run_chunk(bank, log_e, jnp.int64(step), k_ch, in_adapt)
         jax.block_until_ready(ap_c)
+        gpu_wall_cum += time.perf_counter() - t_c0
         step += chunk_size
         chunk_cnt += 1
         elapsed = time.perf_counter() - t0
 
+        pv1_np = np.asarray(pv1, dtype=np.float64)
+        pt1_np = np.asarray(pt1, dtype=np.float64)
         z_cum += np.asarray(z_ch, dtype=np.float64)
-        pv1_cum += np.asarray(pv1, dtype=np.float64); pv2_cum += np.asarray(pv2, dtype=np.float64)
-        pt1_cum += np.asarray(pt1, dtype=np.float64); pt2_cum += np.asarray(pt2, dtype=np.float64)
+        pv1_cum += pv1_np; pv2_cum += np.asarray(pv2, dtype=np.float64)
+        pt1_cum += pt1_np; pt2_cum += np.asarray(pt2, dtype=np.float64)
+        if tracker is not None:
+            tracker.update(step, gpu_wall_cum, pv1_np, pt1_np)
 
         frac_now = (elapsed / wall_budget) if (wall_budget is not None) else (float(step) / float(n_iters_max))
         if snap_third is None and frac_now >= (2.0 / 3.0):
@@ -882,7 +930,8 @@ def run_ps_mcmc_joint(
         "lam_over_n": lon, "val_nll": val_nll, "test_nll": test_nll,
         "acc_tail": float(np.mean(tail_ap)) if tail_ap else float(ap_c),
         "eps_final": float(math.exp(float(log_e))),
-        "wall_seconds": float(wall), "z_bar": z_bar,
+        "wall_seconds": float(wall), "gpu_wall_seconds": float(gpu_wall_cum),
+        "z_bar": z_bar, "online_trace": tracker.rows if tracker is not None else None,
         "final_bank": (
             np.asarray(bk_th.a, dtype=np.float64), np.asarray(bk_th.b, dtype=np.float64),
             np.asarray(bk_th.U, dtype=np.float64), np.asarray(bk_th.V, dtype=np.float64),
@@ -891,6 +940,13 @@ def run_ps_mcmc_joint(
     if config.likelihood == "ordinal":
         out["P_val"] = pv1_m
         out["P_test"] = pt1_m
+        if tracker is not None:
+            pv_sh, pt_sh = tracker.get_short_preds()
+            pv_ls, pt_ls = tracker.get_last_preds()
+            out["P_val_short"] = pv_sh
+            out["P_test_short"] = pt_sh
+            out["P_val_last"] = pv_ls
+            out["P_test_last"] = pt_ls
     else:
         out["p_dens_val"] = pv1_m; out["cdf_pit_val"] = pv2_m
         out["p_dens_test"] = pt1_m; out["cdf_pit_test"] = pt2_m
@@ -1141,6 +1197,8 @@ class MFLDV2Config:
     particle_block: int = 8
     chunk_size: int = 100
     log_every: int = 2_000
+    short_window: int = 500
+    record_online_trace: bool = False
     seed: int = 0
 
 
@@ -1292,6 +1350,18 @@ def _run_mfld_v2_once(
     step = 0
     chunk_cnt = 0
     diverged = False
+    gpu_wall_cum = 0.0
+
+    from pro_efp.movielens.eval import OnlineOrdinalTraceTracker
+
+    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
+    tracker = (
+        OnlineOrdinalTraceTracker(ds.test_y, n_iters_max, chunk_size, short_window=int(config.short_window))
+        if rec_trace else None
+    )
+    if tracker is not None:
+        pt0_j, _ = _eval_pred_batch(bank0, te, prior, config.likelihood)
+        tracker.record_init(np.asarray(pt0_j, dtype=np.float64))
 
     while True:
         elapsed = time.perf_counter() - t0
@@ -1303,8 +1373,10 @@ def _run_mfld_v2_once(
                 break
 
         key, k_ch = jr.split(key)
+        t_c0 = time.perf_counter()
         bank, z_ch, pv1, pv2, pt1, pt2, max_abs_j = run_chunk(bank, jnp.int64(step), k_ch)
         jax.block_until_ready(max_abs_j)
+        gpu_wall_cum += time.perf_counter() - t_c0
         ma = float(max_abs_j)
         step += chunk_size
         chunk_cnt += 1
@@ -1313,9 +1385,13 @@ def _run_mfld_v2_once(
             diverged = True
             return {"diverged": True, "h_step": h_f, "sweeps": step, "wall_seconds": elapsed}
 
+        pv1_np = np.asarray(pv1, dtype=np.float64)
+        pt1_np = np.asarray(pt1, dtype=np.float64)
         z_cum += np.asarray(z_ch, dtype=np.float64)
-        pv1_cum += np.asarray(pv1, dtype=np.float64); pv2_cum += np.asarray(pv2, dtype=np.float64)
-        pt1_cum += np.asarray(pt1, dtype=np.float64); pt2_cum += np.asarray(pt2, dtype=np.float64)
+        pv1_cum += pv1_np; pv2_cum += np.asarray(pv2, dtype=np.float64)
+        pt1_cum += pt1_np; pt2_cum += np.asarray(pt2, dtype=np.float64)
+        if tracker is not None:
+            tracker.update(step, gpu_wall_cum, pv1_np, pt1_np)
 
         frac_now = (elapsed / wall_budget) if (wall_budget is not None) else (float(step) / float(n_iters_max))
         if snap_third is None and frac_now >= (2.0 / 3.0):
@@ -1350,7 +1426,8 @@ def _run_mfld_v2_once(
         "diverged": False,
         "method": label, "likelihood": config.likelihood, "rank": D, "N": N, "sweeps": step,
         "h_step": h_f, "lam_over_n": lon, "val_nll": val_nll, "test_nll": test_nll,
-        "wall_seconds": float(wall), "z_bar": z_bar,
+        "wall_seconds": float(wall), "gpu_wall_seconds": float(gpu_wall_cum),
+        "z_bar": z_bar, "online_trace": tracker.rows if tracker is not None else None,
         "final_bank": (
             np.asarray(bk_th.a, dtype=np.float64), np.asarray(bk_th.b, dtype=np.float64),
             np.asarray(bk_th.U, dtype=np.float64), np.asarray(bk_th.V, dtype=np.float64),
@@ -1359,6 +1436,13 @@ def _run_mfld_v2_once(
     if config.likelihood == "ordinal":
         out["P_val"] = pv1_m
         out["P_test"] = pt1_m
+        if tracker is not None:
+            pv_sh, pt_sh = tracker.get_short_preds()
+            pv_ls, pt_ls = tracker.get_last_preds()
+            out["P_val_short"] = pv_sh
+            out["P_test_short"] = pt_sh
+            out["P_val_last"] = pv_ls
+            out["P_test_last"] = pt_ls
     else:
         out["p_dens_val"] = pv1_m; out["cdf_pit_val"] = pv2_m
         out["p_dens_test"] = pt1_m; out["cdf_pit_test"] = pt2_m

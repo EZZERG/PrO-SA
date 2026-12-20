@@ -1457,6 +1457,11 @@ class MovieLensPTEFPConfig:
     lam_ramp_start: float = 0.20
     lam_ramp_frac: float = 0.10
     adapt_frac: float = 0.40
+    t_ramp_steps: Optional[int] = None
+    t_adapt_steps: Optional[int] = None
+    short_window: int = 500
+    record_online_trace: bool = False
+    n_save_tail_draws: int = 0
     z_floor: float = 1e-4
     z0_n_prior_draws: int = 64
     gain_c: float = 2.0
@@ -1495,9 +1500,15 @@ def run_movielens_pt_efp(
     assert T % chunk_size == 0
     use_cache = bool(cache_phi) and (config.likelihood == "ordinal") and (L_lad * R <= 180)
 
-    t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = min(t_adapt, ((2 * T) // 3 // chunk_size) * chunk_size)
+    if config.t_ramp_steps is not None:
+        t_ramp = max(chunk_size, (int(config.t_ramp_steps) // chunk_size) * chunk_size)
+    else:
+        t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
+    if config.t_adapt_steps is not None:
+        t_adapt = max(t_ramp + chunk_size, (int(config.t_adapt_steps) // chunk_size) * chunk_size)
+    else:
+        t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
+    t_adapt = min(t_adapt, max(t_ramp + chunk_size, ((2 * T) // 3 // chunk_size) * chunk_size))
     tail_start = (2 * T) // 3
 
     z_floor = float(config.z_floor)
@@ -1730,14 +1741,69 @@ def run_movielens_pt_efp(
     tail_sw_den = np.zeros(R - 1, dtype=np.float64)
     tail_ap_u, tail_ap_v = [], []
 
+    from pro_efp.movielens.eval import OnlineOrdinalTraceTracker
+
+    @jax.jit
+    def _eval_cold_preds(z_cold_b: OrdinalParams):
+        pv1, _ = _eval_pred_batch(z_cold_b, va, prior, config.likelihood)
+        pt1, _ = _eval_pred_batch(z_cold_b, te, prior, config.likelihood)
+        return pv1, pt1
+
+    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
+    tracker = (
+        OnlineOrdinalTraceTracker(ds.test_y, T, chunk_size, short_window=int(config.short_window))
+        if rec_trace else None
+    )
+
+    n_save_draws = max(0, int(config.n_save_tail_draws))
+    saved_a: List[np.ndarray] = []
+    saved_b: List[np.ndarray] = []
+    saved_U: List[np.ndarray] = []
+    saved_V: List[np.ndarray] = []
+    saved_iter: List[np.ndarray] = []
+    saved_pid: List[np.ndarray] = []
+    tail_chunk_steps = [c * chunk_size for c in range(1, T // chunk_size + 1) if c * chunk_size > tail_start]
+    if n_save_draws > 0 and tail_chunk_steps:
+        n_snaps = min(len(tail_chunk_steps), max(1, math.ceil(n_save_draws / max(1, L_lad))))
+        draw_save_steps = set(int(tail_chunk_steps[i]) for i in np.linspace(0, len(tail_chunk_steps) - 1, n_snaps, dtype=int))
+    else:
+        draw_save_steps = set()
+
+    # Pre-compile run_chunk BEFORE pure GPU timer starts
+    t_jit0 = time.perf_counter()
+    compiled_chunk = run_chunk.lower(state, taus_j, om_r, key).compile()
+    jit_seconds = float(time.perf_counter() - t_jit0)
+    if tracker is not None:
+        z_c0 = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
+        _, pt0 = _eval_cold_preds(z_c0)
+        tracker.record_init(np.asarray(pt0, dtype=np.float64))
+
+    gpu_wall_cum = 0.0
     n_chunks = T // chunk_size
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
-        state, apu_c, apv_c, swn, swd, m1a, m2a, m1b, m2b, m2u, m2v = run_chunk(state, taus_j, om_r, k_ch)
+        t_c0 = time.perf_counter()
+        state, apu_c, apv_c, swn, swd, m1a, m2a, m1b, m2b, m2u, m2v = compiled_chunk(state, taus_j, om_r, k_ch)
         jax.block_until_ready(apu_c)
+        gpu_wall_cum += time.perf_counter() - t_c0
         cur_step = int(state.step_t)
         swn_np = np.asarray(swn, dtype=np.float64)
         swd_np = np.asarray(swd, dtype=np.float64)
+
+        if tracker is not None and tracker.needs_eval(cur_step):
+            z_cc = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
+            pvc, ptc = _eval_cold_preds(z_cc)
+            tracker.update(cur_step, gpu_wall_cum, np.asarray(pvc, dtype=np.float64), np.asarray(ptc, dtype=np.float64))
+
+        if cur_step in draw_save_steps:
+            z_cc = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
+            th_c = unwhiten(z_cc, prior)
+            saved_a.append(np.asarray(th_c.a, dtype=np.float32))
+            saved_b.append(np.asarray(th_c.b, dtype=np.float32))
+            saved_U.append(np.asarray(th_c.U, dtype=np.float32))
+            saved_V.append(np.asarray(th_c.V, dtype=np.float32))
+            saved_iter.append(np.full((L_lad,), cur_step, dtype=np.int64))
+            saved_pid.append(np.arange(L_lad, dtype=np.int64))
 
         if t_ramp < cur_step <= t_adapt:
             rd_sw_num += swn_np
@@ -1856,8 +1922,22 @@ def run_movielens_pt_efp(
         "n_floored_zbar": n_floored,
         "taus_frozen": taus_np.tolist(),
         "wall_seconds": float(wall),
+        "gpu_wall_seconds": float(gpu_wall_cum),
+        "jit_seconds": jit_seconds,
         "z_bar": z_bar,
         "z_final": z_final,
+        "online_trace": tracker.rows if tracker is not None else None,
+        "saved_draws": (
+            {
+                "a": np.concatenate(saved_a, axis=0),
+                "b": np.concatenate(saved_b, axis=0),
+                "U": np.concatenate(saved_U, axis=0),
+                "V": np.concatenate(saved_V, axis=0),
+                "iter_id": np.concatenate(saved_iter, axis=0),
+                "particle_id": np.concatenate(saved_pid, axis=0),
+            }
+            if (n_save_draws > 0 and saved_a) else None
+        ),
         "final_cold_bank": (
             np.asarray(cold_th.a, dtype=np.float64),
             np.asarray(cold_th.b, dtype=np.float64),
@@ -1868,6 +1948,18 @@ def run_movielens_pt_efp(
     if config.likelihood == "ordinal":
         out["P_val"] = pred_val_1
         out["P_test"] = pred_test_1
+        if tracker is not None:
+            pv_sh, pt_sh = tracker.get_short_preds()
+            pv_ls, pt_ls = tracker.get_last_preds()
+            out["P_val_short"] = pv_sh
+            out["P_test_short"] = pt_sh
+            out["P_val_last"] = pv_ls
+            out["P_test_last"] = pt_ls
+        else:
+            z_cf = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
+            pvl, ptl = _eval_cold_preds(z_cf)
+            out["P_val_last"] = np.asarray(pvl, dtype=np.float64)
+            out["P_test_last"] = np.asarray(ptl, dtype=np.float64)
     else:
         out["p_dens_val"] = pred_val_1
         out["cdf_pit_val"] = pred_val_2
@@ -2397,6 +2489,12 @@ class MovieLensEFPGHMCConfig:
     lam_ramp_start: float = 0.20
     lam_ramp_frac: float = 0.10
     adapt_frac: float = 0.40
+    t_ramp_steps: Optional[int] = None
+    t_adapt_steps: Optional[int] = None
+    short_window: int = 500
+    checkpoint_steps: Tuple[int, ...] = ()
+    record_online_trace: bool = False
+    n_save_tail_draws: int = 0
     z_floor: float = 1e-4
     z0_n_prior_draws: int = 64
     gain_c: float = 2.0
@@ -2430,11 +2528,19 @@ def run_movielens_efp_bipartite_inf_ghmc(
     chunk_size = int(config.chunk_size)
     assert T % chunk_size == 0
 
-    t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = min(t_adapt, ((2 * T) // 3 // chunk_size) * chunk_size)
+    if config.t_ramp_steps is not None:
+        t_ramp = max(chunk_size, (int(config.t_ramp_steps) // chunk_size) * chunk_size)
+    else:
+        t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
+    if config.t_adapt_steps is not None:
+        t_adapt = max(t_ramp + chunk_size, (int(config.t_adapt_steps) // chunk_size) * chunk_size)
+    else:
+        t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
+    t_adapt = min(t_adapt, max(t_ramp + chunk_size, ((2 * T) // 3 // chunk_size) * chunk_size))
     t_metric = t_ramp + max(chunk_size, ((t_adapt - t_ramp) * 3 // 5 // chunk_size) * chunk_size)
     tail_start = (2 * T) // 3
+    ckpt_steps = tuple(sorted(set(int(c) for c in config.checkpoint_steps if 0 < int(c) <= T and int(c) % chunk_size == 0)))
+    has_ckpts = len(ckpt_steps) > 0
 
     z_floor = float(config.z_floor)
     lam_target = float(config.lam_over_n)
@@ -2550,7 +2656,11 @@ def run_movielens_efp_bipartite_inf_ghmc(
 
     @jax.jit
     def run_chunk(c0: _Carry, om: BipartiteOmega, rng_k: jax.Array):
-        def body(st: _Carry, loc_i):
+        def body(carry_in, loc_i):
+            if has_ckpts:
+                st, z_ch_sum = carry_in
+            else:
+                st = carry_in
             t = st.step_t
             t_f = t.astype(jnp.float64)
             frac = jnp.minimum(1.0, (t_f + 1.0) / float(max(t_ramp, 1)))
@@ -2600,8 +2710,22 @@ def run_movielens_efp_bipartite_inf_ghmc(
                 pred_val_1=pv1_n, pred_val_2=pv2_n, pred_test_1=pt1_n, pred_test_2=pt2_n,
                 pred_cnt=pcnt_n, step_t=t_next,
             )
-            return st_n, (jnp.mean(apu), jnp.mean(apv), m1_a, m2_a, m1_b, m2_b, m2_u, m2_v)
+            out_s = (jnp.mean(apu), jnp.mean(apv), m1_a, m2_a, m1_b, m2_b, m2_u, m2_v)
+            if has_ckpts:
+                return (st_n, z_ch_sum + z_next), out_s
+            return st_n, out_s
 
+        if has_ckpts:
+            (st_f, z_ch_f), (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
+                body, (c0, jnp.zeros((tr.n,), dtype=jnp.float64)), jnp.arange(chunk_size, dtype=jnp.int64)
+            )
+            return (
+                st_f, jnp.mean(apu_h), jnp.mean(apv_h),
+                jnp.mean(m1a, axis=0), jnp.mean(m2a, axis=0),
+                jnp.mean(m1b, axis=0), jnp.mean(m2b, axis=0),
+                jnp.mean(m2u, axis=0), jnp.mean(m2v, axis=0),
+                z_ch_f / float(chunk_size),
+            )
         st_f, (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
             body, c0, jnp.arange(chunk_size, dtype=jnp.int64)
         )
@@ -2624,18 +2748,133 @@ def run_movielens_efp_bipartite_inf_ghmc(
         pred_cnt=jnp.int64(0), step_t=jnp.int64(0),
     )
 
+    from pro_efp.movielens.eval import OnlineOrdinalTraceTracker
+
+    @jax.jit
+    def _eval_bank_preds_ghmc(bn: OrdinalParams):
+        pv1, _ = _eval_pred_batch(bn, va, prior, config.likelihood)
+        pt1, _ = _eval_pred_batch(bn, te, prior, config.likelihood)
+        return pv1, pt1
+
+    rec_trace = bool(config.record_online_trace or has_ckpts) and (config.likelihood == "ordinal")
+    tracker = (
+        OnlineOrdinalTraceTracker(
+            ds.test_y, T, chunk_size, short_window=int(config.short_window), extra_steps=ckpt_steps
+        )
+        if rec_trace else None
+    )
+
+    ckpt_accs: Dict[int, Dict[str, Any]] = {}
+    checkpoints_out: Dict[int, Dict[str, Any]] = {}
+    for c_st in ckpt_steps:
+        ckpt_accs[c_st] = {
+            "start": (2 * c_st) // 3,
+            "z_sum": np.zeros((tr.n,), dtype=np.float64),
+            "pv_sum": np.zeros(pv_s, dtype=np.float64),
+            "pt_sum": np.zeros(pt_s, dtype=np.float64),
+            "cnt": 0,
+        }
+
+    n_save_draws = max(0, int(config.n_save_tail_draws))
+    saved_a: List[np.ndarray] = []
+    saved_b: List[np.ndarray] = []
+    saved_U: List[np.ndarray] = []
+    saved_V: List[np.ndarray] = []
+    saved_iter: List[np.ndarray] = []
+    saved_pid: List[np.ndarray] = []
+    tail_chunk_steps = [c * chunk_size for c in range(1, T // chunk_size + 1) if c * chunk_size > tail_start]
+    if n_save_draws > 0 and tail_chunk_steps:
+        n_snaps = min(len(tail_chunk_steps), max(1, math.ceil(n_save_draws / max(1, N))))
+        draw_save_steps = set(int(tail_chunk_steps[i]) for i in np.linspace(0, len(tail_chunk_steps) - 1, n_snaps, dtype=int))
+    else:
+        draw_save_steps = set()
+
+    # Pre-compile BEFORE starting pure GPU timer
+    t_jit0 = time.perf_counter()
+    compiled_chunk = run_chunk.lower(state, om1, key).compile()
+    jit_seconds = float(time.perf_counter() - t_jit0)
+    if tracker is not None:
+        _, pt0 = _eval_bank_preds_ghmc(state.bank)
+        tracker.record_init(np.asarray(pt0, dtype=np.float64))
+
     m1a_acc = np.zeros((I,), dtype=np.float64); m2a_acc = np.zeros((I,), dtype=np.float64)
     m1b_acc = np.zeros((J,), dtype=np.float64); m2b_acc = np.zeros((J,), dtype=np.float64)
     m2u_acc = np.zeros((I,), dtype=np.float64); m2v_acc = np.zeros((J,), dtype=np.float64)
     m_cnt = 0
     metric_done = False
     tail_apu, tail_apv = [], []
+    gpu_wall_cum = 0.0
 
     for _ in range(T // chunk_size):
         key, k_ch = jr.split(key)
-        state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v = run_chunk(state, om1, k_ch)
+        t_c0 = time.perf_counter()
+        if has_ckpts:
+            state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v, z_ch_j = compiled_chunk(state, om1, k_ch)
+        else:
+            state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v = compiled_chunk(state, om1, k_ch)
+            z_ch_j = None
         jax.block_until_ready(apu_c)
+        gpu_wall_cum += time.perf_counter() - t_c0
         cur = int(state.step_t)
+
+        in_any_ckpt = any(ca["start"] < cur <= c_st for c_st, ca in ckpt_accs.items())
+        need_short_ckpt = any(c_st - int(config.short_window) < cur <= c_st for c_st in ckpt_steps)
+        if tracker is not None and tracker.needs_eval(cur, extra_active=(in_any_ckpt or need_short_ckpt)):
+            pvc, ptc = _eval_bank_preds_ghmc(state.bank)
+            pv_np, pt_np = np.asarray(pvc, dtype=np.float64), np.asarray(ptc, dtype=np.float64)
+            tracker.update(cur, gpu_wall_cum, pv_np, pt_np)
+        else:
+            pv_np = pt_np = None
+
+        if has_ckpts and z_ch_j is not None:
+            z_ch_np = np.asarray(z_ch_j, dtype=np.float64)
+            for c_st, ca in ckpt_accs.items():
+                if ca["start"] < cur <= c_st:
+                    ca["z_sum"] += z_ch_np
+                    if pv_np is not None and pt_np is not None:
+                        ca["pv_sum"] += pv_np
+                        ca["pt_sum"] += pt_np
+                    ca["cnt"] += 1
+                if cur == c_st and ca["cnt"] > 0:
+                    cnt_c = float(ca["cnt"])
+                    zb_c = ca["z_sum"] / cnt_c
+                    zf_c = np.asarray(state.z, dtype=np.float64)
+                    pv_c = ca["pv_sum"] / cnt_c
+                    pt_c = ca["pt_sum"] / cnt_c
+                    pv_sh_c, pt_sh_c = tracker.get_short_preds() if tracker is not None else (pv_c, pt_c)
+                    pv_ls_c, pt_ls_c = tracker.get_last_preds() if tracker is not None else (pv_c, pt_c)
+                    bk_c = unwhiten(state.bank, prior)
+                    checkpoints_out[c_st] = {
+                        "step": c_st,
+                        "gpu_wall_seconds": float(gpu_wall_cum),
+                        "wall_seconds": float(time.perf_counter() - t0),
+                        "val_nll": float(-np.mean(np.log(np.maximum(pv_c[np.arange(ds.n_val), ds.val_y - 1], 1e-300)))),
+                        "test_nll": float(-np.mean(np.log(np.maximum(pt_c[np.arange(ds.n_test), ds.test_y - 1], 1e-300)))),
+                        "drift_dl": float(bregman_d_l(zf_c, zb_c, z_floor=z_floor)),
+                        "z_bar": zb_c,
+                        "z_final": zf_c.copy(),
+                        "P_val": pv_c,
+                        "P_test": pt_c,
+                        "P_val_short": pv_sh_c,
+                        "P_test_short": pt_sh_c,
+                        "P_val_last": pv_ls_c,
+                        "P_test_last": pt_ls_c,
+                        "final_bank": (
+                            np.asarray(bk_c.a, dtype=np.float64),
+                            np.asarray(bk_c.b, dtype=np.float64),
+                            np.asarray(bk_c.U, dtype=np.float64),
+                            np.asarray(bk_c.V, dtype=np.float64),
+                        ),
+                    }
+
+        if cur in draw_save_steps:
+            th_c = unwhiten(state.bank, prior)
+            saved_a.append(np.asarray(th_c.a, dtype=np.float32))
+            saved_b.append(np.asarray(th_c.b, dtype=np.float32))
+            saved_U.append(np.asarray(th_c.U, dtype=np.float32))
+            saved_V.append(np.asarray(th_c.V, dtype=np.float32))
+            saved_iter.append(np.full((N,), cur, dtype=np.int64))
+            saved_pid.append(np.arange(N, dtype=np.int64))
         if t_ramp < cur <= t_metric:
             m1a_acc += np.asarray(m1a); m2a_acc += np.asarray(m2a)
             m1b_acc += np.asarray(m1b); m2b_acc += np.asarray(m2b)
@@ -2691,11 +2930,27 @@ def run_movielens_efp_bipartite_inf_ghmc(
     )
     out = {
         "method": label, "likelihood": config.likelihood, "rank": D, "N": N, "T": T,
+        "n_inner": int(config.n_inner),
         "lam_over_n": lam_target, "gain": (gain_c, gain_beta, gain_b),
+        "t_ramp": int(t_ramp), "t_adapt": int(t_adapt),
         "val_nll": val_nll, "test_nll": test_nll,
         "acc_u_tail": float(np.mean(tail_apu)), "acc_v_tail": float(np.mean(tail_apv)),
         "drift_dl": drift_dl, "min_z_bar": float(z_bar.min()), "n_floored_zbar": n_floored,
-        "wall_seconds": float(wall), "z_bar": z_bar, "z_final": z_final,
+        "wall_seconds": float(wall), "gpu_wall_seconds": float(gpu_wall_cum), "jit_seconds": jit_seconds,
+        "z_bar": z_bar, "z_final": z_final,
+        "online_trace": tracker.rows if (tracker is not None and config.record_online_trace) else None,
+        "checkpoints": checkpoints_out if has_ckpts else None,
+        "saved_draws": (
+            {
+                "a": np.concatenate(saved_a, axis=0),
+                "b": np.concatenate(saved_b, axis=0),
+                "U": np.concatenate(saved_U, axis=0),
+                "V": np.concatenate(saved_V, axis=0),
+                "iter_id": np.concatenate(saved_iter, axis=0),
+                "particle_id": np.concatenate(saved_pid, axis=0),
+            }
+            if (n_save_draws > 0 and saved_a) else None
+        ),
         "final_bank": (
             np.asarray(bk_th.a, dtype=np.float64), np.asarray(bk_th.b, dtype=np.float64),
             np.asarray(bk_th.U, dtype=np.float64), np.asarray(bk_th.V, dtype=np.float64),
@@ -2704,6 +2959,17 @@ def run_movielens_efp_bipartite_inf_ghmc(
     if config.likelihood == "ordinal":
         out["P_val"] = pv1
         out["P_test"] = pt1
+        if tracker is not None:
+            pv_sh, pt_sh = tracker.get_short_preds()
+            pv_ls, pt_ls = tracker.get_last_preds()
+            out["P_val_short"] = pv_sh
+            out["P_test_short"] = pt_sh
+            out["P_val_last"] = pv_ls
+            out["P_test_last"] = pt_ls
+        else:
+            pvl, ptl = _eval_bank_preds_ghmc(state.bank)
+            out["P_val_last"] = np.asarray(pvl, dtype=np.float64)
+            out["P_test_last"] = np.asarray(ptl, dtype=np.float64)
     else:
         out["p_dens_val"] = pv1; out["cdf_pit_val"] = pv2
         out["p_dens_test"] = pt1; out["cdf_pit_test"] = pt2

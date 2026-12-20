@@ -24,10 +24,11 @@ roll-call-specific coordinate-block Grid-IMH moves:
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Dict, Literal, NamedTuple, Optional, Tuple
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Tuple
 
 import pro_efp.config  # noqa: F401
 import jax
@@ -303,6 +304,11 @@ class RollcallPTEFPConfig:
     lam_ramp_start: float = 0.20        # Spec Sec. 3: ramp 0.2 -> 1.0 over first 10%
     lam_ramp_frac: float = 0.10
     adapt_frac: float = 0.40            # Phase B ends at 0.40 T, strictly frozen thereafter
+    t_ramp_steps: Optional[int] = None  # optional explicit ramp steps (overrides lam_ramp_frac)
+    t_adapt_steps: Optional[int] = None # optional explicit adapt end steps (overrides adapt_frac)
+    short_window: int = 500             # trailing short-window ensemble steps
+    checkpoint_steps: Tuple[int, ...] = ()  # optional checkpoints (e.g. (30_000, 60_000, 120_000))
+    n_save_tail_draws: int = 0          # if >0, save thinned cold-rung draws over [2T/3, T)
     z_floor: float = 1e-3
     z0_floor: float = 0.05
     gain_c: float = 2.0                 # gamma_t = min(1, gain_c / (t + gain_b)^gain_beta)
@@ -354,10 +360,20 @@ def run_rollcall_pt_efp_ghmc(
     prior_std = jnp.asarray(prior_std_np, dtype=jnp.float64)
     d_j = jnp.asarray(np.maximum(np.asarray(d_precond, dtype=np.float64), 0.0), dtype=jnp.float64)
 
-    t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
-    t_adapt = min(t_adapt, ((2 * T) // 3 // chunk_size) * chunk_size)
+    if config.t_ramp_steps is not None:
+        t_ramp = max(chunk_size, (int(config.t_ramp_steps) // chunk_size) * chunk_size)
+    else:
+        t_ramp = max(chunk_size, int(round(float(config.lam_ramp_frac) * T) // chunk_size) * chunk_size)
+    if config.t_adapt_steps is not None:
+        t_adapt = max(t_ramp + chunk_size, (int(config.t_adapt_steps) // chunk_size) * chunk_size)
+    else:
+        t_adapt = max(t_ramp + chunk_size, int(round(float(config.adapt_frac) * T) // chunk_size) * chunk_size)
+    t_adapt = min(t_adapt, max(t_ramp + chunk_size, ((2 * T) // 3 // chunk_size) * chunk_size))
     tail_start = (2 * T) // 3
+    short_start = max(0, T - int(config.short_window))
+    ckpt_steps = tuple(sorted(set(int(c) for c in config.checkpoint_steps if 0 < int(c) <= T and int(c) % chunk_size == 0)))
+    has_ckpts = len(ckpt_steps) > 0
+    save_tail_n = max(0, int(config.n_save_tail_draws))
 
     key = jr.key(620_000 + int(config.seed) * 37 + L_lad * 11 + R * 3)
     key, k_z0, k_init, k_p = jr.split(key, 4)
@@ -474,14 +490,20 @@ def run_rollcall_pt_efp_ghmc(
         pi_test_tail_sum: jnp.ndarray  # (n_test,)
         lse_yea_tail: jnp.ndarray      # (n_test,)
         lse_nay_tail: jnp.ndarray      # (n_test,)
+        pi_test_short_sum: jnp.ndarray # (n_test,)
+        lse_yea_short: jnp.ndarray     # (n_test,)
+        lse_nay_short: jnp.ndarray     # (n_test,)
         tail_count: jnp.ndarray        # int64
+        short_count: jnp.ndarray       # int64
         step_t: jnp.ndarray            # int64
+
+    need_chunk_preds = bool(record_online_trace or has_ckpts)
 
     @jax.jit
     def run_chunk(carry0: _PTCarry, taus_j: jnp.ndarray, om_mat: jnp.ndarray, rng_key: jax.Array):
         def body(carry_in, local_idx: jnp.ndarray):
-            if record_online_trace:
-                st, lpt_acc = carry_in
+            if need_chunk_preds:
+                st, lpt_acc, pi_acc, lpy_acc, lpn_acc, z_ch_sum = carry_in
             else:
                 st = carry_in
             t = st.step_t
@@ -519,6 +541,7 @@ def run_rollcall_pt_efp_ghmc(
 
             t_next = t + jnp.int64(1)
             in_tail = t_next > tail_start
+            in_short = t_next > short_start
             rt_inc = jnp.sum(jnp.where(flag_n[:, R - 1] == 0, jnp.int64(1), jnp.int64(0)))
             rt_tail_n = st.rt_tail + jnp.where(in_tail, rt_inc, jnp.int64(0))
             flag_n = flag_n.at[:, 0].set(jnp.int32(0)).at[:, R - 1].set(jnp.int32(1))
@@ -535,7 +558,7 @@ def run_rollcall_pt_efp_ghmc(
             le_cand = jnp.clip(st.log_eps + eta * (acc_r - target_acc), math.log(1e-4), math.log(2.5))
             le_n = jnp.where(t < t_adapt, le_cand, st.log_eps)
 
-            # Online cold-rung test predictions over frozen tail [2T/3, T)
+            # Online cold-rung test predictions over frozen tail [2T/3, T) and short window
             th_cold = z_cold * prior_std[None, :]
             xc, bc, ac = unpack_theta_jnp(th_cold, I, J)
             m_te = xc[:, te_i] * bc[:, te_j] - ac[:, te_j]
@@ -554,29 +577,54 @@ def run_rollcall_pt_efp_ghmc(
                 pi_test_tail_sum=st.pi_test_tail_sum + jnp.where(in_tail, pi_te, 0.0),
                 lse_yea_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_yea_tail, lse_y), st.lse_yea_tail),
                 lse_nay_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_nay_tail, lse_n), st.lse_nay_tail),
+                pi_test_short_sum=st.pi_test_short_sum + jnp.where(in_short, pi_te, 0.0),
+                lse_yea_short=jnp.where(in_short, jnp.logaddexp(st.lse_yea_short, lse_y), st.lse_yea_short),
+                lse_nay_short=jnp.where(in_short, jnp.logaddexp(st.lse_nay_short, lse_n), st.lse_nay_short),
                 tail_count=st.tail_count + jnp.where(in_tail, jnp.int64(1), jnp.int64(0)),
+                short_count=st.short_count + jnp.where(in_short, jnp.int64(1), jnp.int64(0)),
                 step_t=t_next,
             )
             sw_mean_pair = jnp.mean(sw_prob, axis=0)
             s1_r = jnp.mean(zeta_n, axis=0)         # (R, dim)
             s2_r = jnp.mean(zeta_n * zeta_n, axis=0)
-            if record_online_trace:
+            aux = (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r, th_cold[0].astype(jnp.float32)) if save_tail_n > 0 else (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r)
+            if need_chunk_preds:
                 lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
-                return (st_n, lpt_acc_n), (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r)
-            return st_n, (acc_r[R - 1], sw_mean_pair, active.astype(jnp.float64), s1_r, s2_r)
+                pi_acc_n = pi_acc + pi_te
+                lpy_acc_n = jnp.logaddexp(lpy_acc, lse_y)
+                lpn_acc_n = jnp.logaddexp(lpn_acc, lse_n)
+                z_ch_n = z_ch_sum + (z_next if has_ckpts else 0.0)
+                return (st_n, lpt_acc_n, pi_acc_n, lpy_acc_n, lpn_acc_n, z_ch_n), aux
+            return st_n, aux
 
-        if record_online_trace:
+        if need_chunk_preds:
             lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
-            (st_f, lpt_acc_f), (acc_c_h, sw_h, act_h, s1_h, s2_h) = jax.lax.scan(
-                body, (carry0, lpt_init_acc), jnp.arange(chunk_size, dtype=jnp.int64)
+            pi_init_acc = jnp.zeros((ds.n_test,), dtype=jnp.float64)
+            lpy_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            lpn_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
+            z_ch_init = jnp.zeros((I, J), dtype=jnp.float64) if has_ckpts else jnp.float64(0.0)
+            (st_f, lpt_acc_f, pi_acc_f, lpy_acc_f, lpn_acc_f, z_ch_f), outs = jax.lax.scan(
+                body,
+                (carry0, lpt_init_acc, pi_init_acc, lpy_init_acc, lpn_init_acc, z_ch_init),
+                jnp.arange(chunk_size, dtype=jnp.int64),
             )
+            acc_c_h, sw_h, act_h, s1_h, s2_h = outs[0], outs[1], outs[2], outs[3], outs[4]
             sw_num = jnp.sum(sw_h * act_h, axis=0)
             sw_den = jnp.sum(act_h, axis=0)
-            lpt_ch = lpt_acc_f - math.log(float(chunk_size))
-            return st_f, jnp.mean(acc_c_h), sw_num, sw_den, jnp.mean(s1_h, axis=0), jnp.mean(s2_h, axis=0), lpt_ch
-        st_f, (acc_c_h, sw_h, act_h, s1_h, s2_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size, dtype=jnp.int64))
+            log_cs = math.log(float(chunk_size))
+            lpt_ch = lpt_acc_f - log_cs
+            pi_ch = pi_acc_f / float(chunk_size)
+            lpy_ch = lpy_acc_f - log_cs
+            lpn_ch = lpn_acc_f - log_cs
+            z_ch_mean = z_ch_f / float(chunk_size)
+            th_ch = outs[5] if save_tail_n > 0 else jnp.zeros((1,), dtype=jnp.float32)
+            return st_f, jnp.mean(acc_c_h), sw_num, sw_den, jnp.mean(s1_h, axis=0), jnp.mean(s2_h, axis=0), lpt_ch, pi_ch, lpy_ch, lpn_ch, z_ch_mean, th_ch
+        st_f, outs = jax.lax.scan(body, carry0, jnp.arange(chunk_size, dtype=jnp.int64))
+        acc_c_h, sw_h, act_h, s1_h, s2_h = outs[0], outs[1], outs[2], outs[3], outs[4]
         sw_num = jnp.sum(sw_h * act_h, axis=0)
         sw_den = jnp.sum(act_h, axis=0)
+        if save_tail_n > 0:
+            return st_f, jnp.mean(acc_c_h), sw_num, sw_den, jnp.mean(s1_h, axis=0), jnp.mean(s2_h, axis=0), outs[5]
         return st_f, jnp.mean(acc_c_h), sw_num, sw_den, jnp.mean(s1_h, axis=0), jnp.mean(s2_h, axis=0)
 
     state = _PTCarry(
@@ -590,7 +638,11 @@ def run_rollcall_pt_efp_ghmc(
         pi_test_tail_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
         lse_yea_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         lse_nay_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        pi_test_short_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
+        lse_yea_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        lse_nay_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         tail_count=jnp.int64(0),
+        short_count=jnp.int64(0),
         step_t=jnp.int64(0),
     )
 
@@ -621,14 +673,35 @@ def run_rollcall_pt_efp_ghmc(
     tail_accs = []
     acc_win = []
     history = []
-    lpt_blocks, wall_blocks = [], []
+    lpt_blocks: List[np.ndarray] = []
+    pi_blocks: List[np.ndarray] = []
+    wall_blocks: List[float] = []
+    tail_draws_buf: List[np.ndarray] = []
+    tail_draw_stride = max(1, (T - tail_start) // max(1, save_tail_n)) if save_tail_n > 0 else 0
     gpu_wall_cum = 0.0
     lpt_init_np = None
+    pi_init_np = None
 
-    if record_online_trace:
+    # CPU-side per-checkpoint [2c/3, c) accumulators + short-window ring buffer (zero GPU overhead)
+    ckpt_accs: Dict[int, Dict[str, Any]] = {}
+    checkpoints_out: Dict[int, Dict[str, Any]] = {}
+    for c_st in ckpt_steps:
+        ckpt_accs[c_st] = {
+            "start": (2 * c_st) // 3,
+            "z_sum": np.zeros((I, J), dtype=np.float64),
+            "pi_sum": np.zeros((ds.n_test,), dtype=np.float64),
+            "lpy": np.full((ds.n_test,), -np.inf, dtype=np.float64),
+            "lpn": np.full((ds.n_test,), -np.inf, dtype=np.float64),
+            "cnt": 0,
+        }
+    short_buf_len = max(1, int(config.short_window) // chunk_size)
+    short_ring: deque = deque(maxlen=short_buf_len)
+
+    if need_chunk_preds:
         th0_cold = zeta0[:, R - 1, :] * prior_std[None, :]
         xi0, bi0, ai0 = unpack_theta_jnp(th0_cold, I, J)
         m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        pi_init_np = np.asarray(jnp.mean(jax.scipy.special.ndtr(m_te0), axis=0), dtype=np.float64)
         lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
         lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
         lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
@@ -636,19 +709,92 @@ def run_rollcall_pt_efp_ghmc(
     else:
         compiled_chunk = run_chunk
 
-    for _ in range(n_chunks):
+    for ch_i in range(n_chunks):
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
-        if record_online_trace:
-            state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j, lpt_ch_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+        if need_chunk_preds:
+            state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j, lpt_ch_j, pi_ch_j, lpy_ch_j, lpn_ch_j, z_ch_j, th_ch_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
             jax.block_until_ready(lpt_ch_j)
             gpu_wall_cum += time.perf_counter() - t_c0
-            lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
-            wall_blocks.append(float(gpu_wall_cum))
+            lpt_ch_np = np.asarray(lpt_ch_j, dtype=np.float64)
+            pi_ch_np = np.asarray(pi_ch_j, dtype=np.float64)
+            if record_online_trace:
+                lpt_blocks.append(lpt_ch_np)
+                pi_blocks.append(pi_ch_np)
+                wall_blocks.append(float(gpu_wall_cum))
+            if has_ckpts:
+                lpy_ch_np = np.asarray(lpy_ch_j, dtype=np.float64)
+                lpn_ch_np = np.asarray(lpn_ch_j, dtype=np.float64)
+                z_ch_np = np.asarray(z_ch_j, dtype=np.float64)
+                short_ring.append((pi_ch_np, lpy_ch_np, lpn_ch_np))
         else:
-            state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+            if save_tail_n > 0:
+                state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j, th_ch_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+            else:
+                state, acc_c_j, sw_num_j, sw_den_j, s1_j, s2_j = compiled_chunk(state, taus_j, omega_mat, k_ch)
+                th_ch_j = None
             jax.block_until_ready(acc_c_j)
         cur_step = int(state.step_t)
+        if save_tail_n > 0 and th_ch_j is not None and cur_step > tail_start:
+            g_steps = ch_i * chunk_size + np.arange(1, chunk_size + 1)
+            rel = g_steps - tail_start - 1
+            keep_m = (g_steps > tail_start) & ((rel % tail_draw_stride) == 0)
+            if np.any(keep_m):
+                tail_draws_buf.append(np.asarray(th_ch_j, dtype=np.float32)[keep_m])
+        if has_ckpts:
+            for c_st, ca in ckpt_accs.items():
+                if ca["start"] < cur_step <= c_st:
+                    ca["z_sum"] += z_ch_np
+                    ca["pi_sum"] += pi_ch_np
+                    ca["lpy"] = np.logaddexp(ca["lpy"], lpy_ch_np)
+                    ca["lpn"] = np.logaddexp(ca["lpn"], lpn_ch_np)
+                    ca["cnt"] += 1
+                if cur_step == c_st and ca["cnt"] > 0:
+                    cnt_c = float(ca["cnt"])
+                    log_cnt_c = math.log(cnt_c)
+                    zb_c = (ca["z_sum"] / cnt_c)[ds.train_i, ds.train_j]
+                    zf_c = np.asarray(state.z_mat, dtype=np.float64)[ds.train_i, ds.train_j]
+                    b_pi_c = ca["pi_sum"] / cnt_c
+                    b_lpy_c = ca["lpy"] - log_cnt_c
+                    b_lpn_c = ca["lpn"] - log_cnt_c
+                    b_lpt_c = np.where(ds.test_y == 1, b_lpy_c, b_lpn_c)
+                    # Short-window ensemble at checkpoint
+                    sh_n = float(len(short_ring))
+                    sh_pi_c = np.mean([r[0] for r in short_ring], axis=0)
+                    sh_lpy_c = np.logaddexp.reduce([r[1] for r in short_ring]) - math.log(sh_n)
+                    sh_lpn_c = np.logaddexp.reduce([r[2] for r in short_ring]) - math.log(sh_n)
+                    sh_lpt_c = np.where(ds.test_y == 1, sh_lpy_c, sh_lpn_c)
+                    # Snapshot at checkpoint
+                    fb_c = np.asarray(state.zeta[:, R - 1, :] * prior_std[None, :], dtype=np.float64)
+                    fx_c, fbt_c, fa_c = fb_c[:, :I], fb_c[:, I : I + J], fb_c[:, I + J :]
+                    m_sc = fx_c[:, ds.test_i] * fbt_c[:, ds.test_j] - fa_c[:, ds.test_j]
+                    sn_pi_c = np.asarray(jnp.mean(jax.scipy.special.ndtr(jnp.asarray(m_sc)), axis=0), dtype=np.float64)
+                    sn_lpy_c = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(jnp.asarray(m_sc)), axis=0) - log_N, dtype=np.float64)
+                    sn_lpn_c = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-jnp.asarray(m_sc)), axis=0) - log_N, dtype=np.float64)
+                    sn_lpt_c = np.where(ds.test_y == 1, sn_lpy_c, sn_lpn_c)
+                    checkpoints_out[c_st] = {
+                        "step": c_st,
+                        "gpu_wall_seconds": float(gpu_wall_cum),
+                        "wall_seconds": float(time.perf_counter() - t0),
+                        "z_bar_obs": zb_c,
+                        "log_z_bar_obs": np.log(np.maximum(zb_c, 1e-300)),
+                        "z_final_obs": zf_c,
+                        "log_z_final_obs": np.log(np.maximum(zf_c, 1e-300)),
+                        "drift_DL": float(bregman_d_l(zf_c, zb_c)),
+                        "bank_pi_hat_test": b_pi_c,
+                        "bank_log_pi_yea_test": b_lpy_c,
+                        "bank_log_pi_nay_test": b_lpn_c,
+                        "bank_log_p_true_test": b_lpt_c,
+                        "short_pi_hat_test": sh_pi_c,
+                        "short_log_pi_yea_test": sh_lpy_c,
+                        "short_log_pi_nay_test": sh_lpn_c,
+                        "short_log_p_true_test": sh_lpt_c,
+                        "snap_pi_hat_test": sn_pi_c,
+                        "snap_log_pi_yea_test": sn_lpy_c,
+                        "snap_log_pi_nay_test": sn_lpn_c,
+                        "snap_log_p_true_test": sn_lpt_c,
+                        "final_bank": fb_c,
+                    }
         acc_c_f = float(acc_c_j)
         sw_num_np = np.asarray(sw_num_j, dtype=np.float64)
         sw_den_np = np.asarray(sw_den_j, dtype=np.float64)
@@ -728,6 +874,13 @@ def run_rollcall_pt_efp_ghmc(
     bank_lpn = np.asarray(state.lse_nay_tail, dtype=np.float64) - log_tail
     bank_lpt = np.where(ds.test_y == 1, bank_lpy, bank_lpn)
 
+    short_cnt = int(state.short_count)
+    log_short = math.log(float(max(short_cnt, 1)))
+    short_pi = np.asarray(state.pi_test_short_sum, dtype=np.float64) / float(max(short_cnt, 1))
+    short_lpy = np.asarray(state.lse_yea_short, dtype=np.float64) - log_short
+    short_lpn = np.asarray(state.lse_nay_short, dtype=np.float64) - log_short
+    short_lpt = np.where(ds.test_y == 1, short_lpy, short_lpn)
+
     final_bank_np = np.asarray(state.zeta[:, R - 1, :] * prior_std[None, :], dtype=np.float64)
     fx, fb, fa = final_bank_np[:, :I], final_bank_np[:, I : I + J], final_bank_np[:, I + J :]
     m_snap = fx[:, ds.test_i] * fb[:, ds.test_j] - fa[:, ds.test_j]
@@ -736,7 +889,7 @@ def run_rollcall_pt_efp_ghmc(
     snap_lpn = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-jnp.asarray(m_snap)), axis=0) - log_N, dtype=np.float64)
     snap_lpt = np.where(ds.test_y == 1, snap_lpy, snap_lpn)
 
-    return {
+    out_dict: Dict[str, Any] = {
         "variant": "pt_efp_ghmc",
         "N": L_lad,
         "R": R,
@@ -753,6 +906,8 @@ def run_rollcall_pt_efp_ghmc(
         "gain_c": gain_c,
         "gain_beta": gain_beta,
         "gain_b": gain_b,
+        "t_ramp": int(t_ramp),
+        "t_adapt": int(t_adapt),
         "step_size_cold_frozen": float(jnp.exp(state.log_eps[-1])),
         "step_size_hot_frozen": float(jnp.exp(state.log_eps[1])),
         "acc_cold_tail": float(np.mean(tail_accs)) if tail_accs else 0.0,
@@ -767,12 +922,13 @@ def run_rollcall_pt_efp_ghmc(
         "drift_DL": float(drift_dl),
         "grad_evals": int(L_lad * (R - (1 if exact_prior_r0 else 0)) * T * n_in * (l_lf + 1)),
         "wall_seconds": float(wall),
-        "gpu_wall_seconds": float(gpu_wall_cum) if record_online_trace else float(wall),
+        "gpu_wall_seconds": float(gpu_wall_cum) if need_chunk_preds else float(wall),
         "history": history,
         "online_trace": (
             build_rollcall_online_trace(
                 lpt_blocks, wall_blocks, chunk_size=chunk_size,
                 window_mode="last_third", log_p_true_init=lpt_init_np,
+                pi_blocks=pi_blocks, pi_init=pi_init_np, y_test=ds.test_y,
             )
             if record_online_trace else None
         ),
@@ -784,12 +940,24 @@ def run_rollcall_pt_efp_ghmc(
         "bank_log_pi_yea_test": bank_lpy,
         "bank_log_pi_nay_test": bank_lpn,
         "bank_log_p_true_test": bank_lpt,
+        "short_pi_hat_test": short_pi,
+        "short_log_pi_yea_test": short_lpy,
+        "short_log_pi_nay_test": short_lpn,
+        "short_log_p_true_test": short_lpt,
         "snap_pi_hat_test": snap_pi,
         "snap_log_pi_yea_test": snap_lpy,
         "snap_log_pi_nay_test": snap_lpn,
         "snap_log_p_true_test": snap_lpt,
         "final_bank": final_bank_np,
     }
+    if has_ckpts:
+        out_dict["checkpoints"] = checkpoints_out
+    if save_tail_n > 0 and tail_draws_buf:
+        th_tail = np.concatenate(tail_draws_buf, axis=0)[:save_tail_n]
+        out_dict["tail_x_draws"] = th_tail[:, :I]
+        out_dict["tail_beta_draws"] = th_tail[:, I : I + J]
+        out_dict["tail_alpha_draws"] = th_tail[:, I + J :]
+    return out_dict
 
 
 # ---------------------------------------------------------------------------

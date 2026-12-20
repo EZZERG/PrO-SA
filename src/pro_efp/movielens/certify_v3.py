@@ -2845,6 +2845,7 @@ class SMCv3Config:
     fast_f32_grad: bool = True
     particle_chunk: int = 8
     max_stages: int = 1000
+    n_save_draws: int = 0            # if >0, save >=n_save_draws thinned unwhitened cold draws across pops
     seed: int = 0
 
 
@@ -3180,6 +3181,17 @@ def certify_movielens_smc(
         phi_keep = None if len(z_list) > 1 else ph
         return z_list, psi_pool, l0_pool, lpk_pool, zm, ph, phi_keep, leu_c, lev_c, key_in
 
+    saved_a: List[np.ndarray] = []
+    saved_b: List[np.ndarray] = []
+    saved_U: List[np.ndarray] = []
+    saved_V: List[np.ndarray] = []
+    n_save_tot = max(0, int(config.n_save_draws))
+    snaps_per_pop_save = max(1, math.ceil(n_save_tot / max(1, L_pop * M))) if n_save_tot > 0 else 0
+    draw_keep_indices = (
+        set(np.linspace(0, config.n_keep_cold - 1, min(snaps_per_pop_save, config.n_keep_cold), dtype=int).tolist())
+        if n_save_tot > 0 else set()
+    )
+
     for pop_l in range(L_pop):
         t_pop = time.perf_counter()
         rng_np = np.random.default_rng(970_000 + int(config.seed) * 1009 + pop_l * 37)
@@ -3310,6 +3322,12 @@ def certify_movielens_smc(
                 pv_acc_l += np.asarray(pvc, dtype=np.float64)
                 pt_acc_l += np.asarray(ptc, dtype=np.float64)
                 pcnt_l += 1
+            if n_save_tot > 0 and (ki in draw_keep_indices):
+                th_m = unwhiten(zeta_m, prior)
+                saved_a.append(np.asarray(th_m.a, dtype=np.float32))
+                saved_b.append(np.asarray(th_m.b, dtype=np.float32))
+                saved_U.append(np.asarray(th_m.U, dtype=np.float32))
+                saved_V.append(np.asarray(th_m.V, dtype=np.float32))
             if capture_rev and ki >= config.n_keep_cold - n_rev_keep:
                 rev_z_l.append(zeta_m)
                 rev_ps_l.append(np.asarray(psi_m, dtype=np.float64))
@@ -3586,8 +3604,17 @@ def certify_movielens_smc(
         n_probe=n_pr, n_surprise=n_su, arch="smc_v3", label=label, wall_seconds=wall, extra=extra,
     )
     res["mu_z_weighted"] = mu_zw
+    res["P_val_z_weighted"] = pv_zw
+    res["P_test_z_weighted"] = pt_zw
     res["primal_obj_per_lambda"] = float(dual_obj_per_lam + res["gap_jk"])
     res["primal_obj_z_weighted_per_lambda"] = float(dual_obj_per_lam + gap_zw)
+    if n_save_tot > 0 and saved_a:
+        res["saved_draws"] = {
+            "a": np.concatenate(saved_a, axis=0),
+            "b": np.concatenate(saved_b, axis=0),
+            "U": np.concatenate(saved_U, axis=0),
+            "V": np.concatenate(saved_V, axis=0),
+        }
     print(
         f"[{label}] DONE | cert_no_dag={res['certified_no_dagger']} | Rhat_lq={res['rhat_logq']:.4f} (ESS={res['ess_logq']:.0f}) "
         f"maxR32={res['max_rhat_probe32']:.4f} sd_logZ={sd_logZ:.3f} ESS_Z={ess_Z:.2f}/{L_na} | "

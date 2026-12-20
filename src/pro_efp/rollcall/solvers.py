@@ -587,7 +587,7 @@ def _run_mfld_once(
             jnp.max(jnp.abs(bank_next.x)),
             jnp.maximum(jnp.max(jnp.abs(bank_next.beta)), jnp.max(jnp.abs(bank_next.alpha))),
         )
-        out_aux = (max_abs, jnp.where(te_y_mask, lse_y - log_N, lse_n - log_N)) if record_online_trace else max_abs
+        out_aux = (max_abs, jnp.where(te_y_mask, lse_y - log_N, lse_n - log_N), p_te_sum / float(N)) if record_online_trace else max_abs
         return (
             _MFLDCarry(
                 bank=bank_next,
@@ -606,14 +606,18 @@ def _run_mfld_once(
     def run_chunk(carry0: _MFLDCarry, rng_key: jax.Array):
         if record_online_trace:
             def body_tr(carry_in, idx):
-                st, lpt_acc = carry_in
-                st_n, (ma, lpt_step) = _one_mfld_step(st, jr.fold_in(rng_key, idx))
-                return (st_n, jnp.logaddexp(lpt_acc, lpt_step)), ma
+                st, lpt_acc, pi_acc = carry_in
+                st_n, (ma, lpt_step, pi_step) = _one_mfld_step(st, jr.fold_in(rng_key, idx))
+                return (st_n, jnp.logaddexp(lpt_acc, lpt_step), pi_acc + pi_step), ma
 
             lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
-            (st_f, lpt_acc_f), max_abs_hist = jax.lax.scan(body_tr, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            pi_init_acc = jnp.zeros((ds.n_test,), dtype=jnp.float64)
+            (st_f, lpt_acc_f, pi_acc_f), max_abs_hist = jax.lax.scan(
+                body_tr, (carry0, lpt_init_acc, pi_init_acc), jnp.arange(chunk_size)
+            )
             lpt_ch = lpt_acc_f - math.log(float(chunk_size))
-            return st_f, jnp.max(max_abs_hist), lpt_ch
+            pi_ch = pi_acc_f / float(chunk_size)
+            return st_f, jnp.max(max_abs_hist), lpt_ch, pi_ch
         def body(st, idx):
             return _one_mfld_step(st, jr.fold_in(rng_key, idx))
         st_f, max_abs_hist = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
@@ -634,12 +638,14 @@ def _run_mfld_once(
     history = []
     diverged = False
     n_chunks = T // chunk_size
-    lpt_blocks, wall_blocks = [], []
+    lpt_blocks, pi_blocks, wall_blocks = [], [], []
     gpu_wall_cum = 0.0
     lpt_init_np = None
+    pi_init_np = None
 
     if record_online_trace:
         m_te0 = init_bank.x[:, te_i] * init_bank.beta[:, te_j] - init_bank.alpha[:, te_j]
+        pi_init_np = np.asarray(jnp.mean(jax.scipy.special.ndtr(m_te0), axis=0), dtype=np.float64)
         lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
         lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
         lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
@@ -651,10 +657,11 @@ def _run_mfld_once(
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
         if record_online_trace:
-            state, max_abs_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            state, max_abs_j, lpt_ch_j, pi_ch_j = compiled_chunk(state, k_ch)
             jax.block_until_ready(lpt_ch_j)
             gpu_wall_cum += time.perf_counter() - t_c0
             lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            pi_blocks.append(np.asarray(pi_ch_j, dtype=np.float64))
             wall_blocks.append(float(gpu_wall_cum))
         else:
             state, max_abs_j = compiled_chunk(state, k_ch)
@@ -707,6 +714,15 @@ def _run_mfld_once(
     log_pi_nay_test = np.asarray(state.lse_nay_test, dtype=np.float64) - log_half
     log_p_true_test = np.where(ds.test_y == 1, log_pi_yea_test, log_pi_nay_test)
 
+    xf_m = np.asarray(state.bank.x, dtype=np.float64)
+    bf_m = np.asarray(state.bank.beta, dtype=np.float64)
+    af_m = np.asarray(state.bank.alpha, dtype=np.float64)
+    m_snap_m = xf_m[:, ds.test_i] * bf_m[:, ds.test_j] - af_m[:, ds.test_j]
+    snap_pi_test = np.asarray(jnp.mean(jax.scipy.special.ndtr(jnp.asarray(m_snap_m)), axis=0), dtype=np.float64)
+    snap_lpy_test = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(jnp.asarray(m_snap_m)), axis=0) - log_N, dtype=np.float64)
+    snap_lpn_test = np.asarray(jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-jnp.asarray(m_snap_m)), axis=0) - log_N, dtype=np.float64)
+    snap_lpt_test = np.where(ds.test_y == 1, snap_lpy_test, snap_lpn_test)
+
     return {
         "diverged": False,
         "method": f"MFLD (N={N})",
@@ -722,11 +738,15 @@ def _run_mfld_once(
         "log_pi_yea_test": log_pi_yea_test,
         "log_pi_nay_test": log_pi_nay_test,
         "log_p_true_test": log_p_true_test,
+        "snap_pi_hat_test": snap_pi_test,
+        "snap_log_pi_yea_test": snap_lpy_test,
+        "snap_log_pi_nay_test": snap_lpn_test,
+        "snap_log_p_true_test": snap_lpt_test,
         "test_acc": float(np.mean((pi_hat_test >= 0.5) == (ds.test_y == 1))),
         "final_bank": {
-            "x": np.asarray(state.bank.x, dtype=np.float64),
-            "beta": np.asarray(state.bank.beta, dtype=np.float64),
-            "alpha": np.asarray(state.bank.alpha, dtype=np.float64),
+            "x": xf_m,
+            "beta": bf_m,
+            "alpha": af_m,
         },
         "history": history,
         "wall_seconds": float(wall_seconds),
@@ -735,6 +755,7 @@ def _run_mfld_once(
             build_rollcall_online_trace(
                 lpt_blocks, wall_blocks, chunk_size=chunk_size,
                 window_mode="second_half", log_p_true_init=lpt_init_np,
+                pi_blocks=pi_blocks, pi_init=pi_init_np, y_test=ds.test_y,
             )
             if record_online_trace else None
         ),

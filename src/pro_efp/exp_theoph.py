@@ -130,10 +130,11 @@ def get_batched_mc2026_runner_theoph(
     N: int,
     T: int,
     joint_da: bool | None = None,
+    warmup_iters: int = 1000,
 ):
     """Return cached vmap-over-seeds JIT function for 2026-HMC-MEADS on Theta^N (L_f = 10)."""
     use_joint_da = (N >= 64) if joint_da is None else bool(joint_da)
-    key = (id(model), N, T, "hmc_meads", use_joint_da)
+    key = (id(model), N, T, "hmc_meads", use_joint_da, int(warmup_iters))
     if key in _VMAP_MC2026_CACHE_THEOPH:
         return _VMAP_MC2026_CACHE_THEOPH[key]
     scan_fn = make_mc2026_scan_fn(
@@ -143,6 +144,7 @@ def get_batched_mc2026_runner_theoph(
         sampler_type="hmc_meads",
         alpha=1,
         hmc_L_f=10,
+        warmup_iters=int(warmup_iters),
         with_single_jump=False,
         joint_da=use_joint_da,
         target_accept=0.75,

@@ -463,6 +463,7 @@ class PSMCMCBlockConfig:
     target_accept: float = 0.80
     adapt_frac: float = 0.25        # Welford metric + RM step size over first 25%, frozen thereafter
     tail_frac: float = 1.0 / 3.0    # last-third averaging (matches Block-EFP!)
+    short_window: int = 500         # short-window ensemble steps (last 500 sweeps)
     item_prec: float = 1.0
     n_grid: int = 512
     grid_chunk: int = 64
@@ -479,7 +480,11 @@ class _PSCarry(NamedTuple):
     pi_test_tail_sum: jnp.ndarray  # (n_test,)
     lse_yea_tail: jnp.ndarray      # (n_test,)
     lse_nay_tail: jnp.ndarray      # (n_test,)
+    pi_test_short_sum: jnp.ndarray # (n_test,)
+    lse_yea_short: jnp.ndarray     # (n_test,)
+    lse_nay_short: jnp.ndarray     # (n_test,)
     tail_count: jnp.ndarray        # int64
+    short_count: jnp.ndarray       # int64
     sigma: jnp.ndarray             # (dim,)
     log_step: jnp.ndarray          # scalar
     log_step_avg_sum: jnp.ndarray
@@ -515,6 +520,7 @@ def run_ps_mcmc_block(
     m_upd_2 = int(0.70 * adapt_end)
     avg_start = int(0.75 * adapt_end)
     tail_start = int(round((1.0 - float(config.tail_frac)) * T))
+    short_start = max(0, T - int(config.short_window))
     log_N = math.log(float(N))
 
     s_mat = jnp.asarray(ds.s_train_mat, dtype=jnp.float64)
@@ -562,7 +568,7 @@ def run_ps_mcmc_block(
     def run_chunk(carry0: _PSCarry, rng_key: jax.Array):
         def body(carry_in, local_idx: jnp.ndarray):
             if record_online_trace:
-                st, lpt_acc = carry_in
+                st, lpt_acc, pi_acc = carry_in
             else:
                 st = carry_in
             t = st.step_t
@@ -669,9 +675,10 @@ def run_ps_mcmc_block(
             )
             log_step_n = jnp.where(is_freeze, log_step_frz, jnp.where(in_adapt, log_step_rm, st.log_step))
 
-            # Last-third accumulation for exported z_bar and exact log-space test predictions
+            # Last-third and short-window accumulation for exported z_bar and exact log-space test predictions
             t_next = t + jnp.int64(1)
             in_tail = t_next > tail_start
+            in_short = t_next > short_start
             xb, bb, ab = unpack_theta_jnp(bank_n, I, J)
             m_te = xb[:, te_i] * bb[:, te_j] - ab[:, te_j]
             pi_te = jnp.mean(jax.scipy.special.ndtr(m_te), axis=0)
@@ -686,7 +693,11 @@ def run_ps_mcmc_block(
                 pi_test_tail_sum=st.pi_test_tail_sum + jnp.where(in_tail, pi_te, 0.0),
                 lse_yea_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_yea_tail, lse_y), st.lse_yea_tail),
                 lse_nay_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_nay_tail, lse_n), st.lse_nay_tail),
+                pi_test_short_sum=st.pi_test_short_sum + jnp.where(in_short, pi_te, 0.0),
+                lse_yea_short=jnp.where(in_short, jnp.logaddexp(st.lse_yea_short, lse_y), st.lse_yea_short),
+                lse_nay_short=jnp.where(in_short, jnp.logaddexp(st.lse_nay_short, lse_n), st.lse_nay_short),
                 tail_count=st.tail_count + jnp.where(in_tail, jnp.int64(1), jnp.int64(0)),
+                short_count=st.short_count + jnp.where(in_short, jnp.int64(1), jnp.int64(0)),
                 sigma=sigma_n,
                 log_step=log_step_n,
                 log_step_avg_sum=avg_sum_n,
@@ -698,17 +709,22 @@ def run_ps_mcmc_block(
             )
             if record_online_trace:
                 lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
-                return (st_n, lpt_acc_n), (mean_acc, is_hmc_step.astype(jnp.float64))
+                pi_acc_n = pi_acc + pi_te
+                return (st_n, lpt_acc_n, pi_acc_n), (mean_acc, is_hmc_step.astype(jnp.float64))
             return st_n, (mean_acc, is_hmc_step.astype(jnp.float64))
 
         if record_online_trace:
             lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
-            (st_f, lpt_acc_f), (acc_h, is_hmc_h) = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            pi_init_acc = jnp.zeros((ds.n_test,), dtype=jnp.float64)
+            (st_f, lpt_acc_f, pi_acc_f), (acc_h, is_hmc_h) = jax.lax.scan(
+                body, (carry0, lpt_init_acc, pi_init_acc), jnp.arange(chunk_size)
+            )
             hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
             blk_mask = 1.0 - is_hmc_h
             blk_acc = jnp.sum(acc_h * blk_mask) / jnp.maximum(jnp.sum(blk_mask), 1.0)
             lpt_ch = lpt_acc_f - math.log(float(chunk_size))
-            return st_f, hmc_acc, blk_acc, lpt_ch
+            pi_ch = pi_acc_f / float(chunk_size)
+            return st_f, hmc_acc, blk_acc, lpt_ch, pi_ch
         st_f, (acc_h, is_hmc_h) = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
         hmc_acc = jnp.sum(acc_h * is_hmc_h) / jnp.maximum(jnp.sum(is_hmc_h), 1.0)
         blk_mask = 1.0 - is_hmc_h
@@ -723,7 +739,11 @@ def run_ps_mcmc_block(
         pi_test_tail_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
         lse_yea_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         lse_nay_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        pi_test_short_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
+        lse_yea_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        lse_nay_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         tail_count=jnp.int64(0),
+        short_count=jnp.int64(0),
         sigma=sigma0,
         log_step=jnp.float64(math.log(0.15)),
         log_step_avg_sum=jnp.float64(0.0),
@@ -737,13 +757,15 @@ def run_ps_mcmc_block(
     key = jr.key(770_000 + int(config.seed) * 31 + N * 13)
     n_chunks = T // chunk_size
     hmc_win, blk_win, history = [], [], []
-    lpt_blocks, wall_blocks = [], []
+    lpt_blocks, pi_blocks, wall_blocks = [], [], []
     gpu_wall_cum = 0.0
     lpt_init_np = None
+    pi_init_np = None
 
     if record_online_trace:
         xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
         m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        pi_init_np = np.asarray(jnp.mean(jax.scipy.special.ndtr(m_te0), axis=0), dtype=np.float64)
         lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
         lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
         lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
@@ -755,10 +777,11 @@ def run_ps_mcmc_block(
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
         if record_online_trace:
-            state, hmc_a_j, blk_a_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            state, hmc_a_j, blk_a_j, lpt_ch_j, pi_ch_j = compiled_chunk(state, k_ch)
             jax.block_until_ready(lpt_ch_j)
             gpu_wall_cum += time.perf_counter() - t_c0
             lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            pi_blocks.append(np.asarray(pi_ch_j, dtype=np.float64))
             wall_blocks.append(float(gpu_wall_cum))
         else:
             state, hmc_a_j, blk_a_j = compiled_chunk(state, k_ch)
@@ -793,11 +816,20 @@ def run_ps_mcmc_block(
     z_bar_mat = np.asarray(state.z_tail_sum, dtype=np.float64) / float(tail_cnt)
     z_bar_obs = z_bar_mat[ds.train_i, ds.train_j]
     log_z_bar_obs = np.log(np.maximum(z_bar_obs, 1e-300))
+    z_final_obs = (np.asarray(state.S_all, dtype=np.float64) / float(N))[ds.train_i, ds.train_j]
+    log_z_final_obs = np.log(np.maximum(z_final_obs, 1e-300))
 
     bank_pi_test = np.asarray(state.pi_test_tail_sum, dtype=np.float64) / float(tail_cnt)
     bank_lpy_test = np.asarray(state.lse_yea_tail, dtype=np.float64) - log_tail
     bank_lpn_test = np.asarray(state.lse_nay_tail, dtype=np.float64) - log_tail
     bank_lpt_test = np.where(ds.test_y == 1, bank_lpy_test, bank_lpn_test)
+
+    short_cnt = int(state.short_count)
+    log_short = math.log(float(max(short_cnt, 1)))
+    short_pi_test = np.asarray(state.pi_test_short_sum, dtype=np.float64) / float(max(short_cnt, 1))
+    short_lpy_test = np.asarray(state.lse_yea_short, dtype=np.float64) - log_short
+    short_lpn_test = np.asarray(state.lse_nay_short, dtype=np.float64) - log_short
+    short_lpt_test = np.where(ds.test_y == 1, short_lpy_test, short_lpn_test)
 
     # Final single-snapshot predictions
     final_bank = np.asarray(state.bank, dtype=np.float64)
@@ -823,10 +855,16 @@ def run_ps_mcmc_block(
         "history": history,
         "z_bar_obs": z_bar_obs,
         "log_z_bar_obs": log_z_bar_obs,
+        "z_final_obs": z_final_obs,
+        "log_z_final_obs": log_z_final_obs,
         "bank_pi_hat_test": bank_pi_test,
         "bank_log_pi_yea_test": bank_lpy_test,
         "bank_log_pi_nay_test": bank_lpn_test,
         "bank_log_p_true_test": bank_lpt_test,
+        "short_pi_hat_test": short_pi_test,
+        "short_log_pi_yea_test": short_lpy_test,
+        "short_log_pi_nay_test": short_lpn_test,
+        "short_log_p_true_test": short_lpt_test,
         "snap_pi_hat_test": snap_pi_test,
         "snap_log_pi_yea_test": snap_lpy_test,
         "snap_log_pi_nay_test": snap_lpn_test,
@@ -837,6 +875,7 @@ def run_ps_mcmc_block(
             build_rollcall_online_trace(
                 lpt_blocks, wall_blocks, chunk_size=chunk_size,
                 window_mode="last_third", log_p_true_init=lpt_init_np,
+                pi_blocks=pi_blocks, pi_init=pi_init_np, y_test=ds.test_y,
             )
             if record_online_trace else None
         ),
@@ -857,6 +896,7 @@ class PSMCMCJointConfig:
     target_accept: float = 0.75     # standard HMC target (matches MovieLens PS-MCMC-Joint)
     adapt_frac: float = 0.25        # Welford metric + RM step size over first 25%, frozen thereafter
     tail_frac: float = 1.0 / 3.0    # last-third averaging (matches Block-EFP!)
+    short_window: int = 500         # short-window ensemble steps (last 500 iters)
     item_prec: float = 1.0
     particle_block: int = 8         # vmap block size over N particles
     chunk_size: int = 100
@@ -873,7 +913,11 @@ class _PSJointCarry(NamedTuple):
     pi_test_tail_sum: jnp.ndarray  # (n_test,)
     lse_yea_tail: jnp.ndarray      # (n_test,)
     lse_nay_tail: jnp.ndarray      # (n_test,)
+    pi_test_short_sum: jnp.ndarray # (n_test,)
+    lse_yea_short: jnp.ndarray     # (n_test,)
+    lse_nay_short: jnp.ndarray     # (n_test,)
     tail_count: jnp.ndarray        # int64
+    short_count: jnp.ndarray       # int64
     sigma: jnp.ndarray             # (dim,)
     log_step: jnp.ndarray          # scalar
     log_step_avg_sum: jnp.ndarray
@@ -915,6 +959,7 @@ def run_ps_mcmc_joint(
     m_upd_2 = int(0.70 * adapt_end)
     avg_start = int(0.75 * adapt_end)
     tail_start = int(round((1.0 - float(config.tail_frac)) * T))
+    short_start = max(0, T - int(config.short_window))
 
     s_mat = jnp.asarray(ds.s_train_mat, dtype=jnp.float64)
     train_mask = jnp.asarray(ds.train_mask)
@@ -998,7 +1043,7 @@ def run_ps_mcmc_joint(
     def run_chunk(carry0: _PSJointCarry, rng_key: jax.Array):
         def body(carry_in, local_idx: jnp.ndarray):
             if record_online_trace:
-                st, lpt_acc = carry_in
+                st, lpt_acc, pi_acc = carry_in
             else:
                 st = carry_in
             t = st.step_t
@@ -1082,6 +1127,7 @@ def run_ps_mcmc_joint(
 
             t_next = t + jnp.int64(1)
             in_tail = t_next > tail_start
+            in_short = t_next > short_start
             xb, bb, ab = unpack_theta_jnp(bank_n, I, J)
             m_te = xb[:, te_i] * bb[:, te_j] - ab[:, te_j]
             pi_te = jnp.mean(jax.scipy.special.ndtr(m_te), axis=0)
@@ -1097,7 +1143,11 @@ def run_ps_mcmc_joint(
                 pi_test_tail_sum=st.pi_test_tail_sum + jnp.where(in_tail, pi_te, 0.0),
                 lse_yea_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_yea_tail, lse_y), st.lse_yea_tail),
                 lse_nay_tail=jnp.where(in_tail, jnp.logaddexp(st.lse_nay_tail, lse_n), st.lse_nay_tail),
+                pi_test_short_sum=st.pi_test_short_sum + jnp.where(in_short, pi_te, 0.0),
+                lse_yea_short=jnp.where(in_short, jnp.logaddexp(st.lse_yea_short, lse_y), st.lse_yea_short),
+                lse_nay_short=jnp.where(in_short, jnp.logaddexp(st.lse_nay_short, lse_n), st.lse_nay_short),
                 tail_count=st.tail_count + jnp.where(in_tail, jnp.int64(1), jnp.int64(0)),
+                short_count=st.short_count + jnp.where(in_short, jnp.int64(1), jnp.int64(0)),
                 sigma=sigma_n,
                 log_step=log_step_n,
                 log_step_avg_sum=avg_sum_n,
@@ -1109,14 +1159,19 @@ def run_ps_mcmc_joint(
             )
             if record_online_trace:
                 lpt_acc_n = jnp.logaddexp(lpt_acc, jnp.where(te_y_mask, lse_y, lse_n))
-                return (st_n, lpt_acc_n), ap
+                pi_acc_n = pi_acc + pi_te
+                return (st_n, lpt_acc_n, pi_acc_n), ap
             return st_n, ap
 
         if record_online_trace:
             lpt_init_acc = jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64)
-            (st_f, lpt_acc_f), aps = jax.lax.scan(body, (carry0, lpt_init_acc), jnp.arange(chunk_size))
+            pi_init_acc = jnp.zeros((ds.n_test,), dtype=jnp.float64)
+            (st_f, lpt_acc_f, pi_acc_f), aps = jax.lax.scan(
+                body, (carry0, lpt_init_acc, pi_init_acc), jnp.arange(chunk_size)
+            )
             lpt_ch = lpt_acc_f - math.log(float(chunk_size))
-            return st_f, jnp.mean(aps), lpt_ch
+            pi_ch = pi_acc_f / float(chunk_size)
+            return st_f, jnp.mean(aps), lpt_ch, pi_ch
         st_f, aps = jax.lax.scan(body, carry0, jnp.arange(chunk_size))
         return st_f, jnp.mean(aps)
 
@@ -1130,7 +1185,11 @@ def run_ps_mcmc_joint(
         pi_test_tail_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
         lse_yea_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         lse_nay_tail=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        pi_test_short_sum=jnp.zeros((ds.n_test,), dtype=jnp.float64),
+        lse_yea_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
+        lse_nay_short=jnp.full((ds.n_test,), -jnp.inf, dtype=jnp.float64),
         tail_count=jnp.int64(0),
+        short_count=jnp.int64(0),
         sigma=sigma0,
         log_step=jnp.float64(math.log(0.10)),
         log_step_avg_sum=jnp.float64(0.0),
@@ -1144,13 +1203,15 @@ def run_ps_mcmc_joint(
     key = jr.key(790_000 + int(config.seed) * 31 + N * 17)
     n_chunks = T // chunk_size
     acc_win, history = [], []
-    lpt_blocks, wall_blocks = [], []
+    lpt_blocks, pi_blocks, wall_blocks = [], [], []
     gpu_wall_cum = 0.0
     lpt_init_np = None
+    pi_init_np = None
 
     if record_online_trace:
         xi0, bi0, ai0 = unpack_theta_jnp(init_bank, I, J)
         m_te0 = xi0[:, te_i] * bi0[:, te_j] - ai0[:, te_j]
+        pi_init_np = np.asarray(jnp.mean(jax.scipy.special.ndtr(m_te0), axis=0), dtype=np.float64)
         lpy0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(m_te0), axis=0) - log_N
         lpn0 = jax.scipy.special.logsumexp(jax.scipy.special.log_ndtr(-m_te0), axis=0) - log_N
         lpt_init_np = np.asarray(jnp.where(te_y_mask, lpy0, lpn0), dtype=np.float64)
@@ -1162,10 +1223,11 @@ def run_ps_mcmc_joint(
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
         if record_online_trace:
-            state, ap_j, lpt_ch_j = compiled_chunk(state, k_ch)
+            state, ap_j, lpt_ch_j, pi_ch_j = compiled_chunk(state, k_ch)
             jax.block_until_ready(lpt_ch_j)
             gpu_wall_cum += time.perf_counter() - t_c0
             lpt_blocks.append(np.asarray(lpt_ch_j, dtype=np.float64))
+            pi_blocks.append(np.asarray(pi_ch_j, dtype=np.float64))
             wall_blocks.append(float(gpu_wall_cum))
         else:
             state, ap_j = compiled_chunk(state, k_ch)
@@ -1197,11 +1259,20 @@ def run_ps_mcmc_joint(
     z_bar_mat = np.asarray(state.z_tail_sum, dtype=np.float64) / float(tail_cnt)
     z_bar_obs = z_bar_mat[ds.train_i, ds.train_j]
     log_z_bar_obs = np.log(np.maximum(z_bar_obs, 1e-300))
+    z_final_obs = np.asarray(state.mu_hat, dtype=np.float64)[ds.train_i, ds.train_j]
+    log_z_final_obs = np.log(np.maximum(z_final_obs, 1e-300))
 
     bank_pi_test = np.asarray(state.pi_test_tail_sum, dtype=np.float64) / float(tail_cnt)
     bank_lpy_test = np.asarray(state.lse_yea_tail, dtype=np.float64) - log_tail
     bank_lpn_test = np.asarray(state.lse_nay_tail, dtype=np.float64) - log_tail
     bank_lpt_test = np.where(ds.test_y == 1, bank_lpy_test, bank_lpn_test)
+
+    short_cnt = int(state.short_count)
+    log_short = math.log(float(max(short_cnt, 1)))
+    short_pi_test = np.asarray(state.pi_test_short_sum, dtype=np.float64) / float(max(short_cnt, 1))
+    short_lpy_test = np.asarray(state.lse_yea_short, dtype=np.float64) - log_short
+    short_lpn_test = np.asarray(state.lse_nay_short, dtype=np.float64) - log_short
+    short_lpt_test = np.where(ds.test_y == 1, short_lpy_test, short_lpn_test)
 
     final_bank = np.asarray(state.bank, dtype=np.float64)
     xf, bf, af = final_bank[:, :I], final_bank[:, I : I + J], final_bank[:, I + J :]
@@ -1226,10 +1297,16 @@ def run_ps_mcmc_joint(
         "history": history,
         "z_bar_obs": z_bar_obs,
         "log_z_bar_obs": log_z_bar_obs,
+        "z_final_obs": z_final_obs,
+        "log_z_final_obs": log_z_final_obs,
         "bank_pi_hat_test": bank_pi_test,
         "bank_log_pi_yea_test": bank_lpy_test,
         "bank_log_pi_nay_test": bank_lpn_test,
         "bank_log_p_true_test": bank_lpt_test,
+        "short_pi_hat_test": short_pi_test,
+        "short_log_pi_yea_test": short_lpy_test,
+        "short_log_pi_nay_test": short_lpn_test,
+        "short_log_p_true_test": short_lpt_test,
         "snap_pi_hat_test": snap_pi_test,
         "snap_log_pi_yea_test": snap_lpy_test,
         "snap_log_pi_nay_test": snap_lpn_test,
@@ -1240,6 +1317,7 @@ def run_ps_mcmc_joint(
             build_rollcall_online_trace(
                 lpt_blocks, wall_blocks, chunk_size=chunk_size,
                 window_mode="last_third", log_p_true_init=lpt_init_np,
+                pi_blocks=pi_blocks, pi_init=pi_init_np, y_test=ds.test_y,
             )
             if record_online_trace else None
         ),

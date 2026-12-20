@@ -506,7 +506,7 @@ class BlockGibbsQzConfig:
 def run_qz_block_gibbs(
     ds: RollcallDataset,
     log_z_obs: np.ndarray,
-    init_draws: Tuple[np.ndarray, np.ndarray, np.ndarray],
+    init_draws: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None,
     config: BlockGibbsQzConfig = BlockGibbsQzConfig(),
     ref_nll_ideal1d: Optional[np.ndarray] = None,
     label: str = "BlockGibbs-Qz",
@@ -525,8 +525,15 @@ def run_qz_block_gibbs(
         n_grid_a=config.n_grid, a_grid_chunk=config.grid_chunk,
     )
 
-    x0, b0, a0 = init_draws
-    th0 = jnp.asarray(pack_theta(x0[:K], b0[:K], a0[:K]), dtype=jnp.float64)
+    if init_draws is None:
+        rng_init = np.random.default_rng(909_000 + int(config.seed))
+        x0 = rng_init.normal(0.0, 1.0, size=(K, tgt.I))
+        b0 = rng_init.normal(0.0, 1.0 / math.sqrt(tgt.item_prec), size=(K, tgt.J))
+        a0 = rng_init.normal(0.0, 1.0 / math.sqrt(tgt.item_prec), size=(K, tgt.J))
+        th0 = jnp.asarray(pack_theta(x0, b0, a0), dtype=jnp.float64)
+    else:
+        x0, b0, a0 = init_draws
+        th0 = jnp.asarray(pack_theta(x0[:K], b0[:K], a0[:K]), dtype=jnp.float64)
     tau1 = jnp.float64(1.0)
     te_i = jnp.asarray(ds.test_i, dtype=jnp.int32)
     te_j = jnp.asarray(ds.test_j, dtype=jnp.int32)
@@ -689,6 +696,7 @@ class BlockNRPTConfig:
     grid_chunk: int = 64
     rung_block: int = 4            # scan blocks over R rungs to cap peak VRAM cleanly
     chunk_size: int = 100
+    n_save_draws_per_rep: int = 0  # if >0, save thinned cold-rung draws per replicate (e.g. 200 -> 800 total)
     seed: int = 0
 
 
@@ -820,6 +828,12 @@ def run_qz_block_nrpt(
         swap_sum: jnp.ndarray
         swap_cnt: jnp.ndarray
 
+    save_draws_per_rep = int(config.n_save_draws_per_rep)
+    if save_draws_per_rep > 0:
+        draw_stride = max(1, int(config.n_keep) // save_draws_per_rep)
+    else:
+        draw_stride = 0
+
     @jax.jit
     def run_prod_chunk(acc0: _RepAcc, taus: jnp.ndarray, rng_key: jax.Array, step_offset: jnp.ndarray):
         def body(acc: _RepAcc, local_idx):
@@ -852,8 +866,13 @@ def run_qz_block_nrpt(
                 swap_sum=acc.swap_sum + sw_ap,
                 swap_cnt=acc.swap_cnt + sw_act,
             )
+            if save_draws_per_rep > 0:
+                return acc_n, (dv, accs_m, cold_th.astype(jnp.float32))
             return acc_n, (dv, accs_m)
 
+        if save_draws_per_rep > 0:
+            acc_f, (diag_h, accs_h, th_h) = jax.lax.scan(body, acc0, jnp.arange(chunk_size))
+            return acc_f, diag_h, jnp.mean(accs_h, axis=0), th_h
         acc_f, (diag_h, accs_h) = jax.lax.scan(body, acc0, jnp.arange(chunk_size))
         return acc_f, diag_h, jnp.mean(accs_h, axis=0)
 
@@ -898,6 +917,7 @@ def run_qz_block_nrpt(
     lse_yea_tot = np.full(ds.n_test, -np.inf, dtype=np.float64)
     lse_nay_tot = np.full(ds.n_test, -np.inf, dtype=np.float64)
     diag_reps, min_swaps, mean_swaps, rt_counts, accs_all = [], [], [], [], []
+    saved_theta_draws = []
     n_chunks = config.n_keep // chunk_size
 
     for rep in range(K_rep):
@@ -918,12 +938,25 @@ def run_qz_block_nrpt(
             swap_cnt=jnp.zeros((R - 1,), dtype=jnp.float64),
         )
         rep_diags = []
+        rep_draws = []
         for ch_i in range(n_chunks):
             key, k_ch = jr.split(key)
-            acc_r, d_c, a_c = run_prod_chunk(acc_r, taus_j, k_ch, jnp.int64(ch_i * chunk_size))
-            jax.block_until_ready(a_c)
+            if save_draws_per_rep > 0:
+                acc_r, d_c, a_c, th_c = run_prod_chunk(acc_r, taus_j, k_ch, jnp.int64(ch_i * chunk_size))
+                jax.block_until_ready(a_c)
+                th_np = np.asarray(th_c, dtype=np.float32)
+                # Global step indices within this replicate
+                g_steps = ch_i * chunk_size + np.arange(chunk_size)
+                keep_m = (g_steps % draw_stride) == (draw_stride - 1)
+                if np.any(keep_m):
+                    rep_draws.append(th_np[keep_m])
+            else:
+                acc_r, d_c, a_c = run_prod_chunk(acc_r, taus_j, k_ch, jnp.int64(ch_i * chunk_size))
+                jax.block_until_ready(a_c)
             rep_diags.append(np.asarray(d_c, dtype=np.float64))
             accs_all.append(np.asarray(a_c, dtype=np.float64))
+        if save_draws_per_rep > 0 and rep_draws:
+            saved_theta_draws.append(np.concatenate(rep_draws, axis=0)[:save_draws_per_rep])
 
         mu_reps[rep] = np.asarray(acc_r.sum_p, dtype=np.float64)[ds.train_i, ds.train_j] / float(config.n_keep)
         log_mu_reps[rep] = np.asarray(acc_r.lse_p, dtype=np.float64)[ds.train_i, ds.train_j] - math.log(float(config.n_keep))
@@ -970,6 +1003,17 @@ def run_qz_block_nrpt(
         sum_p2_tot / tot, sum_pi_tot / tot, lse_yea_tot - log_tot, lse_nay_tot - log_tot,
         diag_arr, ref_nll_ideal1d, label=label, wall_seconds=wall, extra=extra,
     )
+    if float(config.z_floor) > 0.0:
+        log_z_fl = np.maximum(np.asarray(log_z_obs, dtype=np.float64), math.log(float(config.z_floor)))
+        d_fl = res["log_mu_hat"] - log_z_fl
+        res["gap_floored"] = float(np.mean(np.expm1(d_fl) - d_fl))
+    else:
+        res["gap_floored"] = float(res["gap_plugin"])
+    if save_draws_per_rep > 0 and saved_theta_draws:
+        th_all = np.concatenate(saved_theta_draws, axis=0)
+        res["x_draws"] = th_all[:, : tgt.I]
+        res["beta_draws"] = th_all[:, tgt.I : tgt.I + tgt.J]
+        res["alpha_draws"] = th_all[:, tgt.I + tgt.J :]
     print(
         f"[{label}] R={R} tau0={config.tau_min:.2f} keep={config.n_keep} "
         f"swap=[{extra['min_swap_rate']:.2f},{extra['mean_swap_rate']:.2f}] RTs={rt_counts} | "
