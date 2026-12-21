@@ -46,10 +46,33 @@ speed while strict IEEE `float64` (`jax_enable_x64=True`) is enforced by `config
 
 from __future__ import annotations
 
+import importlib.metadata
 import os
+import re
 
-# CRITICAL: Clear XLA_FLAGS BEFORE importing JAX so MovieLens sparse segment_sum runs at full speed!
-os.environ["XLA_FLAGS"] = ""
+# CRITICAL: Strip --xla_gpu_deterministic_ops=true BEFORE importing JAX so MovieLens sparse
+# segment_sum runs at full speed, and apply the jax#38806 FTZ-atomics workaround on affected
+# jaxlib releases (0.10.2 <= jaxlib < 0.12.0) where LLVM NVPTX lowers f32 atomicrmw fadd into
+# a serialized CAS loop.
+def _configure_movielens_xla_flags() -> None:
+    tokens = [
+        t for t in os.environ.get("XLA_FLAGS", "").split()
+        if not t.startswith("--xla_gpu_deterministic_ops")
+    ]
+    v_parts: tuple[int, ...] = ()
+    try:
+        m = re.match(r"^(\d+)\.(\d+)\.(\d+)", importlib.metadata.version("jaxlib"))
+        if m:
+            v_parts = tuple(int(g) for g in m.groups())
+    except Exception:
+        pass
+    ftz_flag = "--xla_backend_extra_options=-nvptx-allow-ftz-atomics"
+    if (0, 10, 2) <= v_parts < (0, 12, 0) and ftz_flag not in tokens:
+        tokens.append(ftz_flag)
+    os.environ["XLA_FLAGS"] = " ".join(tokens)
+
+
+_configure_movielens_xla_flags()
 
 import argparse  # noqa: E402
 import gc  # noqa: E402
