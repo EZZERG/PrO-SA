@@ -1,41 +1,52 @@
 """Shared ICML one-file-per-panel styling, palette, and export helpers for `figures/paper_plots/final/`.
 
 Strictly follows `markdowns/extra_plots.md` and `markdowns/plots_to_generate.md`:
+  - Data sources: Jobs 1-3 clean runs in `artifacts/job1_theoph/`, `artifacts/job2_senate/`, `artifacts/job3_movielens/`
   - Output directory: `figures/paper_plots/final/`
   - Every panel saved as `<stem>.pdf` (vector, Type-42 fonts), `<stem>.png` (300 dpi), and `<stem>.csv`
   - Separate legend files: `<fig_id>_legend.pdf` and `<fig_id>_legend.png`
   - No panel letters and no titles inside panel files (LaTeX subcaptions carry them)
   - Exact print dimensions: 2.2 x 1.75 in (3-across), 3.3 x 1.9 in (2-across)
-  - Unified STRIDE (N=1) style everywhere: dashed line + filled star at endpoint
+  - Unified PrO-SA (N=1) style everywhere: dashed line + filled star at endpoint
   - Never draw MFLD or PP-MCMC at N = 1
-  - Clean terminology: STRIDE, MFLD, PP-MCMC, particle ensemble, tilt Q_z_bar, estimated dual certificate
+  - Clean terminology: PrO-SA, PrO-SA (MB), MFLD, PP-MCMC, particle ensemble, tilt Q_z_bar, estimated dual certificate
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, List, Sequence, Tuple
+from typing import Any, Sequence, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
 import pandas as pd
 
 ROOT = Path("/home/dev/pro_efp")
 DATA_ROOT = ROOT / "results" / "paper_plots"
+JOB1_DIR = ROOT / "artifacts" / "job1_theoph"
+JOB2_DIR = ROOT / "artifacts" / "job2_senate"
+JOB3_DIR = ROOT / "artifacts" / "job3_movielens"
 FINAL_DIR = ROOT / "figures" / "paper_plots" / "final"
 FINAL_DIR.mkdir(parents=True, exist_ok=True)
+
+METHOD_NAME = "PrO-SA"
 
 # Exact physical print sizes from markdowns/extra_plots.md
 SIZE_3: Tuple[float, float] = (2.20, 1.75)   # 3 panels across
 SIZE_2: Tuple[float, float] = (3.30, 1.90)   # 2 panels across
 
-# Colorblind-safe Okabe-Ito palette
+# Colorblind-safe Okabe-Ito / Paul Tol palette
 PAL = {
-    "stride":      "#0072B2",  # Strong blue (primary)
-    "stride_dark": "#004488",  # Deep navy (STRIDE-NRPT / secondary STRIDE)
-    "stride_lt":   "#56B4E9",  # Sky blue
+    "prosa":       "#0072B2",  # Strong blue (primary PrO-SA)
+    "prosa_dark":  "#004488",  # Deep navy (PrO-SA (NRPT) / secondary PrO-SA)
+    "prosa_lt":    "#56B4E9",  # Sky blue
+    "prosa_mb":    "#CC3377",  # Tol magenta-rose (PrO-SA (MB, N=64))
+    "prosa_mb_lt": "#E688B0",  # Soft rose (PrO-SA (MB, N=16))
+    # Backward-compatible aliases
+    "stride":      "#0072B2",
+    "stride_dark": "#004488",
+    "stride_lt":   "#56B4E9",
     "pp_block":    "#009E73",  # Bluish green (PP-MCMC block)
     "pp_joint":    "#117733",  # Dark teal-green (PP-MCMC joint)
     "mfld":        "#D55E00",  # Vermilion (MFLD)
@@ -46,7 +57,7 @@ PAL = {
     "bayes_1":     "#666666",  # Dark neutral gray (Bayes k=1 / Tempered Bayes / D=2 fixed)
     "bayes_2":     "#7B4EA3",  # Muted purple (Bayes k=2 / D=10)
     "bayes_flex":  "#8C564B",  # Warm brown (Bayes D=2 learnt sigma_0)
-    "accent":      "#CC79A7",  # Reddish purple
+    "accent":      "#CC79A7",  # Reddish purple (Two-stage Gaussian on Theoph)
 }
 
 

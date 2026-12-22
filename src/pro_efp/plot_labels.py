@@ -32,10 +32,11 @@ class MethodStyle:
 #   - MFLD: Magenta (#CC3377)
 #   - Bayes references: Charcoal / Warm Gray / Olive / Ochre Gold
 METHOD_STYLES: Dict[str, MethodStyle] = {
-    # STRIDE family (our method)
-    "stride": MethodStyle("STRIDE", "STRIDE", "#005AB5", "o", "-", 2.3, 6),
-    "stride_nrpt": MethodStyle("STRIDE-NRPT", "STRIDE-NRPT", "#009E73", "P", "-", 2.2, 6),
-    "stride_cert": MethodStyle("STRIDE ($Q_{\\bar z}$)", "STRIDE ($Q_{\\bar z}$)", "#003B7A", "*", "-", 2.2, 6),
+    # PrO-SA family (our method)
+    "stride": MethodStyle("PrO-SA", "PrO-SA", "#005AB5", "o", "-", 2.3, 6),
+    "stride_nrpt": MethodStyle("PrO-SA (NRPT)", "PrO-SA (NRPT)", "#009E73", "P", "-", 2.2, 6),
+    "stride_cert": MethodStyle("PrO-SA ($Q_{\\bar z}$)", "PrO-SA ($Q_{\\bar z}$)", "#003B7A", "*", "-", 2.2, 6),
+    "stride_mb": MethodStyle("PrO-SA (MB)", "PrO-SA (MB)", "#CC3377", "^", "-", 2.1, 6),
     # PP-MCMC family (McLatchie et al. product-space MCMC)
     "pp_mcmc": MethodStyle("PP-MCMC", "PP-MCMC", "#D55E00", "s", "-", 1.9, 4),
     "pp_bip": MethodStyle("PP-MCMC-Bip", "PP-Bip", "#D55E00", "s", "-", 1.9, 4),
@@ -130,10 +131,14 @@ def display_name(key: str, *, short: bool = False, suffix: str = "") -> str:
 def relabel_text(text: str) -> str:
     """Normalize legacy internal method names in free text / table strings to publication names."""
     replacements = [
-        ("Bipartite-PT-EFP", "STRIDE-NRPT"),
-        ("EFP-NRPT-GHMC", "STRIDE-NRPT"),
-        ("PT-EFP", "STRIDE-NRPT"),
-        ("PrO-EFP", "STRIDE"),
+        ("Bipartite-PT-EFP", "PrO-SA (NRPT)"),
+        ("EFP-NRPT-GHMC", "PrO-SA (NRPT)"),
+        ("PT-EFP", "PrO-SA (NRPT)"),
+        ("PrO-EFP", "PrO-SA"),
+        ("MB-STRIDE", "PrO-SA (MB)"),
+        ("STRIDE-NRPT", "PrO-SA (NRPT)"),
+        ("STRIDE-ULA", "PrO-SA (ULA)"),
+        ("STRIDE", "PrO-SA"),
         ("PS-MCMC-Bipartite-PiG", "PP-MCMC-Bip"),
         ("PS-MCMC-Bipartite", "PP-MCMC-Bip"),
         ("PS-MCMC-Joint", "PP-MCMC-Joint"),

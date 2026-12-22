@@ -22,7 +22,7 @@ DATA_ROOT = ROOT_DIR / "results/paper_plots"
 FIG_ROOT = ROOT_DIR / "figures/paper_plots"
 
 # Configurable method name (can be overridden by CLI arg if needed)
-METHOD_NAME = "STRIDE"
+METHOD_NAME = "PrO-SA"
 
 SINGLE_COL_W = 3.25
 FULL_WIDTH_W = 6.75
@@ -65,6 +65,7 @@ def labels_dict(method_name: str = METHOD_NAME) -> Dict[str, str]:
         "stride_block": f"{method_name} (Block)",
         "stride_nrpt": f"{method_name} (NRPT)",
         "stride_ula": f"{method_name} (ULA)",
+        "stride_mb": f"{method_name} (MB)",
         "mfld": "MFLD",
         "pp_mcmc": "PP-MCMC",
         "pp_block": "PP-MCMC (Block)",
