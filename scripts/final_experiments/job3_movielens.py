@@ -204,13 +204,14 @@ def fit_or_load_phase0_locked(
     seed_dir: Path,
     *,
     smoke: bool = False,
+    lam_over_n: Optional[float] = None,
 ) -> Tuple[PriorSpec, OrdinalParams, BipartiteOmega, BiasReference, D8Reference, PriorSpec, Dict[str, Any]]:
     """Train-only Phase-0 calibration for locked Rank-2 (`sigma0=0.60`, calibrated `tau1, tau4`)
     plus unconstrained `prior_d2_flex`, blended Fisher `d_blend`, PT `BiasReference`, and SMCv3 `D8Reference`.
     """
     meta_p = seed_dir / "phase0_locked.json"
     arr_p = seed_dir / "phase0_locked_arrays.npz"
-    lam_frac = lam_pac_bayes_frac(ds, LOCKED_RANK)
+    lam_frac = float(lam_over_n) if lam_over_n is not None else lam_pac_bayes_frac(ds, LOCKED_RANK)
 
     if is_complete([meta_p, arr_p]):
         meta = load_json(meta_p)
@@ -720,6 +721,7 @@ def run_movielens_seed(
     s2_iters: int,
     include_mb_n1: bool,
     gate_decision: Optional[Dict[str, Any]] = None,
+    lam_over_n: Optional[float] = None,
 ) -> None:
     """Run all fits and SMCv3 certifications for one MovieLens-1M seed (atomic per-task save & resume)."""
     t_seed = time.perf_counter()
@@ -730,9 +732,9 @@ def run_movielens_seed(
         draws_dir.mkdir(parents=True, exist_ok=True)
 
     ds = load_movielens_1m(seed=seed)
-    lam_frac = lam_pac_bayes_frac(ds, LOCKED_RANK)
+    lam_frac = float(lam_over_n) if lam_over_n is not None else lam_pac_bayes_frac(ds, LOCKED_RANK)
     prior, th_map, d_blend, pt_bref, smc_ref, prior_d2_flex, _ = fit_or_load_phase0_locked(
-        ds, seed, seed_dir, smoke=smoke
+        ds, seed, seed_dir, smoke=smoke, lam_over_n=lam_frac
     )
     is_s0 = (seed == 0)
 
@@ -1466,6 +1468,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                    help="Whether to run SMCv3 on MB-STRIDE (N=64) across Seeds 1..9 (default: auto from Seed-0 Gate)")
     p.add_argument("--s2-iters", type=int, default=50_000, help="Iterations T for full-batch STRIDE s_it=2 (default: 50000 matched transitions; or 100000)")
     p.add_argument("--include-mb-n1", action="store_true", help="Also run optional MB-STRIDE at N=1")
+    p.add_argument("--lam-over-n", type=float, default=None, help="Override lambda/n (default: PAC-Bayes sqrt(n*p)/n; pass 1.0 for lambda=n)")
     args = p.parse_args(argv)
 
     smoke = bool(args.smoke)
@@ -1482,6 +1485,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     t0 = time.perf_counter()
     log(
         f"=== Job 3 (MovieLens-1M) START | smoke={smoke} | stage={args.stage} | gate_only={args.gate_only} | "
+        f"lam_over_n={args.lam_over_n if args.lam_over_n is not None else 'pac_bayes'} | "
         f"seeds={seeds} | XLA_FLAGS='{os.environ.get('XLA_FLAGS', '')}' | out_dir={out_dir} ==="
     )
     atomic_save_json(
@@ -1490,7 +1494,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             "job": "job3_movielens", "smoke": smoke, "stage": args.stage,
             "gate_only": bool(args.gate_only), "gate_decision_arg": args.gate_decision,
             "mb_cert_multi_arg": args.mb_cert_multi, "s2_iters": int(args.s2_iters),
-            "include_mb_n1": bool(args.include_mb_n1), "seeds": seeds,
+            "include_mb_n1": bool(args.include_mb_n1), "lam_over_n_arg": args.lam_over_n,
+            "seeds": seeds,
             "hardware": detect_hardware_info(),
         },
     )
@@ -1502,7 +1507,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         run_movielens_seed(
             s, out_dir, smoke=smoke, stage=args.stage,
             s2_iters=args.s2_iters, include_mb_n1=bool(args.include_mb_n1),
-            gate_decision=gate_decision,
+            gate_decision=gate_decision, lam_over_n=args.lam_over_n,
         )
         if s == 0 and args.stage in ("all", "cert"):
             gate_decision = evaluate_seed0_gate(
@@ -1515,11 +1520,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                 run_movielens_seed(
                     0, out_dir, smoke=smoke, stage="fit",
                     s2_iters=args.s2_iters, include_mb_n1=bool(args.include_mb_n1),
-                    gate_decision=gate_decision,
+                    gate_decision=gate_decision, lam_over_n=args.lam_over_n,
                 )
                 ds0 = load_movielens_1m(seed=0)
-                lam_f = lam_pac_bayes_frac(ds0, LOCKED_RANK)
-                pr0, _, db0, _, smc_r0, _, _ = fit_or_load_phase0_locked(ds0, 0, out_dir / "seed0", smoke=smoke)
+                lam_f = float(args.lam_over_n) if args.lam_over_n is not None else lam_pac_bayes_frac(ds0, LOCKED_RANK)
+                pr0, _, db0, _, smc_r0, _, _ = fit_or_load_phase0_locked(ds0, 0, out_dir / "seed0", smoke=smoke, lam_over_n=lam_f)
                 s16_slug = f"stride_N{4 if smoke else 16}_s1_T{40 if smoke else '20k'}"
                 run_or_load_smc_cert(
                     ds0, pr0, db0, smc_r0, lam_f, 0, out_dir / "seed0", out_dir / "draws_seed0",
