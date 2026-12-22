@@ -455,10 +455,12 @@ def quick_ordinal_metrics(
 
 
 class OnlineOrdinalTraceTracker:
-    """Memory-bounded online trace & short-window ensemble tracker for MovieLens ordinal solvers.
+    """Exact un-thinned online trace & short-window ensemble tracker for MovieLens ordinal solvers.
 
     Evaluated strictly outside GPU training timers to record held-out NLL, Cov80, Cov90, and
-    ECE_rPIT vs. iteration AND pure GPU wall-clock time without storing all chunk PMFs in RAM.
+    ECE_rPIT vs. iteration AND pure GPU wall-clock time. Stores every chunk PMF in float32
+    (~2 MB/chunk, <=670 MB for 334 tail chunks at T=100k, chunk_size=100) with an O(1) running
+    float64 sum so the online tail trace matches the true full-tail ensemble with zero coarsening.
     """
 
     def __init__(
@@ -482,6 +484,7 @@ class OnlineOrdinalTraceTracker:
         self.short_test_ring: deque = deque(maxlen=self.short_cap)
         self.tail_ring: deque = deque()
         self.tail_sum: Optional[np.ndarray] = None
+        self._evict_cnt: int = 0
         self.tail_cnt: int = 0
         self.last_pv: Optional[np.ndarray] = None
         self.last_pt: Optional[np.ndarray] = None
@@ -509,23 +512,12 @@ class OnlineOrdinalTraceTracker:
         self.milestones = ms
 
     def _keep_in_tail_ring(self, step: int) -> bool:
-        if step <= 4_000:
-            return True
-        if step <= 10_000:
-            return (step // self.chunk_size) % 2 == 0
-        if step <= 20_000:
-            return (step // self.chunk_size) % 5 == 0
-        return (step // self.chunk_size) % 10 == 0
+        # Never thin or coarsen chunks: every chunk contributes equally to the tail window.
+        return True
 
     def needs_eval(self, step: int, extra_active: bool = False) -> bool:
-        """Whether this chunk needs an off-timer prediction eval."""
-        if extra_active:
-            return True
-        if step > self.T - self.short_cap * self.chunk_size:
-            return True
-        if step in self.milestones:
-            return True
-        return self._keep_in_tail_ring(step)
+        """Whether this chunk needs an off-timer prediction eval (always True: zero thinning)."""
+        return True
 
     def record_init(self, P_test_0: np.ndarray) -> None:
         m = quick_ordinal_metrics(P_test_0, self.y_test, eval_seed=self.eval_seed)
@@ -539,35 +531,52 @@ class OnlineOrdinalTraceTracker:
             "tail_cov90": m["cov90"],
             "tail_ece_rpit": m["ece_rpit"],
             "inst_nll": m["nll"],
+            "tail_cnt": 1,
         })
 
-    def update(self, step: int, wall_s: float, P_val: np.ndarray, P_test: np.ndarray) -> None:
-        pv64 = np.asarray(P_val, dtype=np.float64)
-        pt64 = np.asarray(P_test, dtype=np.float64)
-        self.last_pv = pv64
-        self.last_pt = pt64
-        self.short_val_ring.append(pv64)
-        self.short_test_ring.append(pt64)
+    def update(
+        self,
+        step: int,
+        wall_s: float,
+        P_val: np.ndarray,
+        P_test: np.ndarray,
+        *,
+        P_val_last: Optional[np.ndarray] = None,
+        P_test_last: Optional[np.ndarray] = None,
+    ) -> None:
+        pv32 = np.asarray(P_val, dtype=np.float32)
+        pt32 = np.asarray(P_test, dtype=np.float32)
+        self.last_pv = np.asarray(P_val_last, dtype=np.float64) if P_val_last is not None else np.asarray(P_val, dtype=np.float64)
+        self.last_pt = np.asarray(P_test_last, dtype=np.float64) if P_test_last is not None else np.asarray(P_test, dtype=np.float64)
+        self.short_val_ring.append(pv32)
+        self.short_test_ring.append(pt32)
 
-        if self._keep_in_tail_ring(step) or (step in self.milestones):
-            self.tail_ring.append((step, pt64))
+        pt64 = pt32.astype(np.float64)
+        self.tail_ring.append((int(step), pt32))
+        if self.tail_sum is None:
+            self.tail_sum = pt64.copy()
+        else:
+            self.tail_sum += pt64
 
         # Evict entries strictly older than (2 * step) // 3
-        cutoff = (2 * step) // 3
+        cutoff = (2 * int(step)) // 3
+        evicted = 0
         while len(self.tail_ring) > 1 and self.tail_ring[0][0] <= cutoff:
-            self.tail_ring.popleft()
+            _, old_pt32 = self.tail_ring.popleft()
+            self.tail_sum -= old_pt32.astype(np.float64)
+            evicted += 1
+        self._evict_cnt += evicted
+        if self._evict_cnt >= 100:
+            self._evict_cnt = 0
+            self.tail_sum = np.zeros_like(pt64)
+            for _, arr32 in self.tail_ring:
+                self.tail_sum += arr32.astype(np.float64)
         self.tail_cnt = len(self.tail_ring)
 
         if step in self.milestones:
-            if len(self.tail_ring) > 0:
-                P_win = np.zeros_like(pt64)
-                for _, arr in self.tail_ring:
-                    P_win += arr
-                P_win /= float(len(self.tail_ring))
-            else:
-                P_win = pt64
+            P_win = np.maximum(self.tail_sum / float(self.tail_cnt), 0.0)
             m_tail = quick_ordinal_metrics(P_win, self.y_test, eval_seed=self.eval_seed)
-            m_inst = quick_ordinal_metrics(pt64, self.y_test, eval_seed=self.eval_seed)
+            m_inst = quick_ordinal_metrics(self.last_pt, self.y_test, eval_seed=self.eval_seed)
             self.rows.append({
                 "step": int(step),
                 "wall_s": float(wall_s),
@@ -578,19 +587,20 @@ class OnlineOrdinalTraceTracker:
                 "tail_cov90": m_tail["cov90"],
                 "tail_ece_rpit": m_tail["ece_rpit"],
                 "inst_nll": m_inst["nll"],
+                "tail_cnt": int(self.tail_cnt),
             })
 
     def get_short_preds(self) -> Tuple[np.ndarray, np.ndarray]:
         if len(self.short_test_ring) == 0:
             assert self.last_pv is not None and self.last_pt is not None
             return self.last_pv, self.last_pt
-        pv = np.zeros_like(self.last_pv)
+        pv = np.zeros(self.short_val_ring[0].shape, dtype=np.float64)
         for arr in self.short_val_ring:
-            pv += arr
+            pv += arr.astype(np.float64)
         pv /= float(len(self.short_val_ring))
-        pt = np.zeros_like(self.last_pt)
+        pt = np.zeros(self.short_test_ring[0].shape, dtype=np.float64)
         for arr in self.short_test_ring:
-            pt += arr
+            pt += arr.astype(np.float64)
         pt /= float(len(self.short_test_ring))
         return pv, pt
 

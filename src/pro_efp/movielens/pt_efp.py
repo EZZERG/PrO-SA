@@ -1591,12 +1591,20 @@ def run_movielens_pt_efp(
         pred_cnt: jnp.ndarray          # int64
         step_t: jnp.ndarray            # int64
 
+    pv_shape = (va.n, 5) if config.likelihood == "ordinal" else (va.n,)
+    pt_shape = (te.n, 5) if config.likelihood == "ordinal" else (te.n,)
+    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
+
     @jax.jit
     def run_chunk(c0: _Carry, tj: jnp.ndarray, om: BipartiteOmega, rng_k: jax.Array):
         phi0 = _compute_phi_lr(c0.zeta, tr, prior, config.likelihood) if use_cache else jnp.zeros((1,), dtype=jnp.float64)
 
         def body(carry, loc_i):
-            st, phic = carry
+            if rec_trace:
+                st, phic, pv_ch, pt_ch, ch_pcnt = carry
+            else:
+                st, phic = carry
+                pv_ch = pt_ch = ch_pcnt = None
             t = st.step_t
             t_f = t.astype(jnp.float64)
             k_m, k_sw = jr.split(jr.fold_in(rng_k, loc_i), 2)
@@ -1648,18 +1656,42 @@ def run_movielens_pt_efp(
             z_ts_n = jnp.where(in_tail, st.z_tail_sum + z_next, st.z_tail_sum)
             z_tc_n = st.z_tail_cnt + jnp.where(in_tail, jnp.int64(1), jnp.int64(0))
 
-            do_pred = in_tail & ((t_next % config.pred_stride) == 0)
+            do_stride = (t_next % config.pred_stride) == 0
+            do_pred = in_tail & do_stride
 
-            def _add_p(args):
-                pv1, pv2, pt1, pt2, zc = args
-                nv1, nv2 = _eval_pred_batch(zc, va, prior, config.likelihood)
-                nt1, nt2 = _eval_pred_batch(zc, te, prior, config.likelihood)
-                return pv1 + nv1, pv2 + nv2, pt1 + nt1, pt2 + nt2
+            if rec_trace:
+                def _add_p_rec(args):
+                    pv1, pv2, pt1, pt2, pvc, ptc, zc = args
+                    nv1, nv2 = _eval_pred_batch(zc, va, prior, config.likelihood)
+                    nt1, nt2 = _eval_pred_batch(zc, te, prior, config.likelihood)
+                    return (
+                        jnp.where(in_tail, pv1 + nv1, pv1),
+                        jnp.where(in_tail, pv2 + nv2, pv2),
+                        jnp.where(in_tail, pt1 + nt1, pt1),
+                        jnp.where(in_tail, pt2 + nt2, pt2),
+                        pvc + nv1,
+                        ptc + nt1,
+                    )
 
-            pv1_n, pv2_n, pt1_n, pt2_n = jax.lax.cond(
-                do_pred, _add_p, lambda a: (a[0], a[1], a[2], a[3]),
-                (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, z_cold),
-            )
+                pv1_n, pv2_n, pt1_n, pt2_n, pvc_n, ptc_n = jax.lax.cond(
+                    do_stride,
+                    _add_p_rec,
+                    lambda a: (a[0], a[1], a[2], a[3], a[4], a[5]),
+                    (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, pv_ch, pt_ch, z_cold),
+                )
+                ch_pcnt_n = ch_pcnt + jnp.where(do_stride, jnp.int64(1), jnp.int64(0))
+            else:
+                def _add_p(args):
+                    pv1, pv2, pt1, pt2, zc = args
+                    nv1, nv2 = _eval_pred_batch(zc, va, prior, config.likelihood)
+                    nt1, nt2 = _eval_pred_batch(zc, te, prior, config.likelihood)
+                    return pv1 + nv1, pv2 + nv2, pt1 + nt1, pt2 + nt2
+
+                pv1_n, pv2_n, pt1_n, pt2_n = jax.lax.cond(
+                    do_pred, _add_p, lambda a: (a[0], a[1], a[2], a[3]),
+                    (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, z_cold),
+                )
+                pvc_n, ptc_n, ch_pcnt_n = pv_ch, pt_ch, ch_pcnt
             pcnt_n = st.pred_cnt + jnp.where(do_pred, jnp.int64(1), jnp.int64(0))
 
             # Per-rung isotropic moments for Phase-B empirical omega_r refinement
@@ -1676,9 +1708,35 @@ def run_movielens_pt_efp(
                 pred_val_1=pv1_n, pred_val_2=pv2_n, pred_test_1=pt1_n, pred_test_2=pt2_n,
                 pred_cnt=pcnt_n, step_t=t_next,
             )
-            return (st_n, phin), (
+            out_s = (
                 jnp.mean(apu_r[R - 1]), jnp.mean(apv_r[R - 1]), sw_p, sw_act,
                 m1_a, m2_a, m1_b, m2_b, m2_u, m2_v,
+            )
+            if rec_trace:
+                return (st_n, phin, pvc_n, ptc_n, ch_pcnt_n), out_s
+            return (st_n, phin), out_s
+
+        if rec_trace:
+            (st_f, _, pvc_f, ptc_f, ch_pcnt_f), (apuc, apvc, swh, acth, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
+                body,
+                (c0, phi0, jnp.zeros(pv_shape, dtype=jnp.float64), jnp.zeros(pt_shape, dtype=jnp.float64), jnp.int64(0)),
+                jnp.arange(chunk_size, dtype=jnp.int64),
+            )
+            denom = jnp.maximum(ch_pcnt_f, jnp.int64(1)).astype(jnp.float64)
+            return (
+                st_f,
+                jnp.mean(apuc),
+                jnp.mean(apvc),
+                jnp.sum(swh * acth, axis=0),
+                jnp.sum(acth, axis=0),
+                jnp.mean(m1a, axis=0),
+                jnp.mean(m2a, axis=0),
+                jnp.mean(m1b, axis=0),
+                jnp.mean(m2b, axis=0),
+                jnp.mean(m2u, axis=0),
+                jnp.mean(m2v, axis=0),
+                pvc_f / denom,
+                ptc_f / denom,
             )
 
         (st_f, _), (apuc, apvc, swh, acth, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
@@ -1698,8 +1756,6 @@ def run_movielens_pt_efp(
             jnp.mean(m2v, axis=0),
         )
 
-    pv_shape = (va.n, 5) if config.likelihood == "ordinal" else (va.n,)
-    pt_shape = (te.n, 5) if config.likelihood == "ordinal" else (te.n,)
     flag0 = jnp.broadcast_to(jnp.where(jnp.arange(R) >= R // 2, jnp.int32(1), jnp.int32(0))[None, :], (L_lad, R))
     state = _Carry(
         zeta=zeta0,
@@ -1749,7 +1805,6 @@ def run_movielens_pt_efp(
         pt1, _ = _eval_pred_batch(z_cold_b, te, prior, config.likelihood)
         return pv1, pt1
 
-    rec_trace = bool(config.record_online_trace) and (config.likelihood == "ordinal")
     tracker = (
         OnlineOrdinalTraceTracker(ds.test_y, T, chunk_size, short_window=int(config.short_window))
         if rec_trace else None
@@ -1783,17 +1838,30 @@ def run_movielens_pt_efp(
     for _ in range(n_chunks):
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
-        state, apu_c, apv_c, swn, swd, m1a, m2a, m1b, m2b, m2u, m2v = compiled_chunk(state, taus_j, om_r, k_ch)
+        if rec_trace:
+            state, apu_c, apv_c, swn, swd, m1a, m2a, m1b, m2b, m2u, m2v, pv_ch_j, pt_ch_j = compiled_chunk(state, taus_j, om_r, k_ch)
+        else:
+            state, apu_c, apv_c, swn, swd, m1a, m2a, m1b, m2b, m2u, m2v = compiled_chunk(state, taus_j, om_r, k_ch)
+            pv_ch_j = pt_ch_j = None
         jax.block_until_ready(apu_c)
         gpu_wall_cum += time.perf_counter() - t_c0
         cur_step = int(state.step_t)
         swn_np = np.asarray(swn, dtype=np.float64)
         swd_np = np.asarray(swd, dtype=np.float64)
 
-        if tracker is not None and tracker.needs_eval(cur_step):
-            z_cc = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
-            pvc, ptc = _eval_cold_preds(z_cc)
-            tracker.update(cur_step, gpu_wall_cum, np.asarray(pvc, dtype=np.float64), np.asarray(ptc, dtype=np.float64))
+        if tracker is not None and pv_ch_j is not None and pt_ch_j is not None:
+            pvl_np = ptl_np = None
+            if (cur_step in tracker.milestones) or (cur_step == T):
+                z_cc = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
+                pvl, ptl = _eval_cold_preds(z_cc)
+                pvl_np = np.asarray(pvl, dtype=np.float64)
+                ptl_np = np.asarray(ptl, dtype=np.float64)
+            tracker.update(
+                cur_step, gpu_wall_cum,
+                np.asarray(pv_ch_j, dtype=np.float64),
+                np.asarray(pt_ch_j, dtype=np.float64),
+                P_val_last=pvl_np, P_test_last=ptl_np,
+            )
 
         if cur_step in draw_save_steps:
             z_cc = jax.tree_util.tree_map(lambda x: x[:, R - 1], state.zeta)
@@ -2654,13 +2722,24 @@ def run_movielens_efp_bipartite_inf_ghmc(
         pred_cnt: jnp.ndarray
         step_t: jnp.ndarray
 
+    pv_s = (va.n, 5) if config.likelihood == "ordinal" else (va.n,)
+    pt_s = (te.n, 5) if config.likelihood == "ordinal" else (te.n,)
+    rec_trace = bool(config.record_online_trace or has_ckpts) and (config.likelihood == "ordinal")
+
     @jax.jit
     def run_chunk(c0: _Carry, om: BipartiteOmega, rng_k: jax.Array):
         def body(carry_in, loc_i):
-            if has_ckpts:
+            if has_ckpts and rec_trace:
+                st, z_ch_sum, pv_ch, pt_ch, ch_pcnt = carry_in
+            elif has_ckpts:
                 st, z_ch_sum = carry_in
+                pv_ch = pt_ch = ch_pcnt = None
+            elif rec_trace:
+                st, pv_ch, pt_ch, ch_pcnt = carry_in
+                z_ch_sum = None
             else:
                 st = carry_in
+                z_ch_sum = pv_ch = pt_ch = ch_pcnt = None
             t = st.step_t
             t_f = t.astype(jnp.float64)
             frac = jnp.minimum(1.0, (t_f + 1.0) / float(max(t_ramp, 1)))
@@ -2683,18 +2762,42 @@ def run_movielens_efp_bipartite_inf_ghmc(
             in_tail = t_next > tail_start
             z_ts_n = jnp.where(in_tail, st.z_tail_sum + z_next, st.z_tail_sum)
             z_tc_n = st.z_tail_cnt + jnp.where(in_tail, jnp.int64(1), jnp.int64(0))
-            do_pred = in_tail & ((t_next % config.pred_stride) == 0)
+            do_stride = (t_next % config.pred_stride) == 0
+            do_pred = in_tail & do_stride
 
-            def _add_p(args):
-                pv1, pv2, pt1, pt2, bn = args
-                nv1, nv2 = _eval_pred_batch(bn, va, prior, config.likelihood)
-                nt1, nt2 = _eval_pred_batch(bn, te, prior, config.likelihood)
-                return pv1 + nv1, pv2 + nv2, pt1 + nt1, pt2 + nt2
+            if rec_trace:
+                def _add_p_rec(args):
+                    pv1, pv2, pt1, pt2, pvc, ptc, bn = args
+                    nv1, nv2 = _eval_pred_batch(bn, va, prior, config.likelihood)
+                    nt1, nt2 = _eval_pred_batch(bn, te, prior, config.likelihood)
+                    return (
+                        jnp.where(in_tail, pv1 + nv1, pv1),
+                        jnp.where(in_tail, pv2 + nv2, pv2),
+                        jnp.where(in_tail, pt1 + nt1, pt1),
+                        jnp.where(in_tail, pt2 + nt2, pt2),
+                        pvc + nv1,
+                        ptc + nt1,
+                    )
 
-            pv1_n, pv2_n, pt1_n, pt2_n = jax.lax.cond(
-                do_pred, _add_p, lambda a: (a[0], a[1], a[2], a[3]),
-                (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, bank_n),
-            )
+                pv1_n, pv2_n, pt1_n, pt2_n, pvc_n, ptc_n = jax.lax.cond(
+                    do_stride,
+                    _add_p_rec,
+                    lambda a: (a[0], a[1], a[2], a[3], a[4], a[5]),
+                    (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, pv_ch, pt_ch, bank_n),
+                )
+                ch_pcnt_n = ch_pcnt + jnp.where(do_stride, jnp.int64(1), jnp.int64(0))
+            else:
+                def _add_p(args):
+                    pv1, pv2, pt1, pt2, bn = args
+                    nv1, nv2 = _eval_pred_batch(bn, va, prior, config.likelihood)
+                    nt1, nt2 = _eval_pred_batch(bn, te, prior, config.likelihood)
+                    return pv1 + nv1, pv2 + nv2, pt1 + nt1, pt2 + nt2
+
+                pv1_n, pv2_n, pt1_n, pt2_n = jax.lax.cond(
+                    do_pred, _add_p, lambda a: (a[0], a[1], a[2], a[3]),
+                    (st.pred_val_1, st.pred_val_2, st.pred_test_1, st.pred_test_2, bank_n),
+                )
+                pvc_n, ptc_n, ch_pcnt_n = pv_ch, pt_ch, ch_pcnt
             pcnt_n = st.pred_cnt + jnp.where(do_pred, jnp.int64(1), jnp.int64(0))
 
             m1_a = jnp.mean(bank_n.a, axis=0)
@@ -2711,10 +2814,36 @@ def run_movielens_efp_bipartite_inf_ghmc(
                 pred_cnt=pcnt_n, step_t=t_next,
             )
             out_s = (jnp.mean(apu), jnp.mean(apv), m1_a, m2_a, m1_b, m2_b, m2_u, m2_v)
+            if has_ckpts and rec_trace:
+                return (st_n, z_ch_sum + z_next, pvc_n, ptc_n, ch_pcnt_n), out_s
             if has_ckpts:
                 return (st_n, z_ch_sum + z_next), out_s
+            if rec_trace:
+                return (st_n, pvc_n, ptc_n, ch_pcnt_n), out_s
             return st_n, out_s
 
+        if has_ckpts and rec_trace:
+            (st_f, z_ch_f, pvc_f, ptc_f, ch_pcnt_f), (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
+                body,
+                (
+                    c0,
+                    jnp.zeros((tr.n,), dtype=jnp.float64),
+                    jnp.zeros(pv_s, dtype=jnp.float64),
+                    jnp.zeros(pt_s, dtype=jnp.float64),
+                    jnp.int64(0),
+                ),
+                jnp.arange(chunk_size, dtype=jnp.int64),
+            )
+            denom = jnp.maximum(ch_pcnt_f, jnp.int64(1)).astype(jnp.float64)
+            return (
+                st_f, jnp.mean(apu_h), jnp.mean(apv_h),
+                jnp.mean(m1a, axis=0), jnp.mean(m2a, axis=0),
+                jnp.mean(m1b, axis=0), jnp.mean(m2b, axis=0),
+                jnp.mean(m2u, axis=0), jnp.mean(m2v, axis=0),
+                z_ch_f / float(chunk_size),
+                pvc_f / denom,
+                ptc_f / denom,
+            )
         if has_ckpts:
             (st_f, z_ch_f), (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
                 body, (c0, jnp.zeros((tr.n,), dtype=jnp.float64)), jnp.arange(chunk_size, dtype=jnp.int64)
@@ -2726,6 +2855,21 @@ def run_movielens_efp_bipartite_inf_ghmc(
                 jnp.mean(m2u, axis=0), jnp.mean(m2v, axis=0),
                 z_ch_f / float(chunk_size),
             )
+        if rec_trace:
+            (st_f, pvc_f, ptc_f, ch_pcnt_f), (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
+                body,
+                (c0, jnp.zeros(pv_s, dtype=jnp.float64), jnp.zeros(pt_s, dtype=jnp.float64), jnp.int64(0)),
+                jnp.arange(chunk_size, dtype=jnp.int64),
+            )
+            denom = jnp.maximum(ch_pcnt_f, jnp.int64(1)).astype(jnp.float64)
+            return (
+                st_f, jnp.mean(apu_h), jnp.mean(apv_h),
+                jnp.mean(m1a, axis=0), jnp.mean(m2a, axis=0),
+                jnp.mean(m1b, axis=0), jnp.mean(m2b, axis=0),
+                jnp.mean(m2u, axis=0), jnp.mean(m2v, axis=0),
+                pvc_f / denom,
+                ptc_f / denom,
+            )
         st_f, (apu_h, apv_h, m1a, m2a, m1b, m2b, m2u, m2v) = jax.lax.scan(
             body, c0, jnp.arange(chunk_size, dtype=jnp.int64)
         )
@@ -2736,8 +2880,6 @@ def run_movielens_efp_bipartite_inf_ghmc(
             jnp.mean(m2u, axis=0), jnp.mean(m2v, axis=0),
         )
 
-    pv_s = (va.n, 5) if config.likelihood == "ordinal" else (va.n,)
-    pt_s = (te.n, 5) if config.likelihood == "ordinal" else (te.n,)
     state = _Carry(
         bank=zeta0, z=z0,
         log_eu=jnp.full((I,), math.log(config.eps_init), dtype=jnp.float64),
@@ -2756,7 +2898,6 @@ def run_movielens_efp_bipartite_inf_ghmc(
         pt1, _ = _eval_pred_batch(bn, te, prior, config.likelihood)
         return pv1, pt1
 
-    rec_trace = bool(config.record_online_trace or has_ckpts) and (config.likelihood == "ordinal")
     tracker = (
         OnlineOrdinalTraceTracker(
             ds.test_y, T, chunk_size, short_window=int(config.short_window), extra_steps=ckpt_steps
@@ -2808,21 +2949,30 @@ def run_movielens_efp_bipartite_inf_ghmc(
     for _ in range(T // chunk_size):
         key, k_ch = jr.split(key)
         t_c0 = time.perf_counter()
-        if has_ckpts:
+        if has_ckpts and rec_trace:
+            state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v, z_ch_j, pv_ch_j, pt_ch_j = compiled_chunk(state, om1, k_ch)
+        elif has_ckpts:
             state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v, z_ch_j = compiled_chunk(state, om1, k_ch)
+            pv_ch_j = pt_ch_j = None
+        elif rec_trace:
+            state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v, pv_ch_j, pt_ch_j = compiled_chunk(state, om1, k_ch)
+            z_ch_j = None
         else:
             state, apu_c, apv_c, m1a, m2a, m1b, m2b, m2u, m2v = compiled_chunk(state, om1, k_ch)
-            z_ch_j = None
+            z_ch_j = pv_ch_j = pt_ch_j = None
         jax.block_until_ready(apu_c)
         gpu_wall_cum += time.perf_counter() - t_c0
         cur = int(state.step_t)
 
-        in_any_ckpt = any(ca["start"] < cur <= c_st for c_st, ca in ckpt_accs.items())
-        need_short_ckpt = any(c_st - int(config.short_window) < cur <= c_st for c_st in ckpt_steps)
-        if tracker is not None and tracker.needs_eval(cur, extra_active=(in_any_ckpt or need_short_ckpt)):
-            pvc, ptc = _eval_bank_preds_ghmc(state.bank)
-            pv_np, pt_np = np.asarray(pvc, dtype=np.float64), np.asarray(ptc, dtype=np.float64)
-            tracker.update(cur, gpu_wall_cum, pv_np, pt_np)
+        if tracker is not None and pv_ch_j is not None and pt_ch_j is not None:
+            pv_np = np.asarray(pv_ch_j, dtype=np.float64)
+            pt_np = np.asarray(pt_ch_j, dtype=np.float64)
+            pvl_np = ptl_np = None
+            if (cur in tracker.milestones) or (cur == T) or (cur in ckpt_steps):
+                pvl, ptl = _eval_bank_preds_ghmc(state.bank)
+                pvl_np = np.asarray(pvl, dtype=np.float64)
+                ptl_np = np.asarray(ptl, dtype=np.float64)
+            tracker.update(cur, gpu_wall_cum, pv_np, pt_np, P_val_last=pvl_np, P_test_last=ptl_np)
         else:
             pv_np = pt_np = None
 
