@@ -25,6 +25,7 @@ snapshots/
 artifacts/
 .vscode/
 *.md
+!/README.md
 *.tar.gz
 *.zip
 *.log
