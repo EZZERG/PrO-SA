@@ -12,6 +12,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from scipy.special import logsumexp
+from scipy.stats import norm
 
 
 def exact_pit_cov(y: np.ndarray, pi: np.ndarray, alpha: float) -> float:
@@ -419,3 +420,50 @@ def plot_reliability_curves(
     fig.savefig(out_png, dpi=200)
     fig.savefig(out_pdf)
     plt.close(fig)
+
+
+def compute_rank_split_rhat_and_bulk_ess(chains_2d: np.ndarray) -> Tuple[float, float]:
+    """Compute Vehtari et al. (2021) rank-normalized split-Rhat and Geyer multi-lag bulk ESS."""
+    arr = np.asarray(chains_2d, dtype=np.float64)
+    k_ch, m_dr = arr.shape
+    half = m_dr // 2
+    if half < 4:
+        return float("nan"), float("nan")
+    split = np.concatenate([arr[:, :half], arr[:, 2 * half - half : 2 * half]], axis=0)
+    m_split, n_len = split.shape
+    total_n = m_split * n_len
+
+    flat = split.reshape(-1)
+    ranks = np.argsort(np.argsort(flat)).astype(np.float64) + 1.0
+    z_scores = norm.ppf((ranks - 0.375) / (float(total_n) + 0.25)).reshape(m_split, n_len)
+
+    ch_means = np.mean(z_scores, axis=1)
+    ch_vars = np.var(z_scores, axis=1, ddof=1)
+    w_var = float(np.mean(ch_vars))
+    b_var = float(n_len * np.var(ch_means, ddof=1))
+    if w_var <= 1e-30:
+        return 1.0, float(total_n)
+    var_hat = ((n_len - 1.0) / float(n_len)) * w_var + (1.0 / float(n_len)) * b_var
+    rhat = math.sqrt(max(var_hat / w_var, 0.0))
+
+    centered = z_scores - ch_means[:, None]
+    n_fft = 1 << (2 * n_len - 1).bit_length()
+    fft_c = np.fft.rfft(centered, n=n_fft, axis=1)
+    acov = np.fft.irfft(fft_c * np.conj(fft_c), n=n_fft, axis=1)[:, :n_len] / float(n_len)
+    mean_acov = np.mean(acov, axis=0)
+    rho_hat = 1.0 - (w_var - mean_acov) / max(var_hat, 1e-30)
+
+    max_pairs = (n_len - 1) // 2
+    tau_sum = -1.0
+    prev_p = float("inf")
+    for p_idx in range(max_pairs):
+        pair_val = float(rho_hat[2 * p_idx] + rho_hat[2 * p_idx + 1])
+        if pair_val <= 0.0:
+            break
+        pair_val = min(pair_val, prev_p)
+        tau_sum += 2.0 * pair_val
+        prev_p = pair_val
+
+    tau_act = max(tau_sum, 1.0 / float(total_n))
+    ess = float(total_n) / tau_act
+    return float(rhat), float(min(ess, float(total_n)))

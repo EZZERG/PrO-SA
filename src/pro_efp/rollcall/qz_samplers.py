@@ -30,8 +30,6 @@ import time
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import pro_efp.config  # noqa: F401
-import blackjax
-from blackjax.mcmc.integrators import isokinetic_mclachlan
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -39,8 +37,11 @@ import numpy as np
 from scipy.special import logsumexp
 
 from pro_efp.rollcall.data import RollcallDataset
-from pro_efp.rollcall.eval import compute_test_metrics, paired_bootstrap_nll_diff
-from pro_efp.sgra.evaluator import compute_rank_split_rhat_and_bulk_ess
+from pro_efp.rollcall.eval import (
+    compute_rank_split_rhat_and_bulk_ess,
+    compute_test_metrics,
+    paired_bootstrap_nll_diff,
+)
 
 
 INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
@@ -493,6 +494,8 @@ def run_qz_ghmc_meads(
 ) -> Dict[str, Any]:
     """Run BlackJAX MEADS adaptation + frozen non-reversible GHMC production (with optional
     post-MEADS step-size polish to prevent multimodal acc~0.995 conservatism, and optional DE-MC)."""
+    import blackjax
+
     t0 = time.perf_counter()
     tgt = build_flat_target(ds, log_z_obs, item_prec=item_prec, lam_scale=lam_scale)
     logdensity_fn = make_logdensity_fn(tgt, tau=1.0)
@@ -904,6 +907,8 @@ def run_qz_nuts(
     seed: int = 0,
 ) -> Dict[str, Any]:
     """Run K chains of BlackJAX window-adapted NUTS (Stan-style diagonal M^{-1} + dual averaging)."""
+    import blackjax
+
     t0 = time.perf_counter()
     tgt = build_flat_target(ds, log_z_obs, item_prec=item_prec, lam_scale=lam_scale)
     logdensity_fn = make_logdensity_fn(tgt, tau=1.0)
@@ -1039,6 +1044,9 @@ def run_qz_mclmc(
     seed: int = 0,
 ) -> Dict[str, Any]:
     """Run BlackJAX MCLMC (MN2 isokinetic integrator) with pooled diagonal mass-matrix adaptation."""
+    import blackjax
+    from blackjax.mcmc.integrators import isokinetic_mclachlan
+
     t0 = time.perf_counter()
     tgt = build_flat_target(ds, log_z_obs, item_prec=item_prec, lam_scale=lam_scale)
     logdensity_fn = make_logdensity_fn(tgt, tau=1.0)

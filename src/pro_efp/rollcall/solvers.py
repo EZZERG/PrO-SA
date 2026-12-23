@@ -15,8 +15,8 @@ import numpy as np
 from scipy.special import logsumexp
 
 from pro_efp.rollcall.data import RollcallDataset
+from pro_efp.rollcall.eval import compute_rank_split_rhat_and_bulk_ess
 from pro_efp.rollcall.trace_util import build_rollcall_online_trace
-from pro_efp.sgra.evaluator import compute_rank_split_rhat_and_bulk_ess
 
 
 INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
