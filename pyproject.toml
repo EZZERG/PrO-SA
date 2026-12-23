@@ -13,16 +13,7 @@ dependencies = [
     "numpy",
     "matplotlib",
     "pandas",
-    "pytest",
-    "h5py>=3.16.0",
 ]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-markers = [
-    "slow: slow opt-in statistical tests (MATH_BLUEPRINT.md §10)",
-]
-addopts = "-m 'not slow'"
