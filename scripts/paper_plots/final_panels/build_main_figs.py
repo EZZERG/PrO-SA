@@ -977,7 +977,7 @@ def build_fig3() -> None:
             mb64_err = mb64_se if use_se else mb64_sd
             refs_3c = [
                 (r"Bayes ($D=10$, learnt $\sigma_0$)", b10_m,  b10_err,  PAL["bayes_2"],  ":"),
-                (r"PrO-SA (MB, $N=64$)",               mb64_m, mb64_err, PAL["prosa_mb"], "--"),
+                (r"PrO-SA (MB, $N=64$, final)",        mb64_m, mb64_err, PAL["prosa_mb"], "--"),
             ]
             c_s16 = _agg_trace_curve(ml_tr, "stride_N16_s1_T20k", ramp_step=2000, x_mode=x_mode, use_se=use_se, max_step=20000)
             c_s1  = _agg_trace_curve(ml_tr, "stride_N1_s1_T100k", ramp_step=2000, x_mode=x_mode, use_se=use_se, max_step=20000)
