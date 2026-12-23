@@ -215,6 +215,37 @@ def build_fig1() -> None:
     )
     save_panel(fig, "fig1b_theoph_fixed_budget", pd.DataFrame(rows_1b))
 
+    # ---- 1b (mean ± 1 SD version, paper Fig. 3a with SD bands) ----
+    fig, ax = make_panel_fig(SIZE_3)
+    for m_raw, m_disp, col, ls, mk, n_min, zo in series_1b:
+        sm = sub_fb[(sub_fb["method"] == m_raw) & (sub_fb["N"] >= n_min)]
+        ns = sorted(sm["N"].unique())
+        means, lo_sd, hi_sd = [], [], []
+        for nv in ns:
+            vals = sm[sm["N"] == nv]["V_exact"].to_numpy(dtype=np.float64)
+            m_v = float(np.mean(vals))
+            sd_v = float(np.std(vals, ddof=1))
+            means.append(m_v)
+            lo_sd.append(max(m_v - sd_v, 1e-7))
+            hi_sd.append(m_v + sd_v)
+        ns_a = np.asarray(ns, dtype=np.float64)
+        ax.plot(ns_a, means, color=col, ls=ls, marker=mk, lw=1.15, ms=3.2, zorder=zo, label=m_disp)
+        ax.fill_between(ns_a, lo_sd, hi_sd, color=col, alpha=0.20, lw=0, zorder=zo - 1)
+        if m_disp == "PrO-SA" and 1 in ns:
+            ax.scatter([1.0], [means[0]], color=col, marker="*", s=38, zorder=zo + 2)
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xticks([1, 4, 16, 64])
+    ax.set_xticklabels(["1", "4", "16", "64"])
+    ax.set_xlabel(r"Particles $N$ ($N \cdot T = 6.4\times 10^4$)")
+    ax.set_ylabel(r"Exact error $D_L(z, z^\star)$")
+    clean_ax(ax, ygrid=True)
+    ax.legend(
+        loc="center left", fontsize=5.0, frameon=True, framealpha=0.92,
+        edgecolor="#cccccc", handlelength=1.4, borderpad=0.24, labelspacing=0.20,
+    )
+    save_panel(fig, "fig1b_theoph_fixed_budget_sd", pd.DataFrame(rows_1b))
+
     # ---- 1c: N*t collapse (Bateman log score, 10 seeds, post-transient t in [8k, 20k]) ----
     df_dc = pd.read_csv(JOB1_DIR / "theoph_full_dense_checkpoints.csv")
     df_dc = df_dc[df_dc["tier"] == "bateman"].copy()
